@@ -267,7 +267,9 @@ pub(super) fn work_units(files: usize, path_bytes: usize) -> Option<usize> {
 pub(super) fn manifest_work(files: usize, root_bytes: usize) -> Option<usize> {
     let paths = root_bytes.checked_add(25)?.checked_mul(files)?;
     const PATH_WALKS: &[&str] = &[
+        "manifest checkpoint detection",
         "manifest canonical prefix",
+        "manifest sorted identity comparison",
         "segment canonical prefix",
         "segment URL base copy",
         "segment exact URL comparison",
@@ -277,7 +279,7 @@ pub(super) fn manifest_work(files: usize, root_bytes: usize) -> Option<usize> {
     const FILE_WALKS: &[&str] = &[
         "manifest validation/owner sum",
         "segment owner preflight",
-        "to_log_segment owner preflight",
+        "select_log_segment owner preflight",
         "segment map/collect",
     ];
     // Manifest digits/suffix; URL relative join; ParsedLogPath filename copy,

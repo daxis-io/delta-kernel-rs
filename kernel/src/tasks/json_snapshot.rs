@@ -224,7 +224,7 @@ impl SnapshotState {
             accounting,
             self.log_root.len() + size_of::<LogIdentityManifest>() + 2 * size_of::<usize>(),
         )?;
-        let manifest = LogIdentityManifest::try_new(
+        let mut manifest = LogIdentityManifest::try_new(
             self.log_root.clone(),
             std::mem::take(&mut self.files),
             &self.limits,
@@ -239,8 +239,8 @@ impl SnapshotState {
             .and_then(|n| n.checked_add(budget.backing))
             .ok_or_else(|| exhausted(Resource::TaskStateBytes, &self.limits))?;
         self.admit_extra(accounting, simultaneous)?;
+        let segment = manifest.select_log_segment(&self.table_root, &self.limits)?;
         let manifest = Arc::new(manifest);
-        let segment = manifest.to_log_segment(&self.table_root, &self.limits)?;
         let plan = AdmittedPlan::try_snapshot_json(&segment, manifest.clone(), &self.limits)
             .map_err(OperationFailure::from)?;
         self.segment_bytes = segment_bytes;

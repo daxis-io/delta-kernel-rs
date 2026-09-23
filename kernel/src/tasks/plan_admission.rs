@@ -830,19 +830,19 @@ pub(super) mod json_tests {
     pub(crate) fn snapshot(schema: StructType) -> crate::snapshot::SnapshotRef {
         let limits = TaskLimits::qualification();
         let root = url::Url::parse("memory:///table/").unwrap();
-        let manifest = Arc::new(
-            LogIdentityManifest::try_new(
-                "memory:///table/_delta_log/".into(),
-                vec![FileDescriptor {
-                    path: "memory:///table/_delta_log/00000000000000000000.json".into(),
-                    size: 1024,
-                    modification_time: 0,
-                    identity: ObjectIdentity::new([1; 32]),
-                }],
-                &limits,
-            )
-            .unwrap(),
-        );
+        let mut manifest = LogIdentityManifest::try_new(
+            "memory:///table/_delta_log/".into(),
+            vec![FileDescriptor {
+                path: "memory:///table/_delta_log/00000000000000000000.json".into(),
+                size: 1024,
+                modification_time: 0,
+                identity: ObjectIdentity::new([1; 32]),
+            }],
+            &limits,
+        )
+        .unwrap();
+        let segment = manifest.select_log_segment(&root, &limits).unwrap();
+        let manifest = Arc::new(manifest);
         let metadata = crate::actions::Metadata::try_new(
             None,
             None,
@@ -861,13 +861,8 @@ pub(super) mod json_tests {
             0,
         )
         .unwrap();
-        let mut snapshot = crate::snapshot::Snapshot::new_with_crc(
-            manifest.to_log_segment(&root, &limits).unwrap(),
-            config,
-            None,
-            true,
-        )
-        .unwrap();
+        let mut snapshot =
+            crate::snapshot::Snapshot::new_with_crc(segment, config, None, true).unwrap();
         snapshot.json_task_retained_bytes = 1 << 20;
         snapshot.log_identity_manifest = Some(manifest);
         Arc::new(snapshot)
@@ -910,14 +905,9 @@ pub(super) mod json_tests {
             let snapshot = snapshot(schema);
             let limits = TaskLimits::qualification();
             let manifest = snapshot.log_identity_manifest.as_ref().unwrap();
-            let pm = AdmittedPlan::try_snapshot_json(
-                &manifest
-                    .to_log_segment(snapshot.table_root(), &limits)
-                    .unwrap(),
-                manifest.clone(),
-                &limits,
-            )
-            .unwrap();
+            let pm =
+                AdmittedPlan::try_snapshot_json(snapshot.log_segment(), manifest.clone(), &limits)
+                    .unwrap();
             let scan = AdmittedPlan::try_scan_json(snapshot, &limits).unwrap();
             for (kind, plan) in [("pm", pm), ("scan", scan)] {
                 let wire = crate::plans::proto::plan::Plan::from(plan.plan());
