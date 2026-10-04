@@ -7,6 +7,7 @@ use crate::schema::{ColumnName, DataType};
 pub(super) fn preflight_pm(
     batch: &dyn AccountedEngineData,
     limits: &TaskLimits,
+    has_checkpoint: bool,
     mut admit: impl FnMut(usize) -> Result<(), OperationFailure>,
 ) -> Result<usize, OperationFailure> {
     if batch.len() > 1 {
@@ -17,9 +18,14 @@ pub(super) fn preflight_pm(
     check(Resource::MetadataAllocatedBytes, fixed, limits)?;
     check(Resource::TaskStateBytes, fixed, limits)?;
     admit(fixed)?;
-    // These borrowed views reject feature/partition owners before the ordinary
+    // These borrowed views bound feature and partition owners before the ordinary
     // action visitors call ListItem::materialize. Preserve their action semantics.
-    let mut protocol = ProtocolPreflight { failure: None };
+    let mut protocol = ProtocolPreflight {
+        limits,
+        has_checkpoint,
+        failure: None,
+        owned_bytes: 0,
+    };
     protocol.visit_rows_of(batch).map_err(engine)?;
     if let Some(failure) = protocol.failure {
         return Err(failure);
@@ -34,7 +40,8 @@ pub(super) fn preflight_pm(
         return Err(failure);
     }
     let bytes = fixed
-        .checked_add(visitor.owned_bytes)
+        .checked_add(protocol.owned_bytes)
+        .and_then(|bytes| bytes.checked_add(visitor.owned_bytes))
         .ok_or_else(|| exhausted(Resource::MetadataAllocatedBytes, limits))?;
     check(Resource::MetadataAllocatedBytes, bytes, limits)?;
     check(Resource::TaskStateBytes, bytes, limits)?;
@@ -42,10 +49,13 @@ pub(super) fn preflight_pm(
     Ok(bytes)
 }
 
-struct ProtocolPreflight {
+struct ProtocolPreflight<'a> {
+    limits: &'a TaskLimits,
+    has_checkpoint: bool,
     failure: Option<OperationFailure>,
+    owned_bytes: usize,
 }
-impl RowVisitor for ProtocolPreflight {
+impl RowVisitor for ProtocolPreflight<'_> {
     fn selected_column_names_and_types(&self) -> (&'static [ColumnName], &'static [DataType]) {
         crate::actions::visitors::PROTOCOL_LEAVES.as_ref()
     }
@@ -65,18 +75,52 @@ impl RowVisitor for ProtocolPreflight {
             return Ok(());
         }
         let writer = getters[1].get_int(0, "protocol.minWriterVersion")?;
-        if reader != Some(1)
-            || writer.is_some_and(|version| version > 2)
-            || getters[2]
-                .get_list(0, "protocol.readerFeatures")?
-                .is_some_and(|list| !list.is_empty())
-            || getters[3]
-                .get_list(0, "protocol.writerFeatures")?
-                .is_some_and(|list| !list.is_empty())
-        {
+        let reader_features = getters[2].get_list(0, "protocol.readerFeatures")?;
+        let writer_features = getters[3].get_list(0, "protocol.writerFeatures")?;
+        let legacy = reader == Some(1)
+            && writer.is_some_and(|version| version <= 2)
+            && reader_features.as_ref().is_none_or(|list| list.is_empty())
+            && writer_features.as_ref().is_none_or(|list| list.is_empty());
+        let checkpoint_features = self.has_checkpoint
+            && reader == Some(3)
+            && writer == Some(7)
+            && reader_features.as_ref().is_some_and(|list| {
+                (0..list.len())
+                    .all(|index| matches!(list.value(index), "deletionVectors" | "v2Checkpoint"))
+            })
+            && writer_features.as_ref().is_some_and(|list| {
+                (0..list.len()).all(|index| {
+                    matches!(
+                        list.value(index),
+                        "deletionVectors" | "v2Checkpoint" | "appendOnly" | "invariants"
+                    )
+                })
+            });
+        if !legacy && !checkpoint_features {
             self.failure = Some(engine(crate::Error::unsupported(
                 "table protocol/features are outside JSON operation tasks",
             )));
+            return Ok(());
+        }
+        for list in [reader_features, writer_features].into_iter().flatten() {
+            let strings = super::json_schema_shape::vector_peak::<String>(list.len());
+            let features = super::json_schema_shape::vector_peak::<
+                crate::table_features::TableFeature,
+            >(list.len());
+            let bytes =
+                (0..list.len()).try_fold(0usize, |n, index| n.checked_add(list.value(index).len()));
+            let owned_bytes = self
+                .owned_bytes
+                .checked_add(strings.unwrap_or(usize::MAX))
+                .and_then(|n| n.checked_add(features.unwrap_or(usize::MAX)))
+                .and_then(|n| n.checked_add(bytes.unwrap_or(usize::MAX)));
+            match owned_bytes {
+                Some(bytes) => self.owned_bytes = bytes,
+                None => {
+                    self.failure = Some(exhausted(Resource::MetadataAllocatedBytes, self.limits));
+                    return Ok(());
+                }
+            }
         }
         Ok(())
     }
@@ -102,14 +146,7 @@ impl RowVisitor for SchemaPreflight<'_> {
         if rows == 0 || getters[0].get_str(0, "metaData.id")?.is_none() {
             return Ok(());
         }
-        if getters[6]
-            .get_list(0, "metaData.partitionColumns")?
-            .is_some_and(|list| !list.is_empty())
-        {
-            self.failure = Some(engine(crate::Error::unsupported(
-                "partitioned tables are outside JSON operation tasks",
-            )));
-        } else if getters[3]
+        if getters[3]
             .get_str(0, "metaData.format.provider")?
             .is_some_and(|provider| provider != "parquet")
         {
@@ -124,6 +161,14 @@ impl RowVisitor for SchemaPreflight<'_> {
             for index in [0, 1, 2, 3, 5] {
                 if let Some(value) = getters[index].get_str(0, "metaData string")? {
                     owned = owned.and_then(|n| n.checked_add(value.len()));
+                }
+            }
+            if let Some(list) = getters[6].get_list(0, "metaData.partitionColumns")? {
+                owned = owned.and_then(|n| {
+                    n.checked_add(super::json_schema_shape::vector_peak::<String>(list.len())?)
+                });
+                for index in 0..list.len() {
+                    owned = owned.and_then(|n| n.checked_add(list.value(index).len()));
                 }
             }
             if let Some(map) = getters[8].get_map(0, "metaData.configuration")? {
@@ -267,12 +312,76 @@ mod tests {
     #[test]
     fn protocol_features_reject_before_accessing_or_cloning_elements() {
         let getters: [&dyn GetData<'_>; 4] = [&Int(1), &Int(2), &UnreadableList, &()];
-        let mut preflight = ProtocolPreflight { failure: None };
+        let limits = TaskLimits::qualification();
+        let mut preflight = ProtocolPreflight {
+            limits: &limits,
+            has_checkpoint: false,
+            failure: None,
+            owned_bytes: 0,
+        };
         preflight.visit(1, &getters).unwrap();
         assert!(matches!(
             preflight.failure.unwrap().into_error(),
             crate::Error::Unsupported(_)
         ));
+    }
+
+    struct FeatureList(&'static [&'static str]);
+    impl StringArrayAccessor for FeatureList {
+        fn len(&self) -> usize {
+            self.0.len()
+        }
+        fn value(&self, index: usize) -> &str {
+            self.0[index]
+        }
+        fn is_valid(&self, _: usize) -> bool {
+            true
+        }
+    }
+    impl<'a> GetData<'a> for FeatureList {
+        fn get_list(&'a self, _: usize, _: &str) -> crate::DeltaResult<Option<ListItem<'a>>> {
+            Ok(Some(ListItem::new(self, 0..self.0.len())))
+        }
+    }
+    #[test]
+    fn checkpoint_protocol_preflight_bounds_supported_features_and_rejects_unknown() {
+        let limits = TaskLimits::qualification();
+        let reader = FeatureList(&["deletionVectors"]);
+        let writer = FeatureList(&["deletionVectors", "appendOnly", "invariants"]);
+        let getters: [&dyn GetData<'_>; 4] = [&Int(3), &Int(7), &reader, &writer];
+        let mut preflight = ProtocolPreflight {
+            limits: &limits,
+            has_checkpoint: true,
+            failure: None,
+            owned_bytes: 0,
+        };
+        preflight.visit(1, &getters).unwrap();
+        assert!(preflight.failure.is_none());
+        assert!(preflight.owned_bytes > 0);
+
+        let reader = FeatureList(&["v2Checkpoint"]);
+        let writer = FeatureList(&["v2Checkpoint", "appendOnly", "invariants"]);
+        let getters: [&dyn GetData<'_>; 4] = [&Int(3), &Int(7), &reader, &writer];
+        let mut preflight = ProtocolPreflight {
+            limits: &limits,
+            has_checkpoint: true,
+            failure: None,
+            owned_bytes: 0,
+        };
+        preflight.visit(1, &getters).unwrap();
+        assert!(preflight.failure.is_none());
+        assert!(preflight.owned_bytes > 0);
+
+        let unknown = FeatureList(&["unknownFeature"]);
+        let getters: [&dyn GetData<'_>; 4] = [&Int(3), &Int(7), &unknown, &writer];
+        let mut preflight = ProtocolPreflight {
+            limits: &limits,
+            has_checkpoint: true,
+            failure: None,
+            owned_bytes: 0,
+        };
+        preflight.visit(1, &getters).unwrap();
+        assert!(preflight.failure.is_some());
     }
     #[test]
     fn metadata_partitions_reject_before_accessing_or_cloning_elements() {

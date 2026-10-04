@@ -53,7 +53,7 @@ impl Scan {
         &self,
         shape: &CheckpointShape,
     ) -> DeltaResult<Option<Plan>> {
-        self.build_metadata_scan_plan_output(shape, false)
+        self.build_metadata_scan_plan_output(shape, false, None)
     }
 
     /// Builds the same live-add plan with the existing scan-row projection. The task producer
@@ -76,13 +76,38 @@ impl Scan {
             checkpoint_type: crate::checkpoint::CheckpointType::None,
             parsed_stats_schema: None,
         };
-        self.build_metadata_scan_plan_output(&shape, true)
+        self.build_metadata_scan_plan_output(&shape, true, None)
+    }
+
+    /// The checkpoint task has already classified an identity-checked V1 leaf
+    /// footer before constructing this shared live-add plan.
+    #[cfg(feature = "operation-tasks")]
+    pub(crate) fn checkpoint_leaf_task_scan_plan(&self) -> DeltaResult<Option<Plan>> {
+        let shape = CheckpointShape {
+            checkpoint_type: CheckpointType::Leaf,
+            parsed_stats_schema: None,
+        };
+        self.build_metadata_scan_plan_output(&shape, true, None)
+    }
+
+    /// Reuses the canonical manifest arm after the task host has identified its sidecar.
+    #[cfg(feature = "operation-tasks")]
+    pub(crate) fn checkpoint_sidecar_task_scan_plan(
+        &self,
+        sidecars: Vec<ScanFile>,
+    ) -> DeltaResult<Option<Plan>> {
+        let shape = CheckpointShape {
+            checkpoint_type: CheckpointType::Manifest,
+            parsed_stats_schema: None,
+        };
+        self.build_metadata_scan_plan_output(&shape, true, Some(sidecars))
     }
 
     fn build_metadata_scan_plan_output(
         &self,
         shape: &CheckpointShape,
         scan_rows: bool,
+        sidecars: Option<Vec<ScanFile>>,
     ) -> DeltaResult<Option<Plan>> {
         let state = &self.state_info;
         // A statically-unsatisfiable predicate (e.g. `x > 10 AND FALSE`) skips the whole table.
@@ -136,7 +161,7 @@ impl Scan {
             None
         } else {
             let checkpoint_adds = self
-                .checkpoint_arm(shape)?
+                .checkpoint_arm(shape, sidecars)?
                 .try_fold_with(prune, |p, prune| p.filter(prune.clone()))?;
             Some(
                 checkpoint_adds
@@ -183,7 +208,11 @@ impl Scan {
     ///
     /// When the checkpoint lacks native parsed stats, `FROM_JSON(add.stats, physical_stats)`
     /// replaces `add.stats_parsed` above. A parsed field is omitted when its schema is absent.
-    fn checkpoint_arm(&self, shape: &CheckpointShape) -> DeltaResult<PlanBuilder> {
+    fn checkpoint_arm(
+        &self,
+        shape: &CheckpointShape,
+        sidecars: Option<Vec<ScanFile>>,
+    ) -> DeltaResult<PlanBuilder> {
         let log_segment = self.snapshot.log_segment();
         let physical_stats = self.state_info.physical_stats_schema.as_ref();
         let physical_partitions = self.state_info.physical_partition_schema.as_ref();
@@ -204,10 +233,20 @@ impl Scan {
             }
             (CheckpointType::Manifest, Some((file_type, parts))) => {
                 let schema = parquet_read_schema(source_physical_stats, None)?;
-                match log_segment.checkpoint_hint_version_tagged_sidecar_scan_files()? {
+                match sidecars {
                     Some(sidecars) => PlanBuilder::scan_parquet(sidecars, &[VERSION], schema),
-                    // Without a complete hint, load the sidecars referenced by the manifest.
-                    None => sidecar_actions(file_type, parts, schema, &log_segment.log_root),
+                    None => {
+                        match log_segment.checkpoint_hint_version_tagged_sidecar_scan_files()? {
+                            Some(sidecars) => {
+                                PlanBuilder::scan_parquet(sidecars, &[VERSION], schema)
+                            }
+                            // Without a complete hint, load the sidecars referenced by the
+                            // manifest.
+                            None => {
+                                sidecar_actions(file_type, parts, schema, &log_segment.log_root)
+                            }
+                        }
+                    }
                 }
             }
             (CheckpointType::None, _) | (_, None) => {

@@ -13,6 +13,7 @@ use datafusion::execution::config::SessionConfig;
 use datafusion::execution::context::SessionContext;
 use datafusion::execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
 use datafusion::execution::session_state::{SessionState, SessionStateBuilder};
+use datafusion::physical_optimizer::ensure_requirements::EnsureRequirements;
 use datafusion::physical_optimizer::sanity_checker::SanityCheckPlan;
 
 /// Construction owners of this module's fixed session (excluding logical/
@@ -20,6 +21,7 @@ use datafusion::physical_optimizer::sanity_checker::SanityCheckPlan;
 /// registered functions or cache objects are cloned by this calculation.
 pub(crate) fn bootstrap_peak(
     limits: delta_kernel::tasks::TaskLimits,
+    checkpoint: bool,
 ) -> std::result::Result<usize, delta_kernel::tasks::OperationFailure> {
     use std::mem::size_of;
     use std::sync::atomic::{AtomicU64, AtomicUsize};
@@ -80,6 +82,7 @@ pub(crate) fn bootstrap_peak(
         size_of::<ResolveGroupingFunction>() + arc,
         size_of::<TypeCoercion>() + arc,
         size_of::<SanityCheckPlan>() + arc,
+        usize::from(checkpoint) * (size_of::<EnsureRequirements>() + arc),
         // DefaultQueryPlanner and EmptySerializerRegistry are zero-sized types.
         2 * arc,
     ];
@@ -88,7 +91,7 @@ pub(crate) fn bootstrap_peak(
         .try_fold(0usize, usize::checked_add)
         .ok_or_else(overflow)?;
     // Two nonempty rule Vec sites (2 unused analyzer,1 physical sanity rule).
-    let rules = [2, 1]
+    let rules = [2, if checkpoint { 2 } else { 1 }]
         .into_iter()
         .try_fold(0usize, |n, count| {
             n.checked_add(crate::json_arrays::vec_peak(count, 2 * size_of::<usize>())?)
@@ -124,7 +127,7 @@ pub(crate) fn bootstrap_peak(
 /// Task-local built-in planning rules; user SQL still executes on the caller SessionContext.
 /// Lowered Kernel expressions carry the selected builtin function Arcs directly, so this state
 /// needs neither name-based UDF registration nor a catalog/table lookup.
-pub(crate) fn new(caller: &SessionContext) -> Result<SessionState> {
+pub(crate) fn new(caller: &SessionContext, checkpoint: bool) -> Result<SessionState> {
     // Clone the resource Arc handles directly. RuntimeEnvBuilder::from_runtime_env
     // would rebuild CacheManager and update caller cache policies as a side effect.
     // Only metadata execution receives the local Disabled disk manager; caller SQL
@@ -189,7 +192,14 @@ pub(crate) fn new(caller: &SessionContext) -> Result<SessionState> {
         // not required: its accumulator compares the admitted version key.
         // Keep sanity plus DefaultPhysicalPlanner's invariant checks; there
         // is no need to run broad distribution/order enforcement passes.
-        .with_physical_optimizer_rules(vec![Arc::new(SanityCheckPlan::new())])
+        .with_physical_optimizer_rules(if checkpoint {
+            vec![
+                Arc::new(EnsureRequirements::new()),
+                Arc::new(SanityCheckPlan::new()),
+            ]
+        } else {
+            vec![Arc::new(SanityCheckPlan::new())]
+        })
         .build();
     // Direct physical planning must bind the existing config Arc. Otherwise
     // create_physical_expr allocates default ConfigOptions per scalar UDF.
@@ -227,7 +237,7 @@ mod tests {
         use datafusion::physical_expr::expressions::{Column, Literal};
         use datafusion::physical_expr::projection::ProjectionMapping;
         use datafusion::physical_expr::{PhysicalExpr, ScalarFunctionExpr};
-        let state = new(&SessionContext::new()).unwrap();
+        let state = new(&SessionContext::new(), false).unwrap();
         let options = state.config().options();
         let schema = Arc::new(Schema::new(vec![Field::new(
             "source",
@@ -262,12 +272,19 @@ mod tests {
         use delta_kernel::tasks::{FailureKind, Resource, TaskLimits};
         let limits = TaskLimits::qualification();
         let (peak, allocations) =
-            crate::json_arrays::tests::observe_allocations(|| bootstrap_peak(limits));
+            crate::json_arrays::tests::observe_allocations(|| bootstrap_peak(limits, false));
         assert_eq!(allocations, 0);
         let peak = peak.unwrap();
-        assert!(bootstrap_peak(limits.with_limit(Resource::MetadataAllocatedBytes, peak)).is_ok());
+        assert!(bootstrap_peak(
+            limits.with_limit(Resource::MetadataAllocatedBytes, peak),
+            false
+        )
+        .is_ok());
         let (error, allocations) = crate::json_arrays::tests::observe_allocations(|| {
-            bootstrap_peak(limits.with_limit(Resource::MetadataAllocatedBytes, peak - 1))
+            bootstrap_peak(
+                limits.with_limit(Resource::MetadataAllocatedBytes, peak - 1),
+                false,
+            )
         });
         assert_eq!(allocations, 0);
         assert!(
@@ -279,7 +296,7 @@ mod tests {
     #[test]
     fn metadata_state_keeps_caller_resources_and_fixed_rules() {
         let caller = SessionContext::new();
-        let state = new(&caller).unwrap();
+        let state = new(&caller, false).unwrap();
         let original = caller.runtime_env();
         assert!(!Arc::ptr_eq(state.runtime_env(), &original));
         assert!(Arc::ptr_eq(

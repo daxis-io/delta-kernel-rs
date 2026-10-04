@@ -13,6 +13,7 @@ use delta_kernel::tasks::{
 
 #[derive(Default, Debug)]
 pub(crate) struct ClosedPlanFacts {
+    pub checkpoint: bool,
     pub nodes: usize,
     pub edges: usize,
     pub fields: usize,
@@ -26,6 +27,7 @@ pub(crate) struct ClosedPlanFacts {
     pub name_bytes: usize,
     pub literal_bytes: usize,
     pub files: usize,
+    pub json_pulls: usize,
     pub file_url_bytes: usize,
     pub aggregates: usize,
     pub grouping_keys: usize,
@@ -48,10 +50,65 @@ impl ClosedPlanFacts {
         let manifest = plan
             .log_identity_manifest()
             .ok_or_else(OperationFailure::malformed_response)?;
-        if manifest.files().is_empty() || !matches!(plan.plan().nodes.len(), 2 | 7) {
+        if manifest.files().is_empty() || !matches!(plan.plan().nodes.len(), 2 | 4 | 5 | 7 | 13) {
             return Err(OperationFailure::malformed_response());
         }
+        let checkpoint = manifest.files()[0]
+            .path
+            .rsplit('/')
+            .next()
+            .is_some_and(|name| name.contains(".checkpoint."));
+        if checkpoint {
+            let op = |index: usize| &plan.plan().nodes[index].op;
+            let json_checkpoint = manifest.files()[0].path.ends_with(".json");
+            let checkpoint_scan = |operator: &Operator| {
+                if !plan.sidecar_files().is_empty() {
+                    matches!(operator, Operator::ScanParquet(_))
+                } else {
+                    matches!(
+                        (json_checkpoint, operator),
+                        (true, Operator::ScanJson(_)) | (false, Operator::ScanParquet(_))
+                    )
+                }
+            };
+            let valid = match plan.plan().nodes.len() {
+                2 => checkpoint_scan(op(0)) && matches!(op(1), Operator::Aggregate(_)),
+                4 => {
+                    matches!(op(0), Operator::ScanJson(_))
+                        && checkpoint_scan(op(1))
+                        && matches!(op(2), Operator::UnionAll(_))
+                        && matches!(op(3), Operator::Aggregate(_))
+                }
+                5 => {
+                    checkpoint_scan(op(0))
+                        && matches!(op(1), Operator::Filter(_))
+                        && matches!(op(2), Operator::Project(_))
+                        && matches!(op(3), Operator::Project(_))
+                        && matches!(op(4), Operator::Project(_))
+                }
+                13 => {
+                    matches!(op(0), Operator::ScanJson(_))
+                        && matches!(op(1), Operator::Filter(_))
+                        && matches!(op(2), Operator::Project(_))
+                        && matches!(op(3), Operator::Aggregate(_))
+                        && matches!(op(4), Operator::Filter(_))
+                        && matches!(op(5), Operator::Project(_))
+                        && checkpoint_scan(op(6))
+                        && matches!(op(7), Operator::Filter(_))
+                        && matches!(op(8), Operator::Project(_))
+                        && matches!(op(9), Operator::SemiJoin(_))
+                        && matches!(op(10), Operator::Project(_))
+                        && matches!(op(11), Operator::UnionAll(_))
+                        && matches!(op(12), Operator::Project(_))
+                }
+                _ => false,
+            };
+            if !valid {
+                return Err(OperationFailure::malformed_response());
+            }
+        }
         let mut facts = Self::default();
+        facts.checkpoint = checkpoint;
         for (index, node) in plan.plan().nodes.iter().enumerate() {
             facts.step(1, limits)?;
             add(&mut facts.nodes, 1, limits)?;
@@ -65,7 +122,32 @@ impl ClosedPlanFacts {
                 .and_then(|parent| crate::plan::closed_input_schema(plan.plan(), *parent));
             match &node.op {
                 Operator::ScanJson(scan) => {
-                    if !node.inputs.is_empty() || scan.files.len() != manifest.files().len() {
+                    if !node.inputs.is_empty()
+                        || scan.files.is_empty()
+                        || (!checkpoint && scan.files.len() != manifest.files().len())
+                    {
+                        return Err(OperationFailure::malformed_response());
+                    }
+                    facts.schema(&scan.schema, 0, limits)?;
+                    for name in &scan.file_constant_columns {
+                        facts.name(name, limits)?;
+                    }
+                    for file in &scan.files {
+                        facts.step(1, limits)?;
+                        add(&mut facts.files, 1, limits)?;
+                        add(&mut facts.json_pulls, 1, limits)?;
+                        add(
+                            &mut facts.file_url_bytes,
+                            file.meta.location.as_str().len(),
+                            limits,
+                        )?;
+                        for value in &file.file_constants {
+                            facts.scalar(value, 0, limits)?;
+                        }
+                    }
+                }
+                Operator::ScanParquet(scan) if checkpoint => {
+                    if !node.inputs.is_empty() || scan.files.is_empty() {
                         return Err(OperationFailure::malformed_response());
                     }
                     facts.schema(&scan.schema, 0, limits)?;
@@ -132,13 +214,62 @@ impl ClosedPlanFacts {
                         }
                     }
                 }
-                // No-checkpoint producers eliminate union/join arms in Kernel.
-                // This inventory never broadens the executor's admitted subset.
+                Operator::SemiJoin(join) if checkpoint => {
+                    if node.inputs.len() != 2 || join.probe_keys.len() != join.build_keys.len() {
+                        return Err(OperationFailure::malformed_response());
+                    }
+                    for path in join.probe_keys.iter().chain(&join.build_keys) {
+                        facts.path(path, limits)?;
+                    }
+                    // The closed lowerer expands the struct key into four
+                    // scalar paths on each side of the anti-join.
+                    for _ in 0..2 {
+                        for parts in [
+                            &["file_action_key", "path"][..],
+                            &["file_action_key", "deletionVector", "storageType"],
+                            &["file_action_key", "deletionVector", "pathOrInlineDv"],
+                            &["file_action_key", "deletionVector", "offset"],
+                        ] {
+                            for part in parts {
+                                add(&mut facts.path_components, 1, limits)?;
+                                facts.name(part, limits)?;
+                            }
+                        }
+                    }
+                }
+                Operator::UnionAll(_) if checkpoint && node.inputs.len() == 2 => {}
                 _ => return Err(OperationFailure::malformed_response()),
             }
         }
-        if facts.files != manifest.files().len() {
+        // A checkpoint at the requested version may retain that version's JSON
+        // commit solely as the latest-commit identity; the plan reads the checkpoint.
+        let retained_latest = checkpoint
+            && matches!(facts.nodes, 2 | 5)
+            && manifest.files().len() == facts.files + 1
+            && manifest.files().last().is_some_and(|file| {
+                file.path
+                    .rsplit('/')
+                    .next()
+                    .and_then(|name| name.strip_suffix(".json"))
+                    .and_then(|digits| (digits.len() == 20).then_some(digits))
+                    .and_then(|digits| digits.parse::<u64>().ok())
+                    == Some(manifest.version())
+            });
+        let expected_files = manifest
+            .files()
+            .len()
+            .checked_add(plan.sidecar_files().len().saturating_sub(1))
+            .ok_or_else(OperationFailure::malformed_response)?;
+        if facts.files != expected_files && !retained_latest {
             return Err(OperationFailure::malformed_response());
+        }
+        // The checkpoint scan's commit aggregate feeds both the surviving
+        // commit arm and the checkpoint anti-join. DataFusion opens it twice.
+        if facts.nodes == 13 {
+            facts.json_pulls = facts
+                .json_pulls
+                .checked_mul(2)
+                .ok_or_else(OperationFailure::malformed_response)?;
         }
         Ok(facts)
     }
@@ -429,4 +560,136 @@ fn borrowed_column_type<'a>(mut schema: &'a StructType, path: &ColumnName) -> Op
         schema = child;
     }
     Some(schema.field(last)?.data_type())
+}
+
+#[cfg(test)]
+mod checkpoint_tests {
+    use std::sync::Arc;
+
+    use datafusion::arrow::array::Int64Array;
+    use datafusion::arrow::datatypes::Schema;
+    use datafusion::execution::context::SessionContext;
+    use datafusion::execution::object_store::ObjectStoreUrl;
+    use datafusion_datasource_parquet::{
+        DefaultParquetFileReaderFactory, ParquetFileReaderFactory,
+    };
+    use delta_kernel::engine::arrow_conversion::TryIntoArrow;
+    use delta_kernel::plans::ir::nodes::Operator;
+    use delta_kernel::tasks::{
+        CpuSlice, EvaluationKey, FileDescriptor, ObjectIdentity, OperationTask, SnapshotLoadTask,
+        TaskId, TaskResponseV1, TaskStep,
+    };
+    use object_store::ObjectStoreExt;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn canonical_checkpoint_and_tail_metadata_plan_is_counted() {
+        let limits = TaskLimits::qualification();
+        let root = url::Url::parse("memory:///table/").unwrap();
+        let log_root = root.join("_delta_log/").unwrap();
+        let objects: [(&str, &[u8]); 3] = [
+            (
+                "00000000000000000005.checkpoint.parquet",
+                include_bytes!(
+                    "../tests/data/checkpoint_tail/00000000000000000005.checkpoint.parquet"
+                ),
+            ),
+            (
+                "00000000000000000006.json",
+                include_bytes!("../tests/data/checkpoint_tail/00000000000000000006.json"),
+            ),
+            (
+                "00000000000000000007.json",
+                include_bytes!("../tests/data/checkpoint_tail/00000000000000000007.json"),
+            ),
+        ];
+        let files = objects
+            .iter()
+            .enumerate()
+            .map(|(index, (name, bytes))| FileDescriptor {
+                path: log_root.join(name).unwrap().to_string(),
+                size: bytes.len() as u64,
+                modification_time: 0,
+                identity: ObjectIdentity::new([index as u8; 32]),
+            })
+            .collect();
+        let id = TaskId::allocate().unwrap();
+        let evaluation = EvaluationKey::allocate(id.get()).unwrap();
+        let mut task = SnapshotLoadTask::try_new(id, evaluation, &root, Some(7), limits).unwrap();
+        let cpu = CpuSlice::new(1024, 1 << 20, 256).unwrap();
+        let TaskStep::Execute(list) = task.start(cpu).unwrap() else {
+            panic!("listing expected");
+        };
+        let TaskStep::Execute(request) = task
+            .resume(
+                list.key,
+                Ok(TaskResponseV1::Listing {
+                    files,
+                    continuation: None,
+                }),
+                cpu,
+            )
+            .unwrap()
+        else {
+            panic!("checkpoint metadata evaluation expected");
+        };
+        let delta_kernel::tasks::TaskRequestV1::EvaluationStart { plan, .. } = request.operation
+        else {
+            panic!("evaluation expected");
+        };
+        let facts = ClosedPlanFacts::inspect(&plan, limits).unwrap();
+        assert_eq!(facts.nodes, 4);
+        assert_eq!(facts.files, 3);
+        let memory = Arc::new(object_store::memory::InMemory::new());
+        for (name, bytes) in objects {
+            memory
+                .put(
+                    &object_store::path::Path::from(format!("table/_delta_log/{name}")),
+                    bytes::Bytes::copy_from_slice(bytes).into(),
+                )
+                .await
+                .unwrap();
+        }
+        let store: Arc<dyn object_store::ObjectStore> = memory;
+        let reader: Arc<dyn ParquetFileReaderFactory> =
+            Arc::new(DefaultParquetFileReaderFactory::new(Arc::clone(&store)));
+        let logical = crate::plan::lower_plan(
+            plan.plan(),
+            Some((
+                plan.log_identity_manifest().unwrap(),
+                &[],
+                &store,
+                Some(&reader),
+            )),
+        )
+        .unwrap();
+        let session = SessionContext::new();
+        session.register_object_store(ObjectStoreUrl::parse("memory:///").unwrap().as_ref(), store);
+        let batches = session
+            .execute_logical_plan(logical)
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        assert_eq!(
+            batches.iter().map(|batch| batch.num_rows()).sum::<usize>(),
+            1
+        );
+        let Operator::Aggregate(aggregate) = &plan.plan().nodes.last().unwrap().op else {
+            panic!("aggregate expected")
+        };
+        let expected: Schema = aggregate.schema.as_ref().try_into_arrow().unwrap();
+        crate::result_schema::rebind(batches[0].clone(), Arc::new(expected)).unwrap();
+        for name in ["protocol_version", "metadata_version"] {
+            let version = batches[0]
+                .column_by_name(name)
+                .unwrap()
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            assert_eq!(version.value(0), 5);
+        }
+    }
 }

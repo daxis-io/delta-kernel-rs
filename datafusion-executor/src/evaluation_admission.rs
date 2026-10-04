@@ -31,6 +31,7 @@ pub(crate) fn schema_peak(
     for node in &plan.plan().nodes {
         let schema = match &node.op {
             Operator::ScanJson(op) => Some(&op.schema),
+            Operator::ScanParquet(op) => Some(&op.schema),
             Operator::Project(op) => Some(&op.schema),
             Operator::Aggregate(op) => Some(&op.schema),
             _ => None,
@@ -55,14 +56,34 @@ pub(crate) fn prepare(
     input: &LogInput,
     facts: &ClosedPlanFacts,
     conversions: usize,
+    parquet: Option<(usize, usize)>,
     limits: TaskLimits,
 ) -> Result<PreparedEvaluation, OperationFailure> {
-    let bytes = input
+    let retained_json_bytes = input
         .reads
         .iter()
         .try_fold(0usize, |n, r| n.checked_add(r.bytes.len()))
         .ok_or_else(|| overflow(limits))?;
-    let rows = input.framing.records;
+    // A sidecar plan scans the JSON tail, not the checkpoint's protocol,
+    // metadata, and sidecar records. Their retained byte owners remain charged.
+    let (checkpoint_bytes, checkpoint_records) = if plan.sidecar_files().is_empty() {
+        (0, 0)
+    } else {
+        (input.checkpoint_json_bytes, input.checkpoint_json_records)
+    };
+    let json_bytes = retained_json_bytes
+        .checked_sub(checkpoint_bytes)
+        .ok_or_else(|| overflow(limits))?;
+    let bytes = json_bytes
+        .checked_add(parquet.map_or(0, |(_, decoded_bytes)| decoded_bytes))
+        .ok_or_else(|| overflow(limits))?;
+    let rows = input
+        .framing
+        .records
+        .checked_sub(checkpoint_records)
+        .ok_or_else(|| overflow(limits))?
+        .checked_add(parquet.map_or(0, |(rows, _)| rows))
+        .ok_or_else(|| overflow(limits))?;
     let mut decoder = 0;
     let mut states = 0;
     let mut keys = 0;
@@ -74,6 +95,7 @@ pub(crate) fn prepare(
     for (index, node) in plan.plan().nodes.iter().enumerate() {
         let schema = match &node.op {
             Operator::ScanJson(op) => Some(&op.schema),
+            Operator::ScanParquet(op) => Some(&op.schema),
             Operator::Project(op) => Some(&op.schema),
             Operator::Aggregate(op) => Some(&op.schema),
             _ => None,
@@ -128,11 +150,11 @@ pub(crate) fn prepare(
     let planning = crate::planning_allocation::preflight(facts, conversions, limits)?;
     let cases = crate::case_allocation::peak(facts, max_headers, max_schema, bytes, limits)?;
     let functions = crate::function_allocation::peak(facts, max_headers, limits)?;
-    let store = crate::log_store::AdmittedLogStore::owner_peak(input, facts.files, limits)?;
+    let store = crate::log_store::AdmittedLogStore::owner_peak(input, facts.json_pulls, limits)?;
     let common = sum(
         &[
             store,
-            crate::metadata_session::bootstrap_peak(limits)?,
+            crate::metadata_session::bootstrap_peak(limits, facts.checkpoint)?,
             crate::evaluation_frames::peak(limits)?,
             crate::execution_aux::peak(limits)?,
             crate::file_pipeline_allocation::peak(facts, limits)?,

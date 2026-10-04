@@ -5,11 +5,13 @@ use std::mem::size_of;
 use std::pin::Pin;
 use std::sync::Arc;
 
+use datafusion::arrow::array::RecordBatch;
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::execution::context::SessionContext;
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datafusion::execution::object_store::ObjectStoreUrl;
 use datafusion::physical_plan::SendableRecordBatchStream;
+use datafusion_datasource_parquet::ParquetFileReaderFactoryResolver;
 use delta_kernel::tasks::*;
 use futures::StreamExt;
 
@@ -60,6 +62,8 @@ struct Active {
     evaluation: EvaluationKey,
     limits: EvaluationLimits,
     stream: SendableRecordBatchStream,
+    pending: Option<RecordBatch>,
+    input_rows: usize,
     expected: SchemaRef,
     page: PageEnvelope,
     host_retained_bytes: usize,
@@ -135,16 +139,19 @@ impl<'a> JsonTaskHost<'a> {
                 &'static mut JsonTaskHost<'static>,
                 &'static TaskRequestV1,
                 PendingWork<'static>,
-            )| host.complete_guarded(request, EvaluationUsage::default(), work),
+            )| host.complete_guarded(request, None, EvaluationUsage::default(), work),
         )
     }
     async fn complete_guarded(
         &mut self,
         request: &TaskRequestV1,
+        expected_identity: Option<ObjectIdentity>,
         usage: EvaluationUsage,
         work: PendingWork<'_>,
     ) -> Result<AdmittedAsyncEffect, OperationFailure> {
-        let result = self.complete_unboxed(request, usage, work).await;
+        let result = self
+            .complete_unboxed(request, expected_identity, usage, work)
+            .await;
         match result {
             Ok(effect) => Ok(effect),
             Err(error) => {
@@ -182,9 +189,19 @@ impl<'a> JsonTaskHost<'a> {
         }
         Ok(())
     }
+    fn reserve_io(&self, path: &String, work: &PendingWork<'_>) -> Result<(), OperationFailure> {
+        let bytes = self
+            .fixed
+            .checked_add(work.retained_task_bytes())
+            .and_then(|n| n.checked_add(size_of::<TaskRequest>()))
+            .and_then(|n| n.checked_add(path.capacity()))
+            .ok_or_else(OperationFailure::malformed_response)?;
+        self.reserve(bytes)
+    }
     async fn complete_unboxed(
         &mut self,
         request: &TaskRequestV1,
+        expected_identity: Option<ObjectIdentity>,
         usage: EvaluationUsage,
         work: PendingWork<'_>,
     ) -> Result<AdmittedAsyncEffect, OperationFailure> {
@@ -262,6 +279,46 @@ impl<'a> JsonTaskHost<'a> {
                 work.charge(cursors)?;
                 Ok(AdmittedAsyncEffect::Io(AdmittedIoEffect::Listing(page)))
             }
+            TaskRequestV1::Read {
+                path,
+                offset,
+                length,
+            } if !self.started => {
+                self.reserve_io(path, &work)?;
+                let read = self
+                    .storage
+                    .read_exact(path, expected_identity, *offset, *length, self.limits)
+                    .await?;
+                Ok(AdmittedAsyncEffect::Io(AdmittedIoEffect::Read(read)))
+            }
+            TaskRequestV1::Head { path } if !self.started => {
+                self.reserve_io(path, &work)?;
+                let head = self.storage.head(path).await?;
+                Ok(AdmittedAsyncEffect::Io(AdmittedIoEffect::Head(head)))
+            }
+            TaskRequestV1::Footer { path, size, limits } if !self.started => {
+                self.reserve_io(path, &work)?;
+                let identity =
+                    expected_identity.ok_or_else(OperationFailure::malformed_response)?;
+                let footer = self.storage.footer(path, identity, *size, *limits).await?;
+                Ok(AdmittedAsyncEffect::Io(AdmittedIoEffect::Footer(footer)))
+            }
+            TaskRequestV1::SidecarProbe { path, size } if !self.started => {
+                self.reserve_io(path, &work)?;
+                let identity =
+                    expected_identity.ok_or_else(OperationFailure::malformed_response)?;
+                let bytes =
+                    usize::try_from(*size).map_err(|_| OperationFailure::malformed_response())?;
+                work.charge(bytes)?;
+                work.charge(self.limits.limit(Resource::ListingDescriptorBytes))?;
+                let sidecars = self
+                    .storage
+                    .probe_sidecar(path, identity, *size, self.limits)
+                    .await?;
+                Ok(AdmittedAsyncEffect::Io(AdmittedIoEffect::SidecarProbe(
+                    sidecars,
+                )))
+            }
             TaskRequestV1::EvaluationStart {
                 evaluation,
                 plan,
@@ -303,15 +360,91 @@ impl<'a> JsonTaskHost<'a> {
                 .map_err(OperationFailure::from)?,
         )?;
         let facts = ClosedPlanFacts::inspect(plan, self.limits)?;
+        let parquet_checkpoint = facts.checkpoint
+            && (!plan.sidecar_files().is_empty()
+                || plan
+                    .log_identity_manifest()
+                    .and_then(|manifest| manifest.files().first())
+                    .is_some_and(|file| file.path.ends_with(".parquet")));
+        let reader = if parquet_checkpoint {
+            let state = self.session.state_ref();
+            let guard = state.read();
+            Some(
+                guard
+                    .config()
+                    .get_extension::<ParquetFileReaderFactoryResolver>()
+                    .ok_or_else(OperationFailure::malformed_response)?
+                    .resolve(),
+            )
+        } else {
+            None
+        };
         work.charge(crate::evaluation_work::preparation(&facts, self.limits)?)?;
         let conversions = crate::evaluation_admission::schema_peak(plan, self.limits)?;
         let manifest = plan
             .log_identity_manifest()
             .ok_or_else(OperationFailure::malformed_response)?
             .clone();
+        let parquet_files = if plan.sidecar_files().is_empty() {
+            manifest.files()
+        } else {
+            plan.sidecar_files()
+        };
+        let parquet = if parquet_checkpoint {
+            let mut totals = (0usize, 0usize);
+            let mut parts = 0usize;
+            for file in parquet_files
+                .iter()
+                .filter(|file| !file.path.ends_with(".json"))
+            {
+                if !file.path.contains(".checkpoint.") || !file.path.ends_with(".parquet") {
+                    return Err(OperationFailure::malformed_response());
+                }
+                work.charge(1)?;
+                let input = self.storage.parquet_input(file, self.limits).await?;
+                if input.identity != file.identity {
+                    return Err(OperationFailure::malformed_response());
+                }
+                totals.0 = totals.0.checked_add(input.rows).ok_or_else(|| {
+                    exhausted(
+                        Resource::Records,
+                        self.limits.limit(Resource::Records),
+                        usize::MAX,
+                    )
+                })?;
+                totals.1 = totals.1.checked_add(input.decoded_bytes).ok_or_else(|| {
+                    exhausted(
+                        Resource::DecodedBytes,
+                        self.limits.limit(Resource::DecodedBytes),
+                        usize::MAX,
+                    )
+                })?;
+                for (resource, observed) in [
+                    (Resource::Records, totals.0),
+                    (Resource::DecodedBytes, totals.1),
+                ] {
+                    if observed > self.limits.limit(resource) {
+                        return Err(exhausted(resource, self.limits.limit(resource), observed));
+                    }
+                }
+                parts += 1;
+            }
+            if parts == 0 {
+                return Err(OperationFailure::malformed_response());
+            }
+            Some(totals)
+        } else {
+            None
+        };
         let bytes = manifest
             .files()
             .iter()
+            .filter(|file| file.path.ends_with(".json"))
+            .chain(
+                parquet_files
+                    .iter()
+                    .filter(|file| !file.path.ends_with(".json")),
+            )
             .try_fold(0usize, |n, f| {
                 usize::try_from(f.size)
                     .ok()
@@ -324,6 +457,16 @@ impl<'a> JsonTaskHost<'a> {
                     usize::MAX,
                 )
             })?;
+        let json_bytes = manifest
+            .files()
+            .iter()
+            .filter(|file| file.path.ends_with(".json"))
+            .try_fold(0usize, |n, file| {
+                usize::try_from(file.size)
+                    .ok()
+                    .and_then(|size| n.checked_add(size))
+            })
+            .ok_or_else(OperationFailure::malformed_response)?;
         let input_headers = size_of::<crate::log_input::LogInput>()
             .checked_add(
                 facts
@@ -366,7 +509,7 @@ impl<'a> JsonTaskHost<'a> {
             .and_then(|n| n.checked_add(self.fixed))
             .and_then(|n| n.checked_add(simultaneous))
             .ok_or_else(OperationFailure::malformed_response)?;
-        work.charge(bytes)?; // lexical framing before any byte is parsed
+        work.charge(json_bytes)?; // only JSON bytes enter lexical framing
         let input = crate::log_input::LogInput::load(
             manifest.clone(),
             self.storage.as_ref(),
@@ -374,8 +517,14 @@ impl<'a> JsonTaskHost<'a> {
             other,
         )
         .await?;
-        let prepared =
-            crate::evaluation_admission::prepare(plan, &input, &facts, conversions, self.limits)?;
+        let prepared = crate::evaluation_admission::prepare(
+            plan,
+            &input,
+            &facts,
+            conversions,
+            parquet,
+            self.limits,
+        )?;
         self.reserve(prepared.peak)?;
         let host_retained_bytes = prepared.peak.max(initial);
         // Kernel's individually source-preflighted materialization follows
@@ -389,25 +538,49 @@ impl<'a> JsonTaskHost<'a> {
         )?;
         work.charge(crate::evaluation_work::planning(&facts, self.limits)?)?;
         let store: Arc<dyn object_store::ObjectStore> = Arc::new(
-            crate::log_store::AdmittedLogStore::try_new(input, facts.files, self.limits)?,
+            crate::log_store::AdmittedLogStore::try_new(input, facts.json_pulls, self.limits)?,
         );
-        let logical = crate::plan::lower_plan(plan.plan(), Some((&manifest, &store)))
-            .map_err(engine_error)?;
-        let state = crate::metadata_session::new(self.session).map_err(engine_error)?;
+        let logical = crate::plan::lower_plan(
+            plan.plan(),
+            Some((&manifest, plan.sidecar_files(), &store, reader.as_ref())),
+        )
+        .map_err(engine_error)?;
+        let state =
+            crate::metadata_session::new(self.session, facts.checkpoint).map_err(engine_error)?;
         let planner = datafusion::physical_planner::DefaultPhysicalPlanner::default();
         let physical = planner
             .create_physical_plan_unboxed(&logical, &state)
             .await
             .map_err(engine_error)?;
+        let partitions = physical
+            .properties()
+            .output_partitioning()
+            .partition_count();
+        let physical: Arc<dyn datafusion::physical_plan::ExecutionPlan> =
+            if facts.nodes == 13 && partitions == 2 {
+                Arc::new(
+                    datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec::new(
+                        physical,
+                    ),
+                )
+            } else if partitions == 1 {
+                physical
+            } else {
+                return Err(OperationFailure::malformed_response());
+            };
         drop(logical);
         // Source and aggregate work is paid once before the first stream is
         // created/polled. Later pages only expose already covered output rows.
-        work.charge(crate::evaluation_work::execution(
+        let decoded_input = json_bytes
+            .checked_add(parquet.map_or(0, |(_, decoded_bytes)| decoded_bytes))
+            .ok_or_else(OperationFailure::malformed_response)?;
+        let execution_work = crate::evaluation_work::execution(
             &facts,
             prepared.input_rows,
-            bytes,
+            decoded_input,
             self.limits,
-        )?)?;
+        )?;
+        work.charge(execution_work)?;
         let stream = physical
             .execute(0, state.task_ctx())
             .map_err(engine_error)?;
@@ -415,6 +588,8 @@ impl<'a> JsonTaskHost<'a> {
             evaluation,
             limits: evaluation_limits,
             stream,
+            pending: None,
+            input_rows: prepared.input_rows,
             expected: prepared.expected,
             page: prepared.page,
             host_retained_bytes,
@@ -475,10 +650,24 @@ impl<'a> JsonTaskHost<'a> {
                 return Err(exhausted(resource, limit, observed));
             }
         }
-        let page = match active.stream.next().await {
+        let next = match active.pending.take() {
+            Some(batch) => Some(Ok(batch)),
+            None => active.stream.next().await,
+        };
+        let page = match next {
             Some(batch) => {
+                let batch = batch.map_err(engine_error)?;
+                if batch.num_rows() > active.input_rows {
+                    return Err(OperationFailure::malformed_response());
+                }
+                let page_batch = if batch.num_rows() > 1 {
+                    active.pending = Some(batch.slice(1, batch.num_rows() - 1));
+                    batch.slice(0, 1)
+                } else {
+                    batch
+                };
                 let data = AdmittedPageData::new(
-                    batch.map_err(engine_error)?,
+                    page_batch,
                     active.expected.clone(),
                     active.page,
                     self.lease
@@ -501,11 +690,11 @@ impl AdmittedAsyncHost for JsonTaskHost<'_> {
     fn complete<'a>(
         &'a mut self,
         request: &'a TaskRequestV1,
-        _: Option<ObjectIdentity>,
+        expected_identity: Option<ObjectIdentity>,
         usage: EvaluationUsage,
         work: PendingWork<'a>,
     ) -> Pin<Box<dyn Future<Output = Result<AdmittedAsyncEffect, OperationFailure>> + 'a>> {
-        Box::pin(self.complete_guarded(request, usage, work))
+        Box::pin(self.complete_guarded(request, expected_identity, usage, work))
     }
 
     fn cancel(&mut self) {

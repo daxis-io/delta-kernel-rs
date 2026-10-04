@@ -104,6 +104,7 @@ impl LogIdentityManifest {
     pub(crate) fn select_log_segment(
         &mut self,
         table_root: &url::Url,
+        requested: Option<u64>,
         limits: &TaskLimits,
     ) -> Result<crate::log_segment::LogSegment, OperationFailure> {
         if table_root.cannot_be_a_base()
@@ -111,6 +112,7 @@ impl LogIdentityManifest {
             || table_root.fragment().is_some()
             || !table_root.path().ends_with('/')
             || self.log_root.strip_prefix(table_root.as_str()) != Some("_delta_log/")
+            || requested.is_some_and(|version| version > i64::MAX as u64)
         {
             return Err(OperationFailure::malformed_response());
         }
@@ -156,14 +158,18 @@ impl LogIdentityManifest {
                 return Err(OperationFailure::malformed_response());
             }
             let listed = crate::log_segment_files::LogSegmentFiles::build_log_segment_files(
-                commits.into_iter().map(Ok),
+                commits
+                    .into_iter()
+                    .filter(|file| requested.is_none_or(|version| file.version <= version))
+                    .map(Ok),
                 Vec::new(),
                 0,
-                None,
+                requested,
             )
             .map_err(|error| OperationFailure::new(super::FailureKind::Engine, error))?;
-            let segment = crate::log_segment::LogSegment::try_new(listed, log_root, None, None)
-                .map_err(|error| OperationFailure::new(super::FailureKind::Engine, error))?;
+            let segment =
+                crate::log_segment::LogSegment::try_new(listed, log_root, requested, None)
+                    .map_err(|error| OperationFailure::new(super::FailureKind::Engine, error))?;
             if segment.checkpoint_version.is_none()
                 && segment
                     .listed
@@ -177,23 +183,42 @@ impl LogIdentityManifest {
                     crate::Error::MissingVersion,
                 ));
             }
-            // Keep the discovery identities only for the canonical selector's read closure.
+            // Both selected lists are path ordered, like the admitted discovery page.
+            let mut commits = segment.listed.ascending_commit_files.iter().peekable();
+            let mut parts = segment.listed.checkpoint_parts.iter().peekable();
+            let latest = segment.listed.latest_commit_file.as_ref();
             self.files.retain(|file| {
-                [
-                    &segment.listed.ascending_commit_files,
-                    &segment.listed.checkpoint_parts,
-                ]
-                .into_iter()
-                .any(|selected| {
-                    selected
-                        .binary_search_by(|entry| entry.location.location.as_str().cmp(&file.path))
-                        .is_ok()
-                })
+                let path = file.path.as_str();
+                while commits
+                    .peek()
+                    .is_some_and(|entry| entry.location.location.as_str() < path)
+                {
+                    commits.next();
+                }
+                while parts
+                    .peek()
+                    .is_some_and(|entry| entry.location.location.as_str() < path)
+                {
+                    parts.next();
+                }
+                commits
+                    .peek()
+                    .is_some_and(|entry| entry.location.location.as_str() == path)
+                    || parts
+                        .peek()
+                        .is_some_and(|entry| entry.location.location.as_str() == path)
+                    || latest.is_some_and(|entry| entry.location.location.as_str() == path)
             });
             // A subset of the checked sum established by try_new cannot overflow.
             self.path_bytes = self.files.iter().map(|file| file.path.len()).sum();
             self.version = segment.end_version;
             return Ok(segment);
+        }
+        if requested.is_some_and(|version| version != self.version) {
+            return Err(OperationFailure::new(
+                super::FailureKind::Engine,
+                crate::Error::MissingVersion,
+            ));
         }
         let latest = commits.last().cloned();
         Ok(crate::log_segment::LogSegment {
@@ -306,6 +331,16 @@ pub(crate) fn commit_version(root: &str, path: &str) -> Option<u64> {
         })
 }
 
+/// Parses the version prefix of a checkpoint candidate without allocating.
+/// The canonical selector validates the complete checkpoint name after discovery.
+pub(crate) fn checkpoint_version(root: &str, path: &str) -> Option<u64> {
+    let name = path.strip_prefix(root)?;
+    if !name.get(20..)?.starts_with(".checkpoint.") {
+        return None;
+    }
+    name.get(..20)?.parse().ok()
+}
+
 fn check(resource: Resource, observed: usize, limits: &TaskLimits) -> Result<(), OperationFailure> {
     if observed > limits.limit(resource) {
         return Err(ResourceExhausted {
@@ -344,7 +379,7 @@ mod tests {
         ] {
             for version in 5..=7 {
                 let mut names = vec![checkpoint.to_owned()];
-                names.extend((6..=version).map(|v| format!("{v:020}.json")));
+                names.extend((6..=7).map(|v| format!("{v:020}.json")));
                 let files = names
                     .iter()
                     .map(|name| FileDescriptor {
@@ -356,7 +391,9 @@ mod tests {
                     .collect();
                 let mut manifest =
                     LogIdentityManifest::try_new(log_root.clone(), files, &limits).unwrap();
-                let segment = manifest.select_log_segment(&root, &limits).unwrap();
+                let segment = manifest
+                    .select_log_segment(&root, Some(version), &limits)
+                    .unwrap();
                 assert_eq!(manifest.version(), version);
                 assert_eq!(segment.end_version, version);
                 assert_eq!(segment.checkpoint_version, Some(5));
@@ -372,6 +409,39 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn exact_checkpoint_selection_retains_same_version_commit_identity() {
+        let limits = TaskLimits::qualification();
+        let root = url::Url::parse("https://example.com/table/").unwrap();
+        let log_root = root.join("_delta_log/").unwrap().to_string();
+        let names = [
+            "00000000000000000005.checkpoint.parquet",
+            "00000000000000000005.json",
+            "00000000000000000006.json",
+            "00000000000000000007.json",
+        ];
+        let files = names
+            .iter()
+            .enumerate()
+            .map(|(index, name)| FileDescriptor {
+                path: format!("{log_root}{name}"),
+                size: 1,
+                modification_time: 0,
+                identity: ObjectIdentity::new([index as u8; 32]),
+            })
+            .collect();
+        let mut manifest = LogIdentityManifest::try_new(log_root, files, &limits).unwrap();
+        let segment = manifest
+            .select_log_segment(&root, Some(5), &limits)
+            .unwrap();
+        assert_eq!(segment.end_version, 5);
+        assert_eq!(segment.checkpoint_version, Some(5));
+        assert_eq!(manifest.files().len(), 2);
+        assert!(manifest.files()[0].path.ends_with(names[0]));
+        assert!(manifest.files()[1].path.ends_with(names[1]));
+        assert_eq!(manifest.files()[1].identity, ObjectIdentity::new([1; 32]));
     }
 
     #[test]
@@ -400,7 +470,7 @@ mod tests {
                 })
                 .collect();
             let result = LogIdentityManifest::try_new(log_root.clone(), files, &limits)
-                .and_then(|mut manifest| manifest.select_log_segment(&root, &limits));
+                .and_then(|mut manifest| manifest.select_log_segment(&root, None, &limits));
             assert!(result.is_err(), "incomplete history accepted: {names:?}");
         }
     }
@@ -432,6 +502,7 @@ mod tests {
         let failure = manifest
             .select_log_segment(
                 &root,
+                None,
                 &limits.with_limit(Resource::TaskStateBytes, peak - 1),
             )
             .unwrap_err();
@@ -441,7 +512,7 @@ mod tests {
             names.len(),
             "refusal must not mutate discovery"
         );
-        let segment = manifest.select_log_segment(&root, &limits).unwrap();
+        let segment = manifest.select_log_segment(&root, None, &limits).unwrap();
         assert_eq!(manifest.version(), 6);
         assert_eq!(segment.checkpoint_version, Some(5));
         assert_eq!(segment.listed.checkpoint_parts.len(), 2);
@@ -470,7 +541,11 @@ mod tests {
         let mut manifest = LogIdentityManifest::try_new(log_root, vec![file], &limits).unwrap();
         let peak = manifest.segment_owner_peak(&limits).unwrap();
         let segment = manifest
-            .select_log_segment(&root, &limits.with_limit(Resource::TaskStateBytes, peak))
+            .select_log_segment(
+                &root,
+                None,
+                &limits.with_limit(Resource::TaskStateBytes, peak),
+            )
             .unwrap();
         assert_eq!(
             segment.listed.ascending_commit_files[0]
@@ -482,6 +557,7 @@ mod tests {
         let failure = manifest
             .select_log_segment(
                 &root,
+                None,
                 &limits.with_limit(Resource::TaskStateBytes, peak - 1),
             )
             .unwrap_err();
@@ -490,7 +566,7 @@ mod tests {
         let other = url::Url::parse("https://other.example/table/").unwrap();
         assert_eq!(
             manifest
-                .select_log_segment(&other, &limits)
+                .select_log_segment(&other, None, &limits)
                 .unwrap_err()
                 .kind(),
             FailureKind::MalformedResponse

@@ -67,6 +67,7 @@ pub struct AdmittedPlan {
     metadata_bytes: usize,
     metadata_source: Box<[OwnedMetadataEntry]>,
     log_manifest: Option<Arc<super::LogIdentityManifest>>,
+    sidecar_files: Box<[super::FileDescriptor]>,
 }
 
 impl AdmittedPlan {
@@ -264,6 +265,7 @@ impl AdmittedPlan {
             metadata_bytes: metadata_dynamic,
             metadata_source,
             log_manifest: None,
+            sidecar_files: Box::new([]),
         })
     }
 
@@ -331,6 +333,11 @@ impl AdmittedPlan {
     /// Borrows the immutable JSON discovery provenance supplied by a concrete task producer.
     pub fn log_identity_manifest(&self) -> Option<&Arc<super::LogIdentityManifest>> {
         self.log_manifest.as_ref()
+    }
+
+    /// Sidecars identified from checkpoint actions by the same admitted authority.
+    pub fn sidecar_files(&self) -> &[super::FileDescriptor] {
+        &self.sidecar_files
     }
 
     /// Borrows admitted IR during host compilation. The host is responsible for admitting any
@@ -579,11 +586,12 @@ fn retained_backing_diagnostic(plan: &Plan, source: &[OwnedMetadataEntry]) -> us
 
 // These are closed allocation-owning producers, not admission of a caller-supplied Plan. Both
 // builders below use fixed system schemas and fixed expression trees. JSON task scans disable
-// stats, partitions and predicates. ScanBuilder scratch still depends on the user schema and
-// configuration, and is admitted separately by preflight_scan before ScanBuilder is called.
-// The envelope includes builder scratch, Arc/Vec/map containers, fixed system-schema clones and
-// expressions. Per-file allowance includes ParsedLogPath/FileMeta/ScanFile/scalar containers and
-// all URL/string clones. Admission precedes the first builder call; final inspection is diagnostic.
+// stats, typed partition parsing, row transforms and predicates. ScanBuilder scratch still depends
+// on the user schema and configuration, and is admitted separately by preflight_scan before
+// ScanBuilder is called. The envelope includes builder scratch, Arc/Vec/map containers, fixed
+// system-schema clones and expressions. Per-file allowance includes
+// ParsedLogPath/FileMeta/ScanFile/scalar containers and all URL/string clones. Admission precedes
+// the first builder call; final inspection is diagnostic.
 const JSON_PLAN_FIXED_ENCODING: usize = super::json_producer_shape::FIXED_ENCODING;
 // PM is ScanJson + Aggregate. Live-add is ScanJson, Filter, Project,
 // Aggregate, Filter, Project, and the existing scan-row Project.
@@ -601,21 +609,52 @@ impl JsonPlanBudget {
         self.work
     }
 
-    pub(crate) fn producer_work(
-        files: usize,
-        root_bytes: usize,
+    fn admit_sidecar(
+        &mut self,
+        sidecar: &super::FileDescriptor,
         limits: &TaskLimits,
-    ) -> Result<usize, PlanAdmissionError> {
-        let work = root_bytes
-            .checked_add(25)
-            .and_then(|n| n.checked_mul(files))
-            .and_then(|n| n.checked_add(root_bytes))
-            .and_then(|paths| super::json_producer_shape::work_units(files, paths))
-            .ok_or(PlanAdmissionError::ResourceExhausted(ResourceExhausted {
+    ) -> Result<(), PlanAdmissionError> {
+        let path = sidecar.path.len();
+        let owners = checked_mul(sidecar.path.capacity(), 4, Resource::TaskStateBytes, limits)?;
+        let owners = checked_add(
+            owners,
+            size_of::<super::FileDescriptor>()
+                + 2 * size_of::<crate::plans::ir::nodes::ScanFile>()
+                + 2 * size_of::<Scalar>(),
+            Resource::TaskStateBytes,
+            limits,
+        )?;
+        self.backing = checked_add(self.backing, owners, Resource::TaskStateBytes, limits)?;
+        let encoded = checked_add(
+            7 * super::plan_shape::FIELD_BOUND,
+            path,
+            Resource::PlanEncodedBytes,
+            limits,
+        )?;
+        self.encoded = checked_add(self.encoded, encoded, Resource::PlanEncodedBytes, limits)?;
+        let work = super::json_producer_shape::work_units(1, path).ok_or(
+            PlanAdmissionError::ResourceExhausted(ResourceExhausted {
                 resource: Resource::WorkUnits,
                 limit: limits.limit(Resource::WorkUnits),
                 observed: usize::MAX,
-            }))?;
+            }),
+        )?;
+        self.work = checked_add(self.work, work, Resource::WorkUnits, limits)?;
+        Ok(())
+    }
+
+    pub(crate) fn producer_work(
+        files: usize,
+        path_bytes: usize,
+        limits: &TaskLimits,
+    ) -> Result<usize, PlanAdmissionError> {
+        let work = super::json_producer_shape::work_units(files, path_bytes).ok_or(
+            PlanAdmissionError::ResourceExhausted(ResourceExhausted {
+                resource: Resource::WorkUnits,
+                limit: limits.limit(Resource::WorkUnits),
+                observed: usize::MAX,
+            }),
+        )?;
         check_limit(Resource::WorkUnits, work, limits)?;
         Ok(work)
     }
@@ -654,6 +693,60 @@ impl JsonPlanBudget {
         Ok(budget)
     }
 
+    pub(crate) fn preflight_checkpoint_scan(
+        manifest: &super::LogIdentityManifest,
+        schema: &StructType,
+        configuration: &crate::table_configuration::TableConfiguration,
+        snapshot_bytes: usize,
+        limits: &TaskLimits,
+    ) -> Result<Self, PlanAdmissionError> {
+        let mut budget =
+            Self::preflight_scan(manifest, schema, configuration, snapshot_bytes, limits)?;
+        let extra = super::json_producer_shape::fixed_owner_peak().ok_or(
+            PlanAdmissionError::ResourceExhausted(ResourceExhausted {
+                resource: Resource::TaskStateBytes,
+                limit: limits.limit(Resource::TaskStateBytes),
+                observed: usize::MAX,
+            }),
+        )?;
+        budget.backing = checked_add(budget.backing, extra, Resource::TaskStateBytes, limits)?;
+        budget.fixed_backing = checked_add(
+            budget.fixed_backing,
+            extra,
+            Resource::MetadataAllocatedBytes,
+            limits,
+        )?;
+        budget.encoded = checked_add(
+            budget.encoded,
+            JSON_PLAN_FIXED_ENCODING,
+            Resource::PlanEncodedBytes,
+            limits,
+        )?;
+        budget.work = checked_add(
+            budget.work,
+            super::json_producer_shape::checkpoint_scan_extra_work().ok_or(
+                PlanAdmissionError::ResourceExhausted(ResourceExhausted {
+                    resource: Resource::WorkUnits,
+                    limit: limits.limit(Resource::WorkUnits),
+                    observed: usize::MAX,
+                }),
+            )?,
+            Resource::WorkUnits,
+            limits,
+        )?;
+        check_limit(
+            Resource::PlanNodes,
+            super::json_producer_shape::CHECKPOINT_SCAN_NODES,
+            limits,
+        )?;
+        check_limit(
+            Resource::PlanDepth,
+            super::json_producer_shape::CHECKPOINT_SCAN_NODES,
+            limits,
+        )?;
+        Ok(budget)
+    }
+
     pub(crate) fn preflight(
         manifest: &super::LogIdentityManifest,
         limits: &TaskLimits,
@@ -661,7 +754,14 @@ impl JsonPlanBudget {
         // Fresh scan construction checks its complete known producer work before
         // its first descriptor/schema preflight. Snapshot construction prepays
         // this same amount on its existing cumulative ledger before calling us.
-        let work = Self::producer_work(manifest.files().len(), manifest.log_root().len(), limits)?;
+        let path_bytes = manifest
+            .path_bytes()
+            .ok_or(PlanAdmissionError::ResourceExhausted(ResourceExhausted {
+                resource: Resource::WorkUnits,
+                limit: limits.limit(Resource::WorkUnits),
+                observed: usize::MAX,
+            }))?;
+        let work = Self::producer_work(manifest.files().len(), path_bytes, limits)?;
         check_limit(Resource::PlanNodes, JSON_PLAN_MAX_NODES, limits)?;
         check_limit(Resource::PlanDepth, JSON_PLAN_MAX_NODES, limits)?;
         // Five serialized system roots, their fields and nested DataTypes.
@@ -740,9 +840,11 @@ fn json_file_plan_owners(manifest: &super::LogIdentityManifest) -> Option<usize>
     let containers = vector_peak::<crate::path::ParsedLogPath>(count)?
         .checked_add(vector_peak::<ScanFile>(count)?.checked_mul(3)?)?;
     manifest.files().iter().try_fold(containers, |total, file| {
+        let name_bytes = file.path.len().checked_sub(manifest.log_root().len())?;
         total
             .checked_add(file.path.len().checked_mul(3)?)?
-            .checked_add(25 + "json".len())?
+            // ParsedLogPath owns the full filename and an extension no longer than it.
+            .checked_add(name_bytes.checked_mul(2)?)?
             .checked_add(vector_peak::<Scalar>(1)?.checked_mul(2)?)
     })
 }
@@ -754,9 +856,6 @@ impl AdmittedPlan {
         limits: &TaskLimits,
     ) -> Result<Self, PlanAdmissionError> {
         let budget = JsonPlanBudget::preflight(&manifest, limits)?;
-        if segment.checkpoint_version.is_some() || !segment.listed.checkpoint_parts.is_empty() {
-            return Err(PlanAdmissionError::InvalidShape);
-        }
         let plan = segment
             .protocol_metadata_plan()
             .map_err(|_| PlanAdmissionError::InvalidShape)?;
@@ -771,12 +870,99 @@ impl AdmittedPlan {
             let scan = snapshot
                 .scan_builder()
                 .with_stats(crate::scan::StatsOptions::none())
+                .without_row_transforms()
                 .build()
                 .map_err(|_| PlanAdmissionError::InvalidShape)?;
             scan.json_task_scan_plan()
                 .map_err(|_| PlanAdmissionError::InvalidShape)?
                 .ok_or(PlanAdmissionError::InvalidShape)
         })
+    }
+
+    pub(crate) fn try_scan_checkpoint_leaf(
+        snapshot: crate::snapshot::SnapshotRef,
+        limits: &TaskLimits,
+    ) -> Result<Self, PlanAdmissionError> {
+        let manifest = snapshot
+            .log_identity_manifest
+            .as_ref()
+            .ok_or(PlanAdmissionError::InvalidShape)?;
+        let budget = JsonPlanBudget::preflight_checkpoint_scan(
+            manifest,
+            snapshot.schema().as_ref(),
+            snapshot.table_configuration(),
+            snapshot.json_task_retained_bytes,
+            limits,
+        )?;
+        let manifest = Arc::clone(manifest);
+        let scan = snapshot
+            .scan_builder()
+            .with_stats(crate::scan::StatsOptions::none())
+            .without_row_transforms()
+            .build()
+            .map_err(|_| PlanAdmissionError::InvalidShape)?;
+        let plan = scan
+            .checkpoint_leaf_task_scan_plan()
+            .map_err(|_| PlanAdmissionError::InvalidShape)?
+            .ok_or(PlanAdmissionError::InvalidShape)?;
+        Self::finish_json_producer(plan, manifest, budget, limits)
+    }
+
+    pub(crate) fn try_scan_checkpoint_sidecar(
+        snapshot: crate::snapshot::SnapshotRef,
+        sidecars: Vec<super::FileDescriptor>,
+        limits: &TaskLimits,
+    ) -> Result<Self, PlanAdmissionError> {
+        if sidecars.is_empty() || sidecars.len() > limits.limit(Resource::ListingEntries) {
+            return Err(PlanAdmissionError::InvalidShape);
+        }
+        let manifest = snapshot
+            .log_identity_manifest
+            .as_ref()
+            .ok_or(PlanAdmissionError::InvalidShape)?;
+        let mut budget = JsonPlanBudget::preflight_checkpoint_scan(
+            manifest,
+            snapshot.schema().as_ref(),
+            snapshot.table_configuration(),
+            snapshot.json_task_retained_bytes,
+            limits,
+        )?;
+        for sidecar in &sidecars {
+            budget.admit_sidecar(sidecar, limits)?;
+        }
+        let version = snapshot
+            .log_segment()
+            .checkpoint_version
+            .ok_or(PlanAdmissionError::InvalidShape)?;
+        let version = i64::try_from(version).map_err(|_| PlanAdmissionError::InvalidShape)?;
+        let files = sidecars
+            .iter()
+            .map(|sidecar| {
+                Ok(crate::plans::ir::nodes::ScanFile {
+                    meta: crate::FileMeta {
+                        location: url::Url::parse(&sidecar.path)
+                            .map_err(|_| PlanAdmissionError::InvalidShape)?,
+                        size: sidecar.size,
+                        last_modified: sidecar.modification_time,
+                    },
+                    file_constants: vec![Scalar::Long(version)],
+                })
+            })
+            .collect::<Result<Vec<_>, PlanAdmissionError>>()?;
+        let scan = snapshot
+            .clone()
+            .scan_builder()
+            .with_stats(crate::scan::StatsOptions::none())
+            .without_row_transforms()
+            .build()
+            .map_err(|_| PlanAdmissionError::InvalidShape)?;
+        let plan = scan
+            .checkpoint_sidecar_task_scan_plan(files)
+            .map_err(|_| PlanAdmissionError::InvalidShape)?
+            .ok_or(PlanAdmissionError::InvalidShape)?;
+        let mut admitted = Self::finish_json_producer(plan, Arc::clone(manifest), budget, limits)?;
+        admitted.sidecar_files = sidecars.into_boxed_slice();
+        Ok(admitted)
     }
 
     fn scan_json_after_admission(
@@ -815,6 +1001,7 @@ impl AdmittedPlan {
             metadata_bytes: budget.fixed_backing,
             metadata_source: Box::new([]),
             log_manifest: Some(manifest),
+            sidecar_files: Box::new([]),
         })
     }
 }
@@ -841,7 +1028,7 @@ pub(super) mod json_tests {
             &limits,
         )
         .unwrap();
-        let segment = manifest.select_log_segment(&root, &limits).unwrap();
+        let segment = manifest.select_log_segment(&root, None, &limits).unwrap();
         let manifest = Arc::new(manifest);
         let metadata = crate::actions::Metadata::try_new(
             None,
@@ -915,5 +1102,42 @@ pub(super) mod json_tests {
                 println!("json_task fixed producer kind={kind} user_fields={fields} nodes={} encoded={} encoded_bound={} backing_bound={}", plan.plan.nodes.len(), wire.encoded_len(), plan.shape.encoded_bytes(), plan.retained_bytes());
             }
         }
+    }
+
+    #[test]
+    fn checkpoint_pm_uses_the_canonical_parquet_and_tail_plan_with_admitted_encoding() {
+        use crate::plans::ir::nodes::Operator;
+
+        let limits = TaskLimits::qualification();
+        let root = url::Url::parse("memory:///table/").unwrap();
+        let log_root = root.join("_delta_log/").unwrap();
+        let files = [
+            "00000000000000000005.checkpoint.parquet",
+            "00000000000000000006.json",
+            "00000000000000000007.json",
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(index, name)| FileDescriptor {
+            path: log_root.join(name).unwrap().to_string(),
+            size: 1,
+            modification_time: 0,
+            identity: ObjectIdentity::new([index as u8; 32]),
+        })
+        .collect();
+        let mut manifest =
+            LogIdentityManifest::try_new(log_root.to_string(), files, &limits).unwrap();
+        let segment = manifest
+            .select_log_segment(&root, Some(7), &limits)
+            .unwrap();
+        let plan = AdmittedPlan::try_snapshot_json(&segment, Arc::new(manifest), &limits).unwrap();
+        assert_eq!(plan.plan.nodes.len(), 4);
+        assert!(plan
+            .plan
+            .nodes
+            .iter()
+            .any(|node| matches!(node.op, Operator::ScanParquet(_))));
+        let wire = crate::plans::proto::plan::Plan::from(plan.plan());
+        assert!(wire.encoded_len() <= plan.shape.encoded_bytes());
     }
 }

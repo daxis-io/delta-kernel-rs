@@ -1,4 +1,4 @@
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use datafusion::execution::config::SessionConfig;
@@ -248,5 +248,406 @@ async fn winning_v1_metadata_schema_change_is_unsupported_before_parquet_io() {
     drop(load);
     drop(driver);
     drop(error);
+    assert_eq!(pool.reserved(), 0);
+}
+
+#[tokio::test]
+async fn checkpoint_tail_scan_cancels_pending_sidecar_probe_through_registered_host() {
+    use datafusion_datasource_parquet::{
+        DefaultParquetFileReaderFactory, ParquetFileReaderFactory, ParquetFileReaderFactoryResolver,
+    };
+    use delta_kernel::engine::arrow_conversion::TryFromArrow;
+    use futures::future;
+    use object_store::path::Path;
+    use object_store::ObjectStoreExt;
+    use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions};
+    use parquet::file::metadata::{ParquetMetaDataLimits, ParquetMetaDataOptions};
+    use sha2::{Digest, Sha256};
+
+    use crate::log_storage::{
+        AdmittedJsonLogStorage, AdmittedParquetInput, JsonLogReadLimits, JsonLogStorageRegistry,
+        LogStorageFuture,
+    };
+
+    const LOG_ROOT: &str = "memory:///table/_delta_log/";
+    const OBJECTS: [(&str, &[u8]); 3] = [
+        (
+            "00000000000000000005.checkpoint.parquet",
+            include_bytes!("../tests/data/checkpoint_tail/00000000000000000005.checkpoint.parquet"),
+        ),
+        (
+            "00000000000000000006.json",
+            include_bytes!("../tests/data/checkpoint_tail/00000000000000000006.json"),
+        ),
+        (
+            "00000000000000000007.json",
+            include_bytes!("../tests/data/checkpoint_tail/00000000000000000007.json"),
+        ),
+    ];
+
+    struct CheckpointCapability {
+        pending_probe: AtomicBool,
+        probe_started: AtomicUsize,
+        probe_dropped: AtomicUsize,
+    }
+    struct ProbeDrop<'a>(&'a AtomicUsize);
+    impl Drop for ProbeDrop<'_> {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    fn identity(bytes: &[u8]) -> ObjectIdentity {
+        let digest = Sha256::digest(bytes);
+        let mut hash = [0; 32];
+        hash.copy_from_slice(&digest);
+        ObjectIdentity::new(hash)
+    }
+    fn descriptor(index: usize) -> FileDescriptor {
+        let (name, bytes) = OBJECTS[index];
+        FileDescriptor {
+            path: format!("{LOG_ROOT}{name}"),
+            size: bytes.len() as u64,
+            modification_time: 0,
+            identity: identity(bytes),
+        }
+    }
+    fn checkpoint_metadata(limits: FooterLimits) -> Result<ArrowReaderMetadata, OperationFailure> {
+        let bytes = OBJECTS[0].1;
+        if bytes.len() > limits.footer_bytes {
+            return Err(OperationFailure::malformed_response());
+        }
+        let parquet_limits = ParquetMetaDataLimits::builder()
+            .with_footer_bytes(limits.footer_bytes)
+            .with_schema_elements(limits.schema_nodes)
+            .with_schema_depth(limits.schema_depth)
+            .with_row_groups(limits.row_groups)
+            .with_column_chunks_per_row_group(limits.column_chunks)
+            .with_column_chunks(limits.column_chunks)
+            .with_collection_elements(limits.metadata_allocated_bytes)
+            .with_variable_width_bytes(limits.metadata_allocated_bytes)
+            .with_total_variable_width_bytes(limits.metadata_allocated_bytes)
+            .with_decoded_bytes(limits.metadata_allocated_bytes)
+            .with_page_index_bytes(limits.page_index_bytes)
+            .with_page_index_entries(limits.page_index_entries)
+            .build()
+            .map_err(crate::json_host::engine_error)?;
+        let options = ArrowReaderOptions::new()
+            .with_skip_arrow_metadata(true)
+            .with_metadata_options(ParquetMetaDataOptions::new().with_limits(parquet_limits));
+        ArrowReaderMetadata::load(&bytes::Bytes::from_static(bytes), options)
+            .map_err(crate::json_host::engine_error)
+    }
+    impl AdmittedJsonLogStorage for CheckpointCapability {
+        fn list<'a>(
+            &'a self,
+            root: &'a str,
+            continuation: Option<&'a str>,
+            entries: usize,
+            descriptor_bytes: usize,
+            continuation_bytes: usize,
+        ) -> LogStorageFuture<'a, AdmittedListingPage> {
+            let result = (|| {
+                if root != LOG_ROOT || entries == 0 {
+                    return Err(OperationFailure::malformed_response());
+                }
+                let start = match continuation {
+                    None => 0,
+                    Some(path) => OBJECTS
+                        .iter()
+                        .position(|(name, _)| path == format!("{LOG_ROOT}{name}"))
+                        .map(|index| index + 1)
+                        .ok_or_else(OperationFailure::malformed_response)?,
+                };
+                let count = entries.min(OBJECTS.len() - start);
+                let backing = count * std::mem::size_of::<FileDescriptor>()
+                    + OBJECTS[start..start + count]
+                        .iter()
+                        .map(|(name, _)| LOG_ROOT.len() + name.len())
+                        .sum::<usize>();
+                if backing > descriptor_bytes {
+                    return Err(ResourceExhausted {
+                        resource: Resource::ListingDescriptorBytes,
+                        limit: descriptor_bytes,
+                        observed: backing,
+                    }
+                    .into());
+                }
+                let files = (start..start + count).map(descriptor).collect::<Vec<_>>();
+                let continuation = (count == entries).then(|| files.last().unwrap().path.clone());
+                if continuation
+                    .as_ref()
+                    .is_some_and(|path| path.len() * 2 > continuation_bytes)
+                {
+                    return Err(ResourceExhausted {
+                        resource: Resource::ContinuationBytes,
+                        limit: continuation_bytes,
+                        observed: continuation.as_ref().unwrap().len() * 2,
+                    }
+                    .into());
+                }
+                let binding = continuation.clone();
+                Ok(AdmittedListingPage {
+                    files,
+                    continuation,
+                    binding,
+                })
+            })();
+            Box::pin(future::ready(result))
+        }
+
+        fn read_log<'a>(
+            &'a self,
+            file: &'a FileDescriptor,
+            limits: JsonLogReadLimits,
+        ) -> LogStorageFuture<'a, AdmittedRead> {
+            let result = (|| {
+                let index = OBJECTS
+                    .iter()
+                    .position(|(name, _)| file.path == format!("{LOG_ROOT}{name}"))
+                    .ok_or_else(OperationFailure::malformed_response)?;
+                let (_, bytes) = OBJECTS[index];
+                if index == 0
+                    || file.identity != identity(bytes)
+                    || file.size != bytes.len() as u64
+                    || limits.exact_bytes != bytes.len()
+                    || bytes.len() > limits.remaining_requested_bytes
+                    || bytes.len() > limits.decoder_input_bytes
+                    || bytes.len() + std::mem::size_of::<AdmittedRead>()
+                        > limits.response_backing_bytes
+                    || bytes.len() + std::mem::size_of::<AdmittedRead>() > limits.retained_log_bytes
+                {
+                    return Err(OperationFailure::malformed_response());
+                }
+                Ok(AdmittedRead {
+                    identity: file.identity,
+                    offset: 0,
+                    bytes: bytes.to_vec(),
+                    eof: true,
+                })
+            })();
+            Box::pin(future::ready(result))
+        }
+
+        fn head<'a>(&'a self, path: &'a str) -> LogStorageFuture<'a, AdmittedHead> {
+            let result = if path == descriptor(0).path {
+                Ok(AdmittedHead {
+                    identity: identity(OBJECTS[0].1),
+                    size: OBJECTS[0].1.len() as u64,
+                })
+            } else {
+                Err(OperationFailure::malformed_response())
+            };
+            Box::pin(future::ready(result))
+        }
+
+        fn footer<'a>(
+            &'a self,
+            path: &'a str,
+            expected_identity: ObjectIdentity,
+            size: u64,
+            limits: FooterLimits,
+        ) -> LogStorageFuture<'a, AdmittedFooter> {
+            let result = (|| {
+                let bytes = OBJECTS[0].1;
+                if path != descriptor(0).path
+                    || expected_identity != identity(bytes)
+                    || size != bytes.len() as u64
+                    || bytes.len() > limits.footer_bytes
+                {
+                    return Err(OperationFailure::malformed_response());
+                }
+                let metadata = checkpoint_metadata(limits)?;
+                let mut schema =
+                    delta_kernel::schema::StructType::try_from_arrow(metadata.schema().as_ref())
+                        .map_err(crate::json_host::engine_error)?;
+                if self.pending_probe.load(Ordering::SeqCst) {
+                    use delta_kernel::schema::{DataType, StructField, StructType};
+                    schema = StructType::try_new([
+                        StructField::nullable("add", DataType::LONG),
+                        StructField::nullable("sidecar", DataType::LONG),
+                    ])
+                    .map_err(crate::json_host::engine_error)?;
+                }
+                Ok(AdmittedFooter {
+                    identity: expected_identity,
+                    size,
+                    footer: delta_kernel::ParquetFooter {
+                        schema: Arc::new(schema),
+                    },
+                })
+            })();
+            Box::pin(future::ready(result))
+        }
+
+        fn probe_sidecar<'a>(
+            &'a self,
+            _path: &'a str,
+            _expected_identity: ObjectIdentity,
+            _size: u64,
+            _limits: TaskLimits,
+        ) -> LogStorageFuture<'a, Vec<FileDescriptor>> {
+            Box::pin(async move {
+                self.probe_started.fetch_add(1, Ordering::SeqCst);
+                let _drop = ProbeDrop(&self.probe_dropped);
+                std::future::pending().await
+            })
+        }
+
+        fn parquet_input<'a>(
+            &'a self,
+            file: &'a FileDescriptor,
+            limits: TaskLimits,
+        ) -> LogStorageFuture<'a, AdmittedParquetInput> {
+            let result = (|| {
+                if file.path != descriptor(0).path || file.identity != identity(OBJECTS[0].1) {
+                    return Err(OperationFailure::malformed_response());
+                }
+                let metadata = checkpoint_metadata(limits.footer_limits())?;
+                let (rows, decoded_bytes) = metadata
+                    .metadata()
+                    .row_groups()
+                    .iter()
+                    .try_fold((0usize, 0usize), |(rows, bytes), group| {
+                        Some((
+                            rows.checked_add(usize::try_from(group.num_rows()).ok()?)?,
+                            bytes.checked_add(usize::try_from(group.total_byte_size()).ok()?)?,
+                        ))
+                    })
+                    .ok_or_else(OperationFailure::malformed_response)?;
+                Ok(AdmittedParquetInput {
+                    identity: file.identity,
+                    rows,
+                    decoded_bytes,
+                })
+            })();
+            Box::pin(future::ready(result))
+        }
+    }
+
+    let store = Arc::new(object_store::memory::InMemory::new());
+    for (name, bytes) in OBJECTS {
+        store
+            .put(
+                &Path::from(format!("table/_delta_log/{name}")),
+                bytes::Bytes::copy_from_slice(bytes).into(),
+            )
+            .await
+            .unwrap();
+    }
+    let pool = Arc::new(GreedyMemoryPool::new(256 << 20));
+    let runtime = RuntimeEnvBuilder::new()
+        .with_memory_pool(pool.clone())
+        .build_arc()
+        .unwrap();
+    let origin = ObjectStoreUrl::parse("memory:///").unwrap();
+    runtime.register_object_store(origin.as_ref(), store.clone());
+    let reader: Arc<dyn ParquetFileReaderFactory> =
+        Arc::new(DefaultParquetFileReaderFactory::new(store.clone()));
+    let mut registry = JsonLogStorageRegistry::default();
+    let capability = Arc::new(CheckpointCapability {
+        pending_probe: AtomicBool::new(false),
+        probe_started: AtomicUsize::new(0),
+        probe_dropped: AtomicUsize::new(0),
+    });
+    registry.register(origin.clone(), store, capability.clone());
+    let config = SessionConfig::new()
+        .with_extension(Arc::new(registry))
+        .with_extension(Arc::new(ParquetFileReaderFactoryResolver::new(reader)));
+    let state = SessionStateBuilder::new()
+        .with_config(config)
+        .with_runtime_env(runtime)
+        .build();
+    let session = SessionContext::new_with_state(state);
+    let root = url::Url::parse("memory:///table/").unwrap();
+    let limits = TaskLimits::qualification()
+        .with_limit(Resource::TaskStateBytes, 128 << 20)
+        .with_limit(Resource::MetadataAllocatedBytes, 128 << 20)
+        .with_limit(Resource::WorkUnits, 4_000_000);
+    let host = JsonTaskHost::new(&session, &origin, limits).unwrap();
+    let (id, mut driver) = AsyncOperationDriver::allocate(host, limits).unwrap();
+    let evaluation = driver.allocate_evaluation().unwrap();
+    let mut load = SnapshotLoadTask::try_new(id, evaluation, &root, None, limits).unwrap();
+    let snapshot = drive(&mut load, &mut driver).await.unwrap();
+    assert_eq!(snapshot.version(), 7);
+    assert_eq!(snapshot.schema().num_fields(), 2);
+    drop(driver);
+    assert_eq!(pool.reserved(), 0);
+    let host = JsonTaskHost::new(&session, &origin, limits).unwrap();
+    let (id, mut driver) = AsyncOperationDriver::allocate(host, limits).unwrap();
+    let evaluation = driver.allocate_evaluation().unwrap();
+    let mut scan = ScanMetadataTask::try_new(id, evaluation, snapshot.clone(), limits).unwrap();
+    let metadata = drive(&mut scan, &mut driver).await.unwrap();
+    let mut paths = Vec::new();
+    for batch in &metadata {
+        paths = batch
+            .visit_scan_files(paths, |paths, file| {
+                assert!(!file.dv_info.has_vector());
+                paths.push(file.path);
+            })
+            .unwrap();
+    }
+    assert_eq!(paths.len(), 4);
+    assert!(paths
+        .iter()
+        .all(|path| path.contains("test%25file%25prefix")));
+    drop(metadata);
+    drop(driver);
+    assert_eq!(pool.reserved(), 0);
+
+    capability.pending_probe.store(true, Ordering::SeqCst);
+    let host = JsonTaskHost::new(&session, &origin, limits).unwrap();
+    let (id, mut driver) = AsyncOperationDriver::allocate(host, limits).unwrap();
+    let evaluation = driver.allocate_evaluation().unwrap();
+    let mut scan = ScanMetadataTask::try_new(id, evaluation, snapshot, limits).unwrap();
+    let cpu = CpuSlice::new(1024, 1 << 20, 256).unwrap();
+    let TaskStep::Execute(head) = scan.start(cpu).unwrap() else {
+        panic!("checkpoint HEAD expected");
+    };
+    let key = driver.dispatch(head).unwrap();
+    driver
+        .complete_effect(scan.pending_work().unwrap())
+        .await
+        .unwrap();
+    let TaskStep::Execute(footer) = scan
+        .resume(key, driver.take_response(key).unwrap(), cpu)
+        .unwrap()
+    else {
+        panic!("checkpoint footer expected");
+    };
+    let key = driver.dispatch(footer).unwrap();
+    driver
+        .complete_effect(scan.pending_work().unwrap())
+        .await
+        .unwrap();
+    let TaskStep::Execute(probe) = scan
+        .resume(key, driver.take_response(key).unwrap(), cpu)
+        .unwrap()
+    else {
+        panic!("sidecar probe expected");
+    };
+    assert!(matches!(
+        probe.operation,
+        TaskRequestV1::SidecarProbe { .. }
+    ));
+    let key = driver.dispatch(probe).unwrap();
+    {
+        let mut completion = Box::pin(driver.complete_effect(scan.pending_work().unwrap()));
+        assert!(futures::poll!(completion.as_mut()).is_pending());
+        assert_eq!(capability.probe_started.load(Ordering::SeqCst), 1);
+        assert!(pool.reserved() > 0);
+    }
+    assert_eq!(capability.probe_dropped.load(Ordering::SeqCst), 1);
+    driver.cancel(Some(key)).unwrap();
+    assert_eq!(
+        scan.cancel(CancelReason::Caller),
+        CancelDisposition::Cancelled(Some(key))
+    );
+    assert!(matches!(
+        driver.take_response(key),
+        Err(TaskProtocolError::Terminal)
+    ));
+    assert!(matches!(scan.start(cpu), Ok(TaskStep::Cancelled)));
+    drop(scan);
+    drop(driver);
     assert_eq!(pool.reserved(), 0);
 }

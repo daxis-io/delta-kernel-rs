@@ -41,7 +41,7 @@ impl PlanShape {
         work_units: usize,
         limits: &TaskLimits,
     ) -> Result<Self, PlanShapeError> {
-        let mut depths = [0usize; 8];
+        let mut depths = [0usize; 16];
         if plan.nodes.is_empty() || plan.nodes.len() > depths.len() {
             return Err(PlanShapeError::Empty);
         }
@@ -50,6 +50,7 @@ impl PlanShape {
             if !matches!(
                 node.op,
                 Operator::ScanJson(_)
+                    | Operator::ScanParquet(_)
                     | Operator::Project(_)
                     | Operator::Filter(_)
                     | Operator::Aggregate(_)

@@ -1,4 +1,4 @@
-//! Fixed descriptors of the two ordinary no-checkpoint JSON producers.
+//! Fixed descriptors of the closed metadata producers.
 //! Counts are expanded from their source declarations, before either builder
 //! runs. Tests compare the resulting ordinary wire encoding as a drift check.
 
@@ -30,6 +30,9 @@ pub(super) const EXPRESSIONS: usize = 7 + (1 + 4 + (2 + 5 * 3 + 3)) + 3 + 2 + 12
 // winning-add filter1,metadata patch input1,nine scan-row columns*2.
 pub(super) const PATH_COMPONENTS: usize = 4 + 2 + 28 + 4 + 1 + 1 + 9 * 2;
 pub(super) const NODES: usize = 7;
+// Commit arm (six nodes), checkpoint arm (five nodes), union and scan-row
+// projection. The leaf arm's anti-join shares the commit aggregate node.
+pub(super) const CHECKPOINT_SCAN_NODES: usize = 13;
 
 // Fixed field names from actions, file_action_key, and SCAN_ROW_SCHEMA.
 // defaultRowCommitVersion is the longest reached name (22 UTF-8 bytes).
@@ -172,18 +175,18 @@ pub(super) fn fixed_owner_peak() -> Option<usize> {
         .checked_add(hash_peak::<(*const (), usize)>(NODES)?)?
         .checked_add(vector_peak::<usize>(1)?.checked_mul(2 * (NODES - 1))?)?;
     // At most four aggregate operands, two alias Strings, one grouping path,
-    // and two one-column source-constant name vectors (build + emitted clone).
+    // and four one-column source-constant name vectors (two sources, build + emitted clone).
     let aggregate = vector_peak::<(Agg, Option<String>)>(4)?
         .checked_add(vector_peak::<Agg>(4)?.checked_mul(2)?)?
         .checked_add(vector_peak::<ColumnName>(1)?.checked_mul(2)?)?
         .checked_add(2 * NAME_BYTES)?;
     let source_names = vector_peak::<String>(1)?
         .checked_add("version".len())?
-        .checked_mul(2)?;
-    // union_all's one-element input and present Vecs, and references()'s
+        .checked_mul(4)?;
+    // union_all's two-element input and present Vecs, and references()'s
     // borrowed-name HashSet for two filters and three projections. A path can
     // be visited at most once per expression-tree node at each call site.
-    let validation = vector_peak::<crate::PlanBuilder>(1)?
+    let validation = vector_peak::<crate::PlanBuilder>(2)?
         .checked_add(vector_peak::<std::sync::Arc<()>>(1)?)?
         .checked_add(hash_peak::<&ColumnName>(EXPRESSIONS)?.checked_mul(2 + 3)?)?;
     [
@@ -261,11 +264,29 @@ pub(super) fn work_units(files: usize, path_bytes: usize) -> Option<usize> {
     .try_fold(0usize, usize::checked_add)
 }
 
+/// Additional builder work of the leaf checkpoint arm over the ordinary
+/// commit-only producer. The five extra schema construction sites are its
+/// Parquet read, filtered input, normalized add, anti-join and output projection.
+/// Three further reference passes cover its filter and two projections.
+pub(super) fn checkpoint_scan_extra_work() -> Option<usize> {
+    const FIELD_WORK: usize = 4 + 5 * NAME_BYTES + 2 * 11 * NAME_BYTES;
+    const REFERENCE_PATHS: usize = 9;
+    let schemas = 5usize.checked_mul(PATCH)?.checked_mul(FIELD_WORK)?;
+    let references = PATH_COMPONENTS
+        .checked_mul(1 + 3 * NAME_BYTES + REFERENCE_PATHS * NAME_BYTES)?
+        .checked_add(EXPRESSIONS)?
+        .checked_mul(3)?;
+    let graph = CHECKPOINT_SCAN_NODES
+        .checked_sub(NODES)?
+        .checked_mul(3 + 2 * EXPRESSIONS)?;
+    schemas.checked_add(references)?.checked_add(graph)
+}
+
 /// Snapshot-only manifest validation and conversion, prepaid before either runs.
-/// The canonical prefix/25-byte immediate-child invariant is already checked by
-/// discovery. No descriptor walk is needed to compute this bound.
-pub(super) fn manifest_work(files: usize, root_bytes: usize) -> Option<usize> {
-    let paths = root_bytes.checked_add(25)?.checked_mul(files)?;
+/// The caller supplies the sum of admitted path capacities, which also bounds
+/// variable-length checkpoint names without another descriptor walk.
+pub(super) fn manifest_work(files: usize, root_bytes: usize, paths: usize) -> Option<usize> {
+    let names = paths.checked_sub(root_bytes.checked_mul(files)?)?;
     const PATH_WALKS: &[&str] = &[
         "manifest checkpoint detection",
         "manifest canonical prefix",
@@ -282,16 +303,32 @@ pub(super) fn manifest_work(files: usize, root_bytes: usize) -> Option<usize> {
         "select_log_segment owner preflight",
         "segment map/collect",
     ];
-    // Manifest digits/suffix; URL relative join; ParsedLogPath filename copy,
-    // split, version parse, extension copy and immediate parent comparison.
-    let filename = 25 + 25 + 25 + 25 + 20 + 4 + "_delta_log".len();
-    // The single log-root join/validation and latest ParsedLogPath clone. All
-    // commit URLs have this exact length; no sum/max lookup is necessary.
+    // Four name-sized traversals plus fixed version/extension/parent work.
+    let filename = names
+        .checked_mul(4)?
+        .checked_add(files.checked_mul(20 + 4 + "_delta_log".len())?)?;
+    // The longest selected filename cannot exceed the admitted name-byte sum.
     let roots = root_bytes
-        .checked_mul(3)?
-        .checked_add(root_bytes.checked_add(25 + 25 + 4)?)?;
+        .checked_mul(4)?
+        .checked_add(names.checked_mul(2)?)?
+        .checked_add(4)?;
     paths
         .checked_mul(PATH_WALKS.len())?
-        .checked_add(files.checked_mul(FILE_WALKS.len().checked_add(filename)?)?)?
+        .checked_add(files.checked_mul(FILE_WALKS.len())?)?
+        .checked_add(filename)?
         .checked_add(roots)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{manifest_work, work_units};
+
+    #[test]
+    fn manifest_work_tracks_checkpoint_filename_bytes() {
+        let root = "memory:///table/_delta_log/".len();
+        let short = manifest_work(1, root, root + 25).unwrap();
+        let long = manifest_work(1, root, root + 80).unwrap();
+        assert!(long > short);
+        assert!(work_units(1, root + 80).unwrap() > work_units(1, root + 25).unwrap());
+    }
 }

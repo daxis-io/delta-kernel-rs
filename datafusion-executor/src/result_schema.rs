@@ -2,7 +2,7 @@
 //! internal DataFusion representation. Validation borrows arrays and allocates
 //! nothing. Rebinding requires the host's already-admitted array/container envelope.
 
-use datafusion::arrow::array::{Array, RecordBatch, StructArray};
+use datafusion::arrow::array::{Array, ListArray, RecordBatch, StructArray};
 use datafusion::arrow::datatypes::{DataType, Field, SchemaRef};
 use delta_kernel::tasks::OperationFailure;
 
@@ -50,6 +50,13 @@ fn validate_shape(
                 validate_shape(actual, expected, child.as_ref(), depth + 1)?;
             }
         }
+        (DataType::List(actual), DataType::List(expected)) => {
+            let array = array
+                .as_any()
+                .downcast_ref::<ListArray>()
+                .ok_or_else(OperationFailure::malformed_response)?;
+            validate_shape(actual, expected, array.values().as_ref(), depth + 1)?;
+        }
         (actual, expected) if actual == expected => {}
         _ => return Err(OperationFailure::malformed_response()),
     }
@@ -71,6 +78,22 @@ fn validate_row(array: &dyn Array, field: &Field, row: usize) -> Result<(), Oper
             .ok_or_else(OperationFailure::malformed_response)?;
         for (child, field) in array.columns().iter().zip(fields) {
             validate_row(child.as_ref(), field, row)?;
+        }
+    } else if let DataType::List(child) = field.data_type() {
+        let array = array
+            .as_any()
+            .downcast_ref::<ListArray>()
+            .ok_or_else(OperationFailure::malformed_response)?;
+        let offsets = array.value_offsets();
+        let start =
+            usize::try_from(offsets[row]).map_err(|_| OperationFailure::malformed_response())?;
+        let end = usize::try_from(offsets[row + 1])
+            .map_err(|_| OperationFailure::malformed_response())?;
+        if end > array.values().len() || start > end {
+            return Err(OperationFailure::malformed_response());
+        }
+        for index in start..end {
+            validate_row(array.values().as_ref(), child, index)?;
         }
     }
     Ok(())

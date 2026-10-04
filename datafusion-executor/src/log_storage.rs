@@ -8,8 +8,8 @@ use std::sync::Arc;
 use datafusion::execution::context::SessionContext;
 use datafusion::execution::object_store::ObjectStoreUrl;
 use delta_kernel::tasks::{
-    AdmittedListingPage, AdmittedRead, FileDescriptor, OperationFailure, Resource,
-    ResourceExhausted, TaskLimits,
+    AdmittedFooter, AdmittedHead, AdmittedListingPage, AdmittedRead, FailureKind, FileDescriptor,
+    FooterLimits, ObjectIdentity, OperationFailure, Resource, ResourceExhausted, TaskLimits,
 };
 use object_store::ObjectStore;
 
@@ -43,6 +43,72 @@ pub trait AdmittedJsonLogStorage: Send + Sync {
         file: &'a FileDescriptor,
         limits: JsonLogReadLimits,
     ) -> LogStorageFuture<'a, AdmittedRead>;
+
+    /// Reads an exact range of the observed object, with no latest-object retry.
+    fn read_exact<'a>(
+        &'a self,
+        _path: &'a str,
+        _expected_identity: Option<ObjectIdentity>,
+        _offset: u64,
+        _length: usize,
+        _limits: TaskLimits,
+    ) -> LogStorageFuture<'a, AdmittedRead> {
+        Box::pin(std::future::ready(Err(unsupported_checkpoint_effect())))
+    }
+
+    /// Observes size and strong identity from the same authorized store.
+    fn head<'a>(&'a self, _path: &'a str) -> LogStorageFuture<'a, AdmittedHead> {
+        Box::pin(std::future::ready(Err(unsupported_checkpoint_effect())))
+    }
+
+    /// Decodes a bounded footer only for the observed object identity.
+    fn footer<'a>(
+        &'a self,
+        _path: &'a str,
+        _expected_identity: ObjectIdentity,
+        _size: u64,
+        _limits: FooterLimits,
+    ) -> LogStorageFuture<'a, AdmittedFooter> {
+        Box::pin(std::future::ready(Err(unsupported_checkpoint_effect())))
+    }
+
+    /// Scans the observed checkpoint's sidecar values under the capability's bounds.
+    fn probe_sidecar<'a>(
+        &'a self,
+        _path: &'a str,
+        _expected_identity: ObjectIdentity,
+        _size: u64,
+        _limits: TaskLimits,
+    ) -> LogStorageFuture<'a, Vec<FileDescriptor>> {
+        Box::pin(std::future::ready(Err(unsupported_checkpoint_effect())))
+    }
+
+    /// Bounds one observed checkpoint's rows and decoded page input before evaluation.
+    /// The caller's Parquet reader must enforce this same object identity.
+    fn parquet_input<'a>(
+        &'a self,
+        _file: &'a FileDescriptor,
+        _limits: TaskLimits,
+    ) -> LogStorageFuture<'a, AdmittedParquetInput> {
+        Box::pin(std::future::ready(Err(unsupported_checkpoint_effect())))
+    }
+}
+
+/// Source-observed V1 checkpoint envelope, established by limited footer decoding.
+pub struct AdmittedParquetInput {
+    /// Strong version token of the checkpoint file.
+    pub identity: ObjectIdentity,
+    /// Rows across its admitted row groups.
+    pub rows: usize,
+    /// Sum of uncompressed page bytes from the bounded footer.
+    pub decoded_bytes: usize,
+}
+
+fn unsupported_checkpoint_effect() -> OperationFailure {
+    OperationFailure::new(
+        FailureKind::Engine,
+        delta_kernel::Error::Unsupported("checkpoint storage effect is unavailable".into()),
+    )
 }
 
 /// Immutable projection of existing task budgets for a complete uncompressed log read.

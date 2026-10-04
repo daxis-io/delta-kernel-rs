@@ -258,6 +258,38 @@ fn lower_semi_join(
     Ok(DFLogicalPlan::Join(join))
 }
 
+/// Flatten Kernel's file key for DataFusion's hash join. A nested struct with
+/// a nullable deletion-vector child drops every checkpoint row in DF 55;
+/// scalar fields preserve Kernel's path plus deletion-vector equality.
+pub(crate) fn lower_checkpoint_anti_join(
+    join: &KernelSemiJoin,
+    inputs: &[Arc<DFLogicalPlan>],
+) -> Result<DFLogicalPlan, DataFusionError> {
+    let [probe, build] = inputs else {
+        return Err(DataFusionError::Plan("checkpoint anti-join inputs".into()));
+    };
+    let original = delta_kernel::expressions::ColumnName::new(["file_action_key"]);
+    if !join.inverted || join.probe_keys != [original.clone()] || join.build_keys != [original] {
+        return Err(DataFusionError::Plan("checkpoint anti-join key".into()));
+    }
+    let fields = [
+        vec!["file_action_key", "path"],
+        vec!["file_action_key", "deletionVector", "storageType"],
+        vec!["file_action_key", "deletionVector", "pathOrInlineDv"],
+        vec!["file_action_key", "deletionVector", "offset"],
+    ];
+    let keys = fields
+        .into_iter()
+        .map(delta_kernel::expressions::ColumnName::new)
+        .collect::<Vec<_>>();
+    let narrowed = KernelSemiJoin {
+        inverted: true,
+        probe_keys: keys.clone(),
+        build_keys: keys,
+    };
+    lower_semi_join(&narrowed, probe, build)
+}
+
 /// Lowers a [`UnionAll`](KernelUnionAll) to one n-ary DataFusion union that preserves every input
 /// row, including duplicates.
 ///

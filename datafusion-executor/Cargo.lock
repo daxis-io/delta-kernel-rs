@@ -49,7 +49,7 @@ checksum = "2a4385e2e34eb35d6b3efe798b9eb88096925d87726c0798709bf56d9ed84af3"
 [[package]]
 name = "arrow"
 version = "59.3.0"
-source = "git+https://github.com/daxis-io/arrow-rs.git?rev=e95302d431a14e3980fb75f5bdd26eb02e4b7a85#e95302d431a14e3980fb75f5bdd26eb02e4b7a85"
+source = "git+https://github.com/daxis-io/arrow-rs?rev=e95302d431a14e3980fb75f5bdd26eb02e4b7a85#e95302d431a14e3980fb75f5bdd26eb02e4b7a85"
 dependencies = [
  "arrow-arith",
  "arrow-array",
@@ -69,7 +69,7 @@ dependencies = [
 [[package]]
 name = "arrow-arith"
 version = "59.3.0"
-source = "git+https://github.com/daxis-io/arrow-rs.git?rev=e95302d431a14e3980fb75f5bdd26eb02e4b7a85#e95302d431a14e3980fb75f5bdd26eb02e4b7a85"
+source = "git+https://github.com/daxis-io/arrow-rs?rev=e95302d431a14e3980fb75f5bdd26eb02e4b7a85#e95302d431a14e3980fb75f5bdd26eb02e4b7a85"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -82,7 +82,7 @@ dependencies = [
 [[package]]
 name = "arrow-array"
 version = "59.3.0"
-source = "git+https://github.com/daxis-io/arrow-rs.git?rev=e95302d431a14e3980fb75f5bdd26eb02e4b7a85#e95302d431a14e3980fb75f5bdd26eb02e4b7a85"
+source = "git+https://github.com/daxis-io/arrow-rs?rev=e95302d431a14e3980fb75f5bdd26eb02e4b7a85#e95302d431a14e3980fb75f5bdd26eb02e4b7a85"
 dependencies = [
  "ahash",
  "arrow-buffer",
@@ -101,7 +101,7 @@ dependencies = [
 [[package]]
 name = "arrow-buffer"
 version = "59.3.0"
-source = "git+https://github.com/daxis-io/arrow-rs.git?rev=e95302d431a14e3980fb75f5bdd26eb02e4b7a85#e95302d431a14e3980fb75f5bdd26eb02e4b7a85"
+source = "git+https://github.com/daxis-io/arrow-rs?rev=e95302d431a14e3980fb75f5bdd26eb02e4b7a85#e95302d431a14e3980fb75f5bdd26eb02e4b7a85"
 dependencies = [
  "bytes",
  "half",
@@ -112,7 +112,7 @@ dependencies = [
 [[package]]
 name = "arrow-cast"
 version = "59.3.0"
-source = "git+https://github.com/daxis-io/arrow-rs.git?rev=e95302d431a14e3980fb75f5bdd26eb02e4b7a85#e95302d431a14e3980fb75f5bdd26eb02e4b7a85"
+source = "git+https://github.com/daxis-io/arrow-rs?rev=e95302d431a14e3980fb75f5bdd26eb02e4b7a85#e95302d431a14e3980fb75f5bdd26eb02e4b7a85"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -133,7 +133,7 @@ dependencies = [
 [[package]]
 name = "arrow-csv"
 version = "59.3.0"
-source = "git+https://github.com/daxis-io/arrow-rs.git?rev=e95302d431a14e3980fb75f5bdd26eb02e4b7a85#e95302d431a14e3980fb75f5bdd26eb02e4b7a85"
+source = "git+https://github.com/daxis-io/arrow-rs?rev=e95302d431a14e3980fb75f5bdd26eb02e4b7a85#e95302d431a14e3980fb75f5bdd26eb02e4b7a85"
 dependencies = [
  "arrow-array",
  "arrow-cast",
@@ -147,7 +147,7 @@ dependencies = [
 [[package]]
 name = "arrow-data"
 version = "59.3.0"
-source = "git+https://github.com/daxis-io/arrow-rs.git?rev=e95302d431a14e3980fb75f5bdd26eb02e4b7a85#e95302d431a14e3980fb75f5bdd26eb02e4b7a85"
+source = "git+https://github.com/daxis-io/arrow-rs?rev=e95302d431a14e3980fb75f5bdd26eb02e4b7a85#e95302d431a14e3980fb75f5bdd26eb02e4b7a85"
 dependencies = [
  "arrow-buffer",
  "arrow-schema",
@@ -159,7 +159,7 @@ dependencies = [
 [[package]]
 name = "arrow-ipc"
 version = "59.3.0"
-source = "git+https://github.com/daxis-io/arrow-rs.git?rev=e95302d431a14e3980fb75f5bdd26eb02e4b7a85#e95302d431a14e3980fb75f5bdd26eb02e4b7a85"
+source = "git+https://github.com/daxis-io/arrow-rs?rev=e95302d431a14e3980fb75f5bdd26eb02e4b7a85#e95302d431a14e3980fb75f5bdd26eb02e4b7a85"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -172,7 +172,7 @@ dependencies = [
 [[package]]
 name = "arrow-json"
 version = "59.3.0"
-source = "git+https://github.com/daxis-io/arrow-rs.git?rev=e95302d431a14e3980fb75f5bdd26eb02e4b7a85#e95302d431a14e3980fb75f5bdd26eb02e4b7a85"
+source = "git+https://github.com/daxis-io/arrow-rs?rev=e95302d431a14e3980fb75f5bdd26eb02e4b7a85#e95302d431a14e3980fb75f5bdd26eb02e4b7a85"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -196,7 +196,7 @@ dependencies = [
 [[package]]
 name = "arrow-ord"
 version = "59.3.0"
-source = "git+https://github.com/daxis-io/arrow-rs.git?rev=e95302d431a14e3980fb75f5bdd26eb02e4b7a85#e95302d431a14e3980fb75f5bdd26eb02e4b7a85"
+source = "git+https://github.com/daxis-io/arrow-rs?rev=e95302d431a14e3980fb75f5bdd26eb02e4b7a85#e95302d431a14e3980fb75f5bdd26eb02e4b7a85"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -208,7 +208,7 @@ dependencies = [
 [[package]]
 name = "arrow-row"
 version = "59.3.0"
-source = "git+https://github.com/daxis-io/arrow-rs.git?rev=e95302d431a14e3980fb75f5bdd26eb02e4b7a85#e95302d431a14e3980fb75f5bdd26eb02e4b7a85"
+source = "git+https://github.com/daxis-io/arrow-rs?rev=e95302d431a14e3980fb75f5bdd26eb02e4b7a85#e95302d431a14e3980fb75f5bdd26eb02e4b7a85"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -220,7 +220,7 @@ dependencies = [
 [[package]]
 name = "arrow-schema"
 version = "59.3.0"
-source = "git+https://github.com/daxis-io/arrow-rs.git?rev=e95302d431a14e3980fb75f5bdd26eb02e4b7a85#e95302d431a14e3980fb75f5bdd26eb02e4b7a85"
+source = "git+https://github.com/daxis-io/arrow-rs?rev=e95302d431a14e3980fb75f5bdd26eb02e4b7a85#e95302d431a14e3980fb75f5bdd26eb02e4b7a85"
 dependencies = [
  "bitflags",
  "serde_core",
@@ -230,7 +230,7 @@ dependencies = [
 [[package]]
 name = "arrow-select"
 version = "59.3.0"
-source = "git+https://github.com/daxis-io/arrow-rs.git?rev=e95302d431a14e3980fb75f5bdd26eb02e4b7a85#e95302d431a14e3980fb75f5bdd26eb02e4b7a85"
+source = "git+https://github.com/daxis-io/arrow-rs?rev=e95302d431a14e3980fb75f5bdd26eb02e4b7a85#e95302d431a14e3980fb75f5bdd26eb02e4b7a85"
 dependencies = [
  "ahash",
  "arrow-array",
@@ -243,7 +243,7 @@ dependencies = [
 [[package]]
 name = "arrow-string"
 version = "59.3.0"
-source = "git+https://github.com/daxis-io/arrow-rs.git?rev=e95302d431a14e3980fb75f5bdd26eb02e4b7a85#e95302d431a14e3980fb75f5bdd26eb02e4b7a85"
+source = "git+https://github.com/daxis-io/arrow-rs?rev=e95302d431a14e3980fb75f5bdd26eb02e4b7a85#e95302d431a14e3980fb75f5bdd26eb02e4b7a85"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -306,6 +306,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b4388bee8683e3d04af747c73422af53102d2bd24d9eadb6cbc100baef4b43f8"
 
 [[package]]
+name = "block-buffer"
+version = "0.10.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3078c7629b62d3f0439517fa394996acacc5cbc91c5a20d8c658e77abd503a71"
+dependencies = [
+ "generic-array",
+]
+
+[[package]]
 name = "bumpalo"
 version = "3.20.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -358,7 +367,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d524456ba66e72eb8b115ff89e01e497f8e6d11d78b70b1aa13c0fbd97540a81"
 dependencies = [
  "cfg-if",
- "cpufeatures",
+ "cpufeatures 0.3.0",
  "rand_core 0.10.1",
 ]
 
@@ -423,6 +432,15 @@ checksum = "773648b94d0e5d620f64f280777445740e61fe701025087ec8b57f45c791888b"
 
 [[package]]
 name = "cpufeatures"
+version = "0.2.17"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "59ed5838eebb26a2bb2e58f6d5b5316989ae9d08bab10e0e6d103e656d1b0280"
+dependencies = [
+ "libc",
+]
+
+[[package]]
+name = "cpufeatures"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8b2a41393f66f16b0823bb79094d54ac5fbd34ab292ddafb9a0456ac9f87d201"
@@ -456,6 +474,16 @@ name = "crunchy"
 version = "0.2.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "460fbee9c2c2f33933d720630a6a0bac33ba7053db5344fac858d4b8952d77d5"
+
+[[package]]
+name = "crypto-common"
+version = "0.1.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "78c8292055d1c1df0cce5d180393dc8cce0abec0a7102adb6c7b1eef6016d60a"
+dependencies = [
+ "generic-array",
+ "typenum",
+]
 
 [[package]]
 name = "csv"
@@ -495,7 +523,7 @@ dependencies = [
 [[package]]
 name = "datafusion"
 version = "55.0.0"
-source = "git+https://github.com/daxis-io/datafusion.git?rev=5791b64dd7ce8e72654f99534d3d8d9dacc41b6b#5791b64dd7ce8e72654f99534d3d8d9dacc41b6b"
+source = "git+https://github.com/daxis-io/datafusion?rev=5791b64dd7ce8e72654f99534d3d8d9dacc41b6b#5791b64dd7ce8e72654f99534d3d8d9dacc41b6b"
 dependencies = [
  "arrow",
  "arrow-schema",
@@ -539,7 +567,7 @@ dependencies = [
 [[package]]
 name = "datafusion-catalog"
 version = "55.0.0"
-source = "git+https://github.com/daxis-io/datafusion.git?rev=5791b64dd7ce8e72654f99534d3d8d9dacc41b6b#5791b64dd7ce8e72654f99534d3d8d9dacc41b6b"
+source = "git+https://github.com/daxis-io/datafusion?rev=5791b64dd7ce8e72654f99534d3d8d9dacc41b6b#5791b64dd7ce8e72654f99534d3d8d9dacc41b6b"
 dependencies = [
  "arrow",
  "async-trait",
@@ -563,7 +591,7 @@ dependencies = [
 [[package]]
 name = "datafusion-catalog-listing"
 version = "55.0.0"
-source = "git+https://github.com/daxis-io/datafusion.git?rev=5791b64dd7ce8e72654f99534d3d8d9dacc41b6b#5791b64dd7ce8e72654f99534d3d8d9dacc41b6b"
+source = "git+https://github.com/daxis-io/datafusion?rev=5791b64dd7ce8e72654f99534d3d8d9dacc41b6b#5791b64dd7ce8e72654f99534d3d8d9dacc41b6b"
 dependencies = [
  "arrow",
  "async-trait",
@@ -586,7 +614,7 @@ dependencies = [
 [[package]]
 name = "datafusion-common"
 version = "55.0.0"
-source = "git+https://github.com/daxis-io/datafusion.git?rev=5791b64dd7ce8e72654f99534d3d8d9dacc41b6b#5791b64dd7ce8e72654f99534d3d8d9dacc41b6b"
+source = "git+https://github.com/daxis-io/datafusion?rev=5791b64dd7ce8e72654f99534d3d8d9dacc41b6b#5791b64dd7ce8e72654f99534d3d8d9dacc41b6b"
 dependencies = [
  "arrow",
  "arrow-ipc",
@@ -610,7 +638,7 @@ dependencies = [
 [[package]]
 name = "datafusion-common-runtime"
 version = "55.0.0"
-source = "git+https://github.com/daxis-io/datafusion.git?rev=5791b64dd7ce8e72654f99534d3d8d9dacc41b6b#5791b64dd7ce8e72654f99534d3d8d9dacc41b6b"
+source = "git+https://github.com/daxis-io/datafusion?rev=5791b64dd7ce8e72654f99534d3d8d9dacc41b6b#5791b64dd7ce8e72654f99534d3d8d9dacc41b6b"
 dependencies = [
  "async-lock",
  "event-listener",
@@ -624,7 +652,7 @@ dependencies = [
 [[package]]
 name = "datafusion-datasource"
 version = "55.0.0"
-source = "git+https://github.com/daxis-io/datafusion.git?rev=5791b64dd7ce8e72654f99534d3d8d9dacc41b6b#5791b64dd7ce8e72654f99534d3d8d9dacc41b6b"
+source = "git+https://github.com/daxis-io/datafusion?rev=5791b64dd7ce8e72654f99534d3d8d9dacc41b6b#5791b64dd7ce8e72654f99534d3d8d9dacc41b6b"
 dependencies = [
  "arrow",
  "async-trait",
@@ -653,7 +681,7 @@ dependencies = [
 [[package]]
 name = "datafusion-datasource-json"
 version = "55.0.0"
-source = "git+https://github.com/daxis-io/datafusion.git?rev=5791b64dd7ce8e72654f99534d3d8d9dacc41b6b#5791b64dd7ce8e72654f99534d3d8d9dacc41b6b"
+source = "git+https://github.com/daxis-io/datafusion?rev=5791b64dd7ce8e72654f99534d3d8d9dacc41b6b#5791b64dd7ce8e72654f99534d3d8d9dacc41b6b"
 dependencies = [
  "arrow",
  "async-trait",
@@ -675,7 +703,7 @@ dependencies = [
 [[package]]
 name = "datafusion-datasource-parquet"
 version = "55.0.0"
-source = "git+https://github.com/daxis-io/datafusion.git?rev=5791b64dd7ce8e72654f99534d3d8d9dacc41b6b#5791b64dd7ce8e72654f99534d3d8d9dacc41b6b"
+source = "git+https://github.com/daxis-io/datafusion?rev=5791b64dd7ce8e72654f99534d3d8d9dacc41b6b#5791b64dd7ce8e72654f99534d3d8d9dacc41b6b"
 dependencies = [
  "arrow",
  "arrow-schema",
@@ -706,12 +734,12 @@ dependencies = [
 [[package]]
 name = "datafusion-doc"
 version = "55.0.0"
-source = "git+https://github.com/daxis-io/datafusion.git?rev=5791b64dd7ce8e72654f99534d3d8d9dacc41b6b#5791b64dd7ce8e72654f99534d3d8d9dacc41b6b"
+source = "git+https://github.com/daxis-io/datafusion?rev=5791b64dd7ce8e72654f99534d3d8d9dacc41b6b#5791b64dd7ce8e72654f99534d3d8d9dacc41b6b"
 
 [[package]]
 name = "datafusion-execution"
 version = "55.0.0"
-source = "git+https://github.com/daxis-io/datafusion.git?rev=5791b64dd7ce8e72654f99534d3d8d9dacc41b6b#5791b64dd7ce8e72654f99534d3d8d9dacc41b6b"
+source = "git+https://github.com/daxis-io/datafusion?rev=5791b64dd7ce8e72654f99534d3d8d9dacc41b6b#5791b64dd7ce8e72654f99534d3d8d9dacc41b6b"
 dependencies = [
  "arrow",
  "arrow-buffer",
@@ -734,7 +762,7 @@ dependencies = [
 [[package]]
 name = "datafusion-expr"
 version = "55.0.0"
-source = "git+https://github.com/daxis-io/datafusion.git?rev=5791b64dd7ce8e72654f99534d3d8d9dacc41b6b#5791b64dd7ce8e72654f99534d3d8d9dacc41b6b"
+source = "git+https://github.com/daxis-io/datafusion?rev=5791b64dd7ce8e72654f99534d3d8d9dacc41b6b#5791b64dd7ce8e72654f99534d3d8d9dacc41b6b"
 dependencies = [
  "arrow",
  "arrow-schema",
@@ -754,7 +782,7 @@ dependencies = [
 [[package]]
 name = "datafusion-expr-common"
 version = "55.0.0"
-source = "git+https://github.com/daxis-io/datafusion.git?rev=5791b64dd7ce8e72654f99534d3d8d9dacc41b6b#5791b64dd7ce8e72654f99534d3d8d9dacc41b6b"
+source = "git+https://github.com/daxis-io/datafusion?rev=5791b64dd7ce8e72654f99534d3d8d9dacc41b6b#5791b64dd7ce8e72654f99534d3d8d9dacc41b6b"
 dependencies = [
  "arrow",
  "datafusion-common",
@@ -765,7 +793,7 @@ dependencies = [
 [[package]]
 name = "datafusion-functions"
 version = "55.0.0"
-source = "git+https://github.com/daxis-io/datafusion.git?rev=5791b64dd7ce8e72654f99534d3d8d9dacc41b6b#5791b64dd7ce8e72654f99534d3d8d9dacc41b6b"
+source = "git+https://github.com/daxis-io/datafusion?rev=5791b64dd7ce8e72654f99534d3d8d9dacc41b6b#5791b64dd7ce8e72654f99534d3d8d9dacc41b6b"
 dependencies = [
  "arrow",
  "arrow-buffer",
@@ -792,7 +820,7 @@ dependencies = [
 [[package]]
 name = "datafusion-functions-aggregate"
 version = "55.0.0"
-source = "git+https://github.com/daxis-io/datafusion.git?rev=5791b64dd7ce8e72654f99534d3d8d9dacc41b6b#5791b64dd7ce8e72654f99534d3d8d9dacc41b6b"
+source = "git+https://github.com/daxis-io/datafusion?rev=5791b64dd7ce8e72654f99534d3d8d9dacc41b6b#5791b64dd7ce8e72654f99534d3d8d9dacc41b6b"
 dependencies = [
  "arrow",
  "datafusion-common",
@@ -812,7 +840,7 @@ dependencies = [
 [[package]]
 name = "datafusion-functions-aggregate-common"
 version = "55.0.0"
-source = "git+https://github.com/daxis-io/datafusion.git?rev=5791b64dd7ce8e72654f99534d3d8d9dacc41b6b#5791b64dd7ce8e72654f99534d3d8d9dacc41b6b"
+source = "git+https://github.com/daxis-io/datafusion?rev=5791b64dd7ce8e72654f99534d3d8d9dacc41b6b#5791b64dd7ce8e72654f99534d3d8d9dacc41b6b"
 dependencies = [
  "arrow",
  "datafusion-common",
@@ -823,7 +851,7 @@ dependencies = [
 [[package]]
 name = "datafusion-functions-nested"
 version = "55.0.0"
-source = "git+https://github.com/daxis-io/datafusion.git?rev=5791b64dd7ce8e72654f99534d3d8d9dacc41b6b#5791b64dd7ce8e72654f99534d3d8d9dacc41b6b"
+source = "git+https://github.com/daxis-io/datafusion?rev=5791b64dd7ce8e72654f99534d3d8d9dacc41b6b#5791b64dd7ce8e72654f99534d3d8d9dacc41b6b"
 dependencies = [
  "arrow",
  "arrow-ord",
@@ -847,7 +875,7 @@ dependencies = [
 [[package]]
 name = "datafusion-functions-table"
 version = "55.0.0"
-source = "git+https://github.com/daxis-io/datafusion.git?rev=5791b64dd7ce8e72654f99534d3d8d9dacc41b6b#5791b64dd7ce8e72654f99534d3d8d9dacc41b6b"
+source = "git+https://github.com/daxis-io/datafusion?rev=5791b64dd7ce8e72654f99534d3d8d9dacc41b6b#5791b64dd7ce8e72654f99534d3d8d9dacc41b6b"
 dependencies = [
  "arrow",
  "async-trait",
@@ -862,7 +890,7 @@ dependencies = [
 [[package]]
 name = "datafusion-functions-window"
 version = "55.0.0"
-source = "git+https://github.com/daxis-io/datafusion.git?rev=5791b64dd7ce8e72654f99534d3d8d9dacc41b6b#5791b64dd7ce8e72654f99534d3d8d9dacc41b6b"
+source = "git+https://github.com/daxis-io/datafusion?rev=5791b64dd7ce8e72654f99534d3d8d9dacc41b6b#5791b64dd7ce8e72654f99534d3d8d9dacc41b6b"
 dependencies = [
  "arrow",
  "datafusion-common",
@@ -878,7 +906,7 @@ dependencies = [
 [[package]]
 name = "datafusion-functions-window-common"
 version = "55.0.0"
-source = "git+https://github.com/daxis-io/datafusion.git?rev=5791b64dd7ce8e72654f99534d3d8d9dacc41b6b#5791b64dd7ce8e72654f99534d3d8d9dacc41b6b"
+source = "git+https://github.com/daxis-io/datafusion?rev=5791b64dd7ce8e72654f99534d3d8d9dacc41b6b#5791b64dd7ce8e72654f99534d3d8d9dacc41b6b"
 dependencies = [
  "datafusion-common",
  "datafusion-physical-expr-common",
@@ -887,7 +915,7 @@ dependencies = [
 [[package]]
 name = "datafusion-macros"
 version = "55.0.0"
-source = "git+https://github.com/daxis-io/datafusion.git?rev=5791b64dd7ce8e72654f99534d3d8d9dacc41b6b#5791b64dd7ce8e72654f99534d3d8d9dacc41b6b"
+source = "git+https://github.com/daxis-io/datafusion?rev=5791b64dd7ce8e72654f99534d3d8d9dacc41b6b#5791b64dd7ce8e72654f99534d3d8d9dacc41b6b"
 dependencies = [
  "datafusion-doc",
  "quote",
@@ -897,7 +925,7 @@ dependencies = [
 [[package]]
 name = "datafusion-optimizer"
 version = "55.0.0"
-source = "git+https://github.com/daxis-io/datafusion.git?rev=5791b64dd7ce8e72654f99534d3d8d9dacc41b6b#5791b64dd7ce8e72654f99534d3d8d9dacc41b6b"
+source = "git+https://github.com/daxis-io/datafusion?rev=5791b64dd7ce8e72654f99534d3d8d9dacc41b6b#5791b64dd7ce8e72654f99534d3d8d9dacc41b6b"
 dependencies = [
  "arrow",
  "chrono",
@@ -915,7 +943,7 @@ dependencies = [
 [[package]]
 name = "datafusion-physical-expr"
 version = "55.0.0"
-source = "git+https://github.com/daxis-io/datafusion.git?rev=5791b64dd7ce8e72654f99534d3d8d9dacc41b6b#5791b64dd7ce8e72654f99534d3d8d9dacc41b6b"
+source = "git+https://github.com/daxis-io/datafusion?rev=5791b64dd7ce8e72654f99534d3d8d9dacc41b6b#5791b64dd7ce8e72654f99534d3d8d9dacc41b6b"
 dependencies = [
  "arrow",
  "datafusion-common",
@@ -936,7 +964,7 @@ dependencies = [
 [[package]]
 name = "datafusion-physical-expr-adapter"
 version = "55.0.0"
-source = "git+https://github.com/daxis-io/datafusion.git?rev=5791b64dd7ce8e72654f99534d3d8d9dacc41b6b#5791b64dd7ce8e72654f99534d3d8d9dacc41b6b"
+source = "git+https://github.com/daxis-io/datafusion?rev=5791b64dd7ce8e72654f99534d3d8d9dacc41b6b#5791b64dd7ce8e72654f99534d3d8d9dacc41b6b"
 dependencies = [
  "arrow",
  "datafusion-common",
@@ -950,7 +978,7 @@ dependencies = [
 [[package]]
 name = "datafusion-physical-expr-common"
 version = "55.0.0"
-source = "git+https://github.com/daxis-io/datafusion.git?rev=5791b64dd7ce8e72654f99534d3d8d9dacc41b6b#5791b64dd7ce8e72654f99534d3d8d9dacc41b6b"
+source = "git+https://github.com/daxis-io/datafusion?rev=5791b64dd7ce8e72654f99534d3d8d9dacc41b6b#5791b64dd7ce8e72654f99534d3d8d9dacc41b6b"
 dependencies = [
  "arrow",
  "chrono",
@@ -966,7 +994,7 @@ dependencies = [
 [[package]]
 name = "datafusion-physical-optimizer"
 version = "55.0.0"
-source = "git+https://github.com/daxis-io/datafusion.git?rev=5791b64dd7ce8e72654f99534d3d8d9dacc41b6b#5791b64dd7ce8e72654f99534d3d8d9dacc41b6b"
+source = "git+https://github.com/daxis-io/datafusion?rev=5791b64dd7ce8e72654f99534d3d8d9dacc41b6b#5791b64dd7ce8e72654f99534d3d8d9dacc41b6b"
 dependencies = [
  "arrow",
  "datafusion-common",
@@ -984,7 +1012,7 @@ dependencies = [
 [[package]]
 name = "datafusion-physical-plan"
 version = "55.0.0"
-source = "git+https://github.com/daxis-io/datafusion.git?rev=5791b64dd7ce8e72654f99534d3d8d9dacc41b6b#5791b64dd7ce8e72654f99534d3d8d9dacc41b6b"
+source = "git+https://github.com/daxis-io/datafusion?rev=5791b64dd7ce8e72654f99534d3d8d9dacc41b6b#5791b64dd7ce8e72654f99534d3d8d9dacc41b6b"
 dependencies = [
  "arrow",
  "arrow-data",
@@ -1019,7 +1047,7 @@ dependencies = [
 [[package]]
 name = "datafusion-pruning"
 version = "55.0.0"
-source = "git+https://github.com/daxis-io/datafusion.git?rev=5791b64dd7ce8e72654f99534d3d8d9dacc41b6b#5791b64dd7ce8e72654f99534d3d8d9dacc41b6b"
+source = "git+https://github.com/daxis-io/datafusion?rev=5791b64dd7ce8e72654f99534d3d8d9dacc41b6b#5791b64dd7ce8e72654f99534d3d8d9dacc41b6b"
 dependencies = [
  "arrow",
  "datafusion-common",
@@ -1034,7 +1062,7 @@ dependencies = [
 [[package]]
 name = "datafusion-session"
 version = "55.0.0"
-source = "git+https://github.com/daxis-io/datafusion.git?rev=5791b64dd7ce8e72654f99534d3d8d9dacc41b6b#5791b64dd7ce8e72654f99534d3d8d9dacc41b6b"
+source = "git+https://github.com/daxis-io/datafusion?rev=5791b64dd7ce8e72654f99534d3d8d9dacc41b6b#5791b64dd7ce8e72654f99534d3d8d9dacc41b6b"
 dependencies = [
  "arrow-schema",
  "async-trait",
@@ -1056,11 +1084,14 @@ dependencies = [
  "datafusion",
  "datafusion-datasource",
  "datafusion-datasource-json",
+ "datafusion-datasource-parquet",
  "delta_kernel",
  "futures",
  "itertools 0.14.0",
  "object_store",
+ "parquet",
  "rstest",
+ "sha2",
  "tokio",
  "url",
 ]
@@ -1102,6 +1133,16 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "digest"
+version = "0.10.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9ed9a281f7bc9b7576e61468ba615a66a5c8cfdff42420a70aa82701a3b1e292"
+dependencies = [
+ "block-buffer",
+ "crypto-common",
 ]
 
 [[package]]
@@ -1298,6 +1339,16 @@ dependencies = [
  "memchr",
  "pin-project-lite",
  "slab",
+]
+
+[[package]]
+name = "generic-array"
+version = "0.14.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "85649ca51fd72272d7821adaf274ad91c288277713d9c18820d8499a7ff69e9a"
+dependencies = [
+ "typenum",
+ "version_check",
 ]
 
 [[package]]
@@ -1770,7 +1821,7 @@ dependencies = [
 [[package]]
 name = "object_store"
 version = "0.14.1"
-source = "git+https://github.com/daxis-io/arrow-rs-object-store.git?rev=98d8d82931cee1861bd500f2a09058ff31123c8a#98d8d82931cee1861bd500f2a09058ff31123c8a"
+source = "git+https://github.com/daxis-io/arrow-rs-object-store?rev=98d8d82931cee1861bd500f2a09058ff31123c8a#98d8d82931cee1861bd500f2a09058ff31123c8a"
 dependencies = [
  "async-trait",
  "bytes",
@@ -1829,7 +1880,7 @@ dependencies = [
 [[package]]
 name = "parquet"
 version = "59.3.0"
-source = "git+https://github.com/daxis-io/arrow-rs.git?rev=e95302d431a14e3980fb75f5bdd26eb02e4b7a85#e95302d431a14e3980fb75f5bdd26eb02e4b7a85"
+source = "git+https://github.com/daxis-io/arrow-rs?rev=e95302d431a14e3980fb75f5bdd26eb02e4b7a85#e95302d431a14e3980fb75f5bdd26eb02e4b7a85"
 dependencies = [
  "ahash",
  "arrow-array",
@@ -1848,6 +1899,7 @@ dependencies = [
  "num-integer",
  "num-traits",
  "seq-macro",
+ "snap",
  "tokio",
  "twox-hash",
 ]
@@ -2343,6 +2395,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "sha2"
+version = "0.10.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a7507d819769d01a365ab707794a4084392c824f54a7a6a7862f8c3d0892b283"
+dependencies = [
+ "cfg-if",
+ "cpufeatures 0.2.17",
+ "digest",
+]
+
+[[package]]
 name = "sharded-slab"
 version = "0.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2380,6 +2443,12 @@ name = "smallvec"
 version = "1.15.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8ed6a63f02c8539c91a8685a86f4099661ba3da017932f6ebbea6de3f0fa7c90"
+
+[[package]]
+name = "snap"
+version = "1.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "199905e6153d6405f9728fe44daace35f8f837bbf830bb6e85fbd5828709a886"
 
 [[package]]
 name = "stable_deref_trait"
@@ -2448,7 +2517,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix",
  "windows-sys",
@@ -2642,6 +2711,12 @@ name = "twox-hash"
 version = "2.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9ea3136b675547379c4bd395ca6b938e5ad3c3d20fad76e7fe85f9e0d011419c"
+
+[[package]]
+name = "typenum"
+version = "1.20.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
 
 [[package]]
 name = "unicode-ident"
@@ -3000,78 +3075,3 @@ name = "zmij"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
-
-[[patch.unused]]
-name = "arrow-pyarrow"
-version = "59.3.0"
-source = "git+https://github.com/daxis-io/arrow-rs.git?rev=e95302d431a14e3980fb75f5bdd26eb02e4b7a85#e95302d431a14e3980fb75f5bdd26eb02e4b7a85"
-
-[[patch.unused]]
-name = "datafusion-datasource-arrow"
-version = "55.0.0"
-source = "git+https://github.com/daxis-io/datafusion.git?rev=5791b64dd7ce8e72654f99534d3d8d9dacc41b6b#5791b64dd7ce8e72654f99534d3d8d9dacc41b6b"
-
-[[patch.unused]]
-name = "datafusion-datasource-avro"
-version = "55.0.0"
-source = "git+https://github.com/daxis-io/datafusion.git?rev=5791b64dd7ce8e72654f99534d3d8d9dacc41b6b#5791b64dd7ce8e72654f99534d3d8d9dacc41b6b"
-
-[[patch.unused]]
-name = "datafusion-datasource-csv"
-version = "55.0.0"
-source = "git+https://github.com/daxis-io/datafusion.git?rev=5791b64dd7ce8e72654f99534d3d8d9dacc41b6b#5791b64dd7ce8e72654f99534d3d8d9dacc41b6b"
-
-[[patch.unused]]
-name = "datafusion-ffi"
-version = "55.0.0"
-source = "git+https://github.com/daxis-io/datafusion.git?rev=5791b64dd7ce8e72654f99534d3d8d9dacc41b6b#5791b64dd7ce8e72654f99534d3d8d9dacc41b6b"
-
-[[patch.unused]]
-name = "datafusion-proto"
-version = "55.0.0"
-source = "git+https://github.com/daxis-io/datafusion.git?rev=5791b64dd7ce8e72654f99534d3d8d9dacc41b6b#5791b64dd7ce8e72654f99534d3d8d9dacc41b6b"
-
-[[patch.unused]]
-name = "datafusion-proto-common"
-version = "55.0.0"
-source = "git+https://github.com/daxis-io/datafusion.git?rev=5791b64dd7ce8e72654f99534d3d8d9dacc41b6b#5791b64dd7ce8e72654f99534d3d8d9dacc41b6b"
-
-[[patch.unused]]
-name = "datafusion-proto-models"
-version = "55.0.0"
-source = "git+https://github.com/daxis-io/datafusion.git?rev=5791b64dd7ce8e72654f99534d3d8d9dacc41b6b#5791b64dd7ce8e72654f99534d3d8d9dacc41b6b"
-
-[[patch.unused]]
-name = "datafusion-spark"
-version = "55.0.0"
-source = "git+https://github.com/daxis-io/datafusion.git?rev=5791b64dd7ce8e72654f99534d3d8d9dacc41b6b#5791b64dd7ce8e72654f99534d3d8d9dacc41b6b"
-
-[[patch.unused]]
-name = "datafusion-sql"
-version = "55.0.0"
-source = "git+https://github.com/daxis-io/datafusion.git?rev=5791b64dd7ce8e72654f99534d3d8d9dacc41b6b#5791b64dd7ce8e72654f99534d3d8d9dacc41b6b"
-
-[[patch.unused]]
-name = "datafusion-substrait"
-version = "55.0.0"
-source = "git+https://github.com/daxis-io/datafusion.git?rev=5791b64dd7ce8e72654f99534d3d8d9dacc41b6b#5791b64dd7ce8e72654f99534d3d8d9dacc41b6b"
-
-[[patch.unused]]
-name = "parquet-geospatial"
-version = "59.3.0"
-source = "git+https://github.com/daxis-io/arrow-rs.git?rev=e95302d431a14e3980fb75f5bdd26eb02e4b7a85#e95302d431a14e3980fb75f5bdd26eb02e4b7a85"
-
-[[patch.unused]]
-name = "parquet-variant"
-version = "59.3.0"
-source = "git+https://github.com/daxis-io/arrow-rs.git?rev=e95302d431a14e3980fb75f5bdd26eb02e4b7a85#e95302d431a14e3980fb75f5bdd26eb02e4b7a85"
-
-[[patch.unused]]
-name = "parquet-variant-compute"
-version = "59.3.0"
-source = "git+https://github.com/daxis-io/arrow-rs.git?rev=e95302d431a14e3980fb75f5bdd26eb02e4b7a85#e95302d431a14e3980fb75f5bdd26eb02e4b7a85"
-
-[[patch.unused]]
-name = "parquet-variant-json"
-version = "59.3.0"
-source = "git+https://github.com/daxis-io/arrow-rs.git?rev=e95302d431a14e3980fb75f5bdd26eb02e4b7a85#e95302d431a14e3980fb75f5bdd26eb02e4b7a85"

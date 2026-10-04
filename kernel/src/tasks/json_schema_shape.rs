@@ -180,6 +180,18 @@ impl PrimitiveSchemaShape {
         // unpartitioned projections. The initial decoder is charged separately;
         // the other three use new_unchecked (no lowercase validation set).
         let clones = schema_owner.checked_mul(3)?;
+        // TableConfiguration builds a borrowed partition-name set before the
+        // two projected schemas, then validates names with a second set.
+        let partition_count = metadata.partition_columns().len();
+        let partition_sets = hash_peak::<&str>(partition_count)?.checked_mul(2)?;
+        let partition_diagnostic = if partition_count == 0 {
+            0
+        } else {
+            metadata.partition_columns().iter().try_fold(
+                "Duplicate partition column: ''Partition column '' not found in schema".len(),
+                |n, name| n.checked_add(name.len().checked_mul(4)?),
+            )?
+        };
         // Includes the logical Schema Arc.
         let initial = self
             .materialization_bytes(metadata.schema_string().len())?
@@ -205,6 +217,8 @@ impl PrimitiveSchemaShape {
         [
             initial,
             clones,
+            partition_sets,
+            vector_peak::<u8>(partition_diagnostic)?,
             transform,
             defaults,
             properties,

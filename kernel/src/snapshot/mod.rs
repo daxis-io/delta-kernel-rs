@@ -369,6 +369,11 @@ impl Snapshot {
         self.table_configuration.logical_schema()
     }
 
+    /// Logical partition column names in Delta metadata order.
+    pub fn partition_columns(&self) -> &[String] {
+        self.table_configuration.logical_partition_columns()
+    }
+
     /// Estimated owned heap size in bytes for this snapshot. Best-effort estimate
     /// for capacity tracking, not authoritative.
     ///

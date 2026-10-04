@@ -91,7 +91,7 @@ pub(crate) fn preflight(
     schema_owners: usize,
     limits: TaskLimits,
 ) -> Result<PlanningEnvelope, OperationFailure> {
-    if !matches!(f.nodes, 2 | 7) || f.case_depth > 2 {
+    if !matches!(f.nodes, 2 | 4 | 5 | 7 | 13) || f.case_depth > 2 {
         return Err(OperationFailure::malformed_response());
     }
     let mut b = Bound { bytes: 0, limits };
@@ -209,12 +209,19 @@ pub(crate) fn preflight(
         owner::<datafusion::physical_plan::projection::ProjectionExec>(),
         owner::<datafusion::physical_plan::filter::FilterExec>(),
         owner::<datafusion::physical_plan::aggregates::AggregateExec>(),
+        owner::<datafusion::physical_plan::joins::HashJoinExec>(),
+        owner::<datafusion::physical_plan::union::UnionExec>(),
         owner::<datafusion_datasource::source::DataSourceExec>(),
     ]
     .into_iter()
     .max()
     .unwrap();
     b.add(physical_nodes.checked_mul(operator))?;
+    if f.checkpoint {
+        b.add(Some(owner::<
+            datafusion_datasource_parquet::source::ParquetSource,
+        >()))?;
+    }
     // The admitted lowering uses existing local constructors, never builtin
     // LazyLocks. UserDefined/VariadicAny/Any(1) signatures contain no heap
     // vectors. Each call owns Arc<ScalarUDF> plus Arc<implementation>;

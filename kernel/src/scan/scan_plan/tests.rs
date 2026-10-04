@@ -22,6 +22,83 @@ use crate::scan::{PartitionValuesOptions, Scan, StatsOptions, StructStats};
 use crate::unit_test_utils::load_test_table;
 use crate::{DeltaResult, Engine, PredicateRef, Snapshot};
 
+#[test]
+#[cfg(feature = "operation-tasks")]
+fn v1_leaf_task_plan_shape_is_canonical() -> DeltaResult<()> {
+    use crate::tasks::{FileDescriptor, LogIdentityManifest, ObjectIdentity, TaskLimits};
+
+    let (_engine, base, _tempdir) = load_test_table("v1-single-part-struct-stats-only")?;
+    let root = base.table_root();
+    let log_root = root.join("_delta_log/")?;
+    let files = [
+        "00000000000000000005.checkpoint.parquet",
+        "00000000000000000006.json",
+        "00000000000000000007.json",
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(index, name)| FileDescriptor {
+        path: log_root.join(name).unwrap().to_string(),
+        size: 1,
+        modification_time: 0,
+        identity: ObjectIdentity::new([index as u8; 32]),
+    })
+    .collect();
+    let limits = TaskLimits::qualification();
+    let mut manifest = LogIdentityManifest::try_new(log_root.to_string(), files, &limits).unwrap();
+    let segment = manifest.select_log_segment(root, Some(7), &limits).unwrap();
+    let configuration = crate::table_configuration::TableConfiguration::try_new_from(
+        base.table_configuration(),
+        None,
+        None,
+        7,
+    )?;
+    let snapshot = Arc::new(Snapshot::new_with_crc(segment, configuration, None, false)?);
+    let scan = snapshot
+        .scan_builder()
+        .with_stats(StatsOptions::none())
+        .build()?;
+    let shape = crate::checkpoint::CheckpointShape {
+        checkpoint_type: crate::checkpoint::CheckpointType::Leaf,
+        parsed_stats_schema: None,
+    };
+    let plan = scan
+        .build_metadata_scan_plan_output(&shape, true, None)?
+        .unwrap();
+    assert!(plan
+        .nodes
+        .iter()
+        .any(|node| matches!(node.op, Operator::ScanParquet(_))));
+    assert!(plan
+        .nodes
+        .iter()
+        .any(|node| matches!(node.op, Operator::SemiJoin(_))));
+    assert!(plan
+        .nodes
+        .iter()
+        .any(|node| matches!(node.op, Operator::UnionAll(_))));
+    let operators: Vec<_> = plan.nodes.iter().map(|node| node.op.to_string()).collect();
+    assert_eq!(
+        operators,
+        [
+            "scan_json",
+            "filter",
+            "project",
+            "aggregate",
+            "filter",
+            "project",
+            "scan_parquet",
+            "filter",
+            "project",
+            "semi_join",
+            "project",
+            "union_all",
+            "project",
+        ]
+    );
+    Ok(())
+}
+
 // Normalizes metadata for comparison: the imperative path splits fields between the data batch
 // and fileConstantValues, while the declarative path returns them in an add struct.
 fn normalized_metadata_batch(

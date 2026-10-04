@@ -1,7 +1,7 @@
 //! Exact ScanJson lowering for the closed JSON-log producers.
 use std::sync::Arc;
 
-use datafusion::arrow::datatypes::{Schema, SchemaRef};
+use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Schema, SchemaRef};
 use datafusion::catalog::{Session, TableProvider};
 use datafusion::common::{DataFusionError, Result};
 use datafusion::datasource::provider_as_source;
@@ -23,6 +23,7 @@ pub(crate) fn lower_scan_json(
     scan: &ScanJson,
     manifest: &LogIdentityManifest,
     store: Arc<dyn ObjectStore>,
+    checkpoint_file: bool,
 ) -> Result<LogicalPlan> {
     if scan.file_constant_columns != ["version"]
         || scan.schema.fields().any(|f| f.is_metadata_column())
@@ -38,21 +39,45 @@ pub(crate) fn lower_scan_json(
             "JSON task version must be Int64".into(),
         ));
     }
+    let checkpoint_parts = manifest
+        .files()
+        .iter()
+        .take_while(|file| {
+            file.path
+                .rsplit('/')
+                .next()
+                .is_some_and(|name| name.contains(".checkpoint."))
+        })
+        .count();
     let file_schema = Arc::new(Schema::new(
         declared
             .fields()
             .iter()
             .filter(|f| f.name() != "version")
-            .cloned()
+            .map(|field| {
+                if checkpoint_parts != 0 {
+                    nullable_metadata_field(field)
+                } else {
+                    Arc::clone(field)
+                }
+            })
             .collect::<Vec<_>>(),
     ));
     let table_schema = TableSchema::builder(file_schema)
         .with_table_partition_cols(vec![Arc::new(version.clone())])
         .build();
     let source = Arc::new(JsonSource::new(table_schema).with_object_store(store));
-    if scan.files.len() != manifest.files().len() || scan.files.is_empty() {
+    let json_files = if checkpoint_file {
+        &manifest.files()[..checkpoint_parts]
+    } else {
+        &manifest.files()[checkpoint_parts..]
+    };
+    if scan.files.len() != json_files.len()
+        || scan.files.is_empty()
+        || json_files.iter().any(|file| !file.path.ends_with(".json"))
+    {
         return Err(DataFusionError::Plan(
-            "JSON commit cover length mismatch".into(),
+            "JSON scan cover length mismatch".into(),
         ));
     }
     let mut files = Vec::with_capacity(scan.files.len());
@@ -63,13 +88,9 @@ pub(crate) fn lower_scan_json(
         else {
             return Err(mismatch());
         };
-        let index = usize::try_from(*expected).map_err(|_| mismatch())?;
-        // Both sealed producers call commit_cover_version_tagged_scan_files:
-        // the contiguous ascending manifest is selected in descending version order.
-        if Some(index) != scan.files.len().checked_sub(position + 1) {
-            return Err(mismatch());
-        }
-        let admitted = manifest.files().get(index).ok_or_else(mismatch)?;
+        let admitted = json_files
+            .get(json_files.len() - position - 1)
+            .ok_or_else(mismatch)?;
         #[cfg(test)]
         crate::log_store::tests::note_path_comparison();
         if file.meta.location.as_str() != admitted.path
@@ -80,8 +101,17 @@ pub(crate) fn lower_scan_json(
         }
         // Preserve the already decoded ObjectStore path. Feeding its display
         // through Path::from would encode '%' again for escaped table roots.
+        let location = object_store::path::Path::from_url_path(file.meta.location.path())?;
+        let version = if checkpoint_file {
+            crate::log_store::canonical_checkpoint_index(&location)
+        } else {
+            crate::log_store::canonical_commit_index(&location)
+        };
+        if version != usize::try_from(*expected).ok() {
+            return Err(mismatch());
+        }
         let mut partitioned = PartitionedFile::new_from_meta(object_store::ObjectMeta {
-            location: object_store::path::Path::from_url_path(file.meta.location.path())?,
+            location,
             size: file.meta.size,
             last_modified: chrono::DateTime::from_timestamp_millis(admitted.modification_time)
                 .ok_or_else(|| DataFusionError::Plan("JSON file timestamp range".into()))?,
@@ -108,7 +138,7 @@ pub(crate) fn lower_scan_json(
         .with_batch_size(Some(1))
         .build();
     let schema = Arc::clone(config.file_source.table_schema().table_schema());
-    let provider = Arc::new(JsonPlanTable { schema, config });
+    let provider = Arc::new(MetadataPlanTable { schema, config });
     LogicalPlanBuilder::scan("kernel_json", provider_as_source(provider), None)?
         .project(
             declared
@@ -120,12 +150,23 @@ pub(crate) fn lower_scan_json(
         .build()
 }
 
-#[derive(Debug)]
-struct JsonPlanTable {
-    schema: SchemaRef,
-    config: FileScanConfig,
+pub(crate) fn nullable_metadata_field(field: &FieldRef) -> FieldRef {
+    let data_type = match field.data_type() {
+        DataType::Struct(fields) => {
+            DataType::Struct(fields.iter().map(nullable_metadata_field).collect())
+        }
+        DataType::List(child) => DataType::List(nullable_metadata_field(child)),
+        other => other.clone(),
+    };
+    Arc::new(Field::new(field.name(), data_type, true).with_metadata(field.metadata().clone()))
 }
-impl TableProvider for JsonPlanTable {
+
+#[derive(Debug)]
+pub(crate) struct MetadataPlanTable {
+    pub schema: SchemaRef,
+    pub config: FileScanConfig,
+}
+impl TableProvider for MetadataPlanTable {
     fn schema(&self) -> SchemaRef {
         Arc::clone(&self.schema)
     }
@@ -152,7 +193,7 @@ impl TableProvider for JsonPlanTable {
     }
 }
 
-impl JsonPlanTable {
+impl MetadataPlanTable {
     async fn scan_unboxed(
         &self,
         projection: Option<&Vec<usize>>,
@@ -169,7 +210,7 @@ pub(crate) fn provider_future_layout() -> std::alloc::Layout {
         std::alloc::Layout::new::<F>()
     }
     layout(
-        |(provider, projection): (&JsonPlanTable, Option<&Vec<usize>>)| {
+        |(provider, projection): (&MetadataPlanTable, Option<&Vec<usize>>)| {
             provider.scan_unboxed(projection)
         },
     )
@@ -177,7 +218,7 @@ pub(crate) fn provider_future_layout() -> std::alloc::Layout {
 
 /// Concrete provider header, excluding its separately admitted file/schema owners.
 pub(crate) fn provider_layout() -> std::alloc::Layout {
-    std::alloc::Layout::new::<JsonPlanTable>()
+    std::alloc::Layout::new::<MetadataPlanTable>()
 }
 
 #[cfg(test)]
@@ -249,6 +290,7 @@ mod many_file_tests {
             scan(&many),
             many.log_identity_manifest().unwrap(),
             Arc::new(object_store::memory::InMemory::new()),
+            false,
         )
         .unwrap();
         assert_eq!(crate::log_store::tests::take_path_comparisons(), 64);
@@ -405,6 +447,8 @@ mod many_file_tests {
             reads,
             retained_bytes,
             framing: crate::json_framing::JsonFraming::default(),
+            checkpoint_json_records: 0,
+            checkpoint_json_bytes: 0,
         };
         let store =
             crate::log_store::AdmittedLogStore::try_new(input, 64, TaskLimits::qualification())
@@ -478,6 +522,7 @@ mod many_file_tests {
             scan,
             manifest,
             Arc::new(object_store::memory::InMemory::new()),
+            false,
         )
         .unwrap();
         assert_eq!(
@@ -492,7 +537,7 @@ mod many_file_tests {
             panic!("ordinary table scan")
         };
         let provider = datafusion::datasource::source_as_provider(&table.source).unwrap();
-        let provider = provider.downcast_ref::<JsonPlanTable>().unwrap();
+        let provider = provider.downcast_ref::<MetadataPlanTable>().unwrap();
         assert_eq!(provider.config.file_groups.len(), 1);
         let files = provider.config.file_groups[0].files();
         assert_eq!(files.len(), 64);
@@ -537,6 +582,7 @@ mod many_file_tests {
                 &scan,
                 manifest,
                 Arc::new(object_store::memory::InMemory::new()),
+                false,
             );
             assert!(matches!(result, Err(DataFusionError::Plan(_))),
                 "descriptor/cover mismatch case {case} accepted or lost typed plan error: {result:?}");

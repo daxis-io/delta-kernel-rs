@@ -150,6 +150,10 @@ impl<'a> ListItem<'a> {
             .to_string()
     }
 
+    pub(crate) fn value(&self, list_index: usize) -> &str {
+        self.values.value(self.offsets.start + list_index)
+    }
+
     pub fn materialize(&self) -> Vec<String> {
         self.offsets
             .clone()
@@ -202,10 +206,10 @@ impl<'a> MapItem<'a> {
         self.offsets.clone().map(move |idx| keys.value(idx))
     }
 
-    /// Borrow every stored entry, including duplicate keys and null values, so
-    /// task admission can count the same source slots as `materialize`.
+    /// Borrow every stored entry, including null values and duplicate keys,
+    /// before `materialize` allocates an owned map.
     #[cfg(feature = "operation-tasks")]
-    pub(crate) fn entries(&self) -> impl Iterator<Item = (&'a str, Option<&'a str>)> + 'a {
+    pub fn entries(&self) -> impl Iterator<Item = (&'a str, Option<&'a str>)> + 'a {
         let keys = self.keys;
         let values = self.values;
         self.offsets.clone().map(move |index| {
@@ -216,8 +220,9 @@ impl<'a> MapItem<'a> {
         })
     }
 
+    /// Number of stored entries, including null values and duplicate keys.
     #[cfg(feature = "operation-tasks")]
-    pub(crate) fn entry_count(&self) -> usize {
+    pub fn entry_count(&self) -> usize {
         self.offsets.len()
     }
 

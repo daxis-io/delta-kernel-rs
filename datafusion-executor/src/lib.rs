@@ -26,6 +26,7 @@ pub mod log_storage;
 mod log_store;
 mod metadata_session;
 mod operator;
+mod parquet_scan;
 mod plan;
 mod predicate;
 mod result_schema;

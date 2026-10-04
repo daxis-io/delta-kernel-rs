@@ -1,5 +1,5 @@
 //! Source-derived scratch of ScanBuilder with primitive empty-metadata fields,
-//! no predicate, StatsOptions::none(), no partitions and column mapping None.
+//! no predicate, StatsOptions::none(), raw partition maps and column mapping None.
 //! The ordinary builder is retained, including its stats-column membership set.
 
 use std::mem::size_of;
@@ -30,6 +30,17 @@ pub(super) fn scan_builder_peak(schema: &StructType, config: &TableConfiguration
     // replacing it; physical_name and last_physical_field overlap assignment.
     let mapping = vector_peak::<&str>(1)?
         .checked_add(names.checked_mul(2)?)?
+        // Consecutive partition columns may each retain the preceding physical
+        // field name in MetadataDerivedColumn::insert_after.
+        .checked_add(
+            config.logical_partition_columns().len().checked_mul(
+                schema
+                    .fields()
+                    .map(|field| field.name().len())
+                    .max()
+                    .unwrap_or(0),
+            )?,
+        )?
         .checked_add(vector_peak::<
             crate::scan::transform_spec::FieldTransformSpec,
         >(fields)?)?;

@@ -76,6 +76,8 @@ pub enum AdmittedIoEffect {
     Head(AdmittedHead),
     /// A bounded footer decode.
     Footer(AdmittedFooter),
+    /// Identity-checked, bounded scan of a checkpoint's sidecar column.
+    SidecarProbe(Vec<FileDescriptor>),
 }
 
 /// Checked cumulative storage-effect measurements retained independently of source ownership.
@@ -88,6 +90,7 @@ pub struct IoUsage {
     received_read_bytes: usize,
     heads: usize,
     footers: usize,
+    sidecar_probes: usize,
 }
 
 impl IoUsage {
@@ -126,6 +129,11 @@ impl IoUsage {
         self.footers
     }
 
+    /// Returns completed checkpoint sidecar-column probes.
+    pub fn sidecar_probes(self) -> usize {
+        self.sidecar_probes
+    }
+
     fn with_listing(self, descriptors: usize) -> Result<Self, OperationFailure> {
         Ok(Self {
             listing_pages: checked_increment(self.listing_pages)?,
@@ -153,6 +161,13 @@ impl IoUsage {
     fn with_footer(self) -> Result<Self, OperationFailure> {
         Ok(Self {
             footers: checked_increment(self.footers)?,
+            ..self
+        })
+    }
+
+    fn with_sidecar_probe(self) -> Result<Self, OperationFailure> {
+        Ok(Self {
+            sidecar_probes: checked_increment(self.sidecar_probes)?,
             ..self
         })
     }
@@ -195,6 +210,16 @@ pub trait AdmittedIoSource {
         size: u64,
         limits: FooterLimits,
     ) -> Result<AdmittedFooter, OperationFailure>;
+
+    /// Returns strongly identified sidecars from an observed checkpoint.
+    fn probe_sidecar(
+        &mut self,
+        _path: &str,
+        _expected_identity: ObjectIdentity,
+        _size: u64,
+    ) -> Result<Vec<FileDescriptor>, OperationFailure> {
+        Err(OperationFailure::malformed_response())
+    }
 
     /// Releases provider iterators, buffers, decoder state and cancellation mechanisms.
     fn cancel(&mut self) {}
@@ -640,7 +665,8 @@ where
                 }
                 Ok(())
             }
-            TaskRequestV1::Footer { path, size, .. } => {
+            TaskRequestV1::Footer { path, size, .. }
+            | TaskRequestV1::SidecarProbe { path, size } => {
                 let Some(binding) = self.objects.as_ref().and_then(|objects| objects.get(path))
                 else {
                     return Err(TaskProtocolError::WrongKind);
@@ -685,7 +711,8 @@ where
             operation @ (TaskRequestV1::List { .. }
             | TaskRequestV1::Read { .. }
             | TaskRequestV1::Head { .. }
-            | TaskRequestV1::Footer { .. }) => self.execute_io(operation),
+            | TaskRequestV1::Footer { .. }
+            | TaskRequestV1::SidecarProbe { .. }) => self.execute_io(operation),
             TaskRequestV1::EvaluationStart {
                 evaluation,
                 plan,
@@ -747,6 +774,13 @@ where
                     *limits,
                 )?)
             }
+            TaskRequestV1::SidecarProbe { path, size } => {
+                AdmittedIoEffect::SidecarProbe(source.probe_sidecar(
+                    path,
+                    expected.ok_or_else(OperationFailure::malformed_response)?,
+                    *size,
+                )?)
+            }
             _ => return Err(OperationFailure::malformed_response()),
         };
         self.finish_io(operation, effect)
@@ -766,7 +800,8 @@ where
                 objects.admit_new(path)?;
                 Ok(objects.get(path).map(|binding| binding.identity))
             }
-            TaskRequestV1::Footer { path, size, .. } => self
+            TaskRequestV1::Footer { path, size, .. }
+            | TaskRequestV1::SidecarProbe { path, size } => self
                 .objects
                 .as_ref()
                 .and_then(|objects| objects.get(path))
@@ -899,6 +934,21 @@ where
                 Ok(TaskResponseV1::Footer {
                     footer: footer.footer,
                 })
+            }
+            TaskRequestV1::SidecarProbe { path, size } => {
+                let bound = self
+                    .objects
+                    .as_ref()
+                    .and_then(|objects| objects.get(&path))
+                    .is_some_and(|binding| binding.head_observed && binding.size == Some(size));
+                let AdmittedIoEffect::SidecarProbe(sidecars) = effect else {
+                    return Err(OperationFailure::malformed_response());
+                };
+                if !bound {
+                    return Err(OperationFailure::malformed_response());
+                }
+                self.io_usage = self.io_usage.with_sidecar_probe()?;
+                Ok(TaskResponseV1::SidecarProbe { sidecars })
             }
             _ => Err(OperationFailure::malformed_response()),
         }
@@ -1167,7 +1217,8 @@ impl<H: AdmittedAsyncHost> AsyncOperationDriver<H> {
                 request @ (TaskRequestV1::List { .. }
                 | TaskRequestV1::Read { .. }
                 | TaskRequestV1::Head { .. }
-                | TaskRequestV1::Footer { .. }),
+                | TaskRequestV1::Footer { .. }
+                | TaskRequestV1::SidecarProbe { .. }),
                 AdmittedAsyncEffect::Io(effect),
             ) => self.driver.finish_io(request, effect),
             (

@@ -137,11 +137,14 @@ async fn evaluate_result(
         reads,
         manifest: manifest.clone(),
         framing,
+        checkpoint_json_records: 0,
+        checkpoint_json_bytes: 0,
     };
     report_component_budget(plan, &input, &facts, limits);
     let store = Arc::new(AdmittedLogStore::try_new(input, manifest.files().len(), limits).unwrap());
     let injected: Arc<dyn ObjectStore> = store.clone();
-    let logical = crate::plan::lower_plan(plan.plan(), Some((&manifest, &injected))).unwrap();
+    let logical =
+        crate::plan::lower_plan(plan.plan(), Some((&manifest, &[], &injected, None))).unwrap();
     use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
     let mut scalar_owners = Vec::new();
     let mut aggregate_owners = Vec::new();
@@ -165,7 +168,7 @@ async fn evaluate_result(
         })
         .unwrap();
     assert!(!aggregate_owners.is_empty());
-    let state = crate::metadata_session::new(session).unwrap();
+    let state = crate::metadata_session::new(session, false).unwrap();
     // Closed lowering has already supplied declared schemas, projection casts,
     // typed predicates, ordered FIRST_VALUE and the builtin Coalesce rewrite.
     // Test the concrete physical planner directly, without a second logical
@@ -420,7 +423,7 @@ fn report_component_budget(
         if agg.group_by.is_empty() { "pm" } else { "live_add" }, input.manifest.version(),
         case_buffers, auxiliary, facts.coalesce_utf8, facts.coalesce_int32);
     let frames = crate::evaluation_frames::peak(limits).unwrap();
-    let bootstrap = crate::metadata_session::bootstrap_peak(limits).unwrap();
+    let bootstrap = crate::metadata_session::bootstrap_peak(limits, false).unwrap();
     // Each FIRST_VALUE owns only its own value subtree. Global PM has one
     // winner/output row; grouped live-add retains all admitted groups. The
     // borrowed DataType API allocates no one-field Schema wrapper.

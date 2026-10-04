@@ -42,6 +42,9 @@ struct ReadState {
 pub(crate) struct AdmittedLogStore {
     manifest: Arc<LogIdentityManifest>,
     objects: Vec<LogObject>,
+    first_json_index: usize,
+    first_version: usize,
+    checkpoint_json: bool,
     reads: Mutex<ReadState>,
     limits: TaskLimits,
     pub retained_bytes: usize,
@@ -56,11 +59,26 @@ impl AdmittedLogStore {
         limits: TaskLimits,
     ) -> Result<Self, OperationFailure> {
         let total = Self::owner_peak(&input, pulls, limits)?;
-        if input.reads.len() != input.manifest.files().len() {
+        let first_json_index = input
+            .manifest
+            .files()
+            .iter()
+            .position(|file| file.path.ends_with(".json"))
+            .unwrap_or(input.manifest.files().len());
+        let json_files = &input.manifest.files()[first_json_index..];
+        let checkpoint_json = json_files
+            .first()
+            .and_then(|file| file.path.rsplit('/').next())
+            .is_some_and(|name| name.contains(".checkpoint."));
+        if (json_files.is_empty() && pulls != 0)
+            || input.reads.len() != json_files.len()
+            || json_files.iter().any(|file| !file.path.ends_with(".json"))
+        {
             return Err(OperationFailure::malformed_response());
         }
         let mut objects = Vec::with_capacity(input.reads.len());
-        for (index, (file, read)) in input.manifest.files().iter().zip(input.reads).enumerate() {
+        let mut first_version = None;
+        for (index, (file, read)) in json_files.iter().zip(input.reads).enumerate() {
             if file.identity != read.identity
                 || read.offset != 0
                 || !read.eof
@@ -73,11 +91,16 @@ impl AdmittedLogStore {
                 url_path(&file.path).ok_or_else(OperationFailure::malformed_response)?,
             )
             .map_err(|_| OperationFailure::malformed_response())?;
-            // The manifest already proves one canonical immediate-child name per
-            // ascending version. Distinct checked version suffixes prove uniqueness
-            // even after URL path decoding; no pairwise duplicate search is needed.
-            if canonical_commit_index(&location) != Some(index) {
-                return Err(OperationFailure::malformed_response());
+            if checkpoint_json && index == 0 {
+                canonical_checkpoint_index(&location)
+                    .ok_or_else(OperationFailure::malformed_response)?;
+            } else {
+                let version = canonical_commit_index(&location)
+                    .ok_or_else(OperationFailure::malformed_response)?;
+                let base = *first_version.get_or_insert(version);
+                if base.checked_add(index - usize::from(checkpoint_json)) != Some(version) {
+                    return Err(OperationFailure::malformed_response());
+                }
             }
             let time = chrono::DateTime::from_timestamp_millis(file.modification_time)
                 .ok_or_else(OperationFailure::malformed_response)?;
@@ -95,6 +118,9 @@ impl AdmittedLogStore {
         Ok(Self {
             manifest: input.manifest,
             objects,
+            first_json_index,
+            first_version: first_version.unwrap_or(0),
+            checkpoint_json,
             reads: Mutex::new(ReadState {
                 trace: Vec::with_capacity(pulls),
                 requested: 0,
@@ -204,7 +230,7 @@ impl AdmittedLogStore {
 
 /// Canonical twenty-digit commit suffix selects one immutable manifest slot.
 /// Fixed suffix access and checked decimal accumulation never scan the root or allocate.
-fn canonical_commit_index(location: &Path) -> Option<usize> {
+pub(crate) fn canonical_commit_index(location: &Path) -> Option<usize> {
     let path = location.as_ref().as_bytes();
     let start = path.len().checked_sub(25)?;
     if start == 0 || path[start - 1] != b'/' || &path[start + 20..] != b".json" {
@@ -222,6 +248,23 @@ fn canonical_commit_index(location: &Path) -> Option<usize> {
         })
 }
 
+/// Version of an admitted JSON checkpoint; Kernel has already selected its full name.
+pub(crate) fn canonical_checkpoint_index(location: &Path) -> Option<usize> {
+    let name = location.as_ref().rsplit('/').next()?;
+    let (digits, suffix) = name.split_once(".checkpoint.")?;
+    if digits.len() != 20 || suffix.strip_suffix(".json")?.is_empty() {
+        return None;
+    }
+    digits.bytes().try_fold(0usize, |version, digit| {
+        if !digit.is_ascii_digit() {
+            return None;
+        }
+        version
+            .checked_mul(10)?
+            .checked_add(usize::from(digit - b'0'))
+    })
+}
+
 impl AdmittedLogStore {
     fn read_cached(&self, location: &Path, options: GetOptions) -> object_store::Result<GetResult> {
         if options.range.is_some()
@@ -235,7 +278,19 @@ impl AdmittedLogStore {
         {
             return Err(rejected());
         }
-        let index = canonical_commit_index(location).ok_or_else(rejected)?;
+        let index = if self.checkpoint_json
+            && self
+                .objects
+                .first()
+                .is_some_and(|object| &object.meta.location == location)
+        {
+            0
+        } else {
+            canonical_commit_index(location)
+                .and_then(|version| version.checked_sub(self.first_version))
+                .and_then(|offset| offset.checked_add(usize::from(self.checkpoint_json)))
+                .ok_or_else(rejected)?
+        };
         let object = self.objects.get(index).ok_or_else(rejected)?;
         #[cfg(test)]
         tests::note_path_comparison();
@@ -244,7 +299,7 @@ impl AdmittedLogStore {
         }
         // All provider preconditions and complete-owner checks have already run. Revalidate
         // immutable provenance before charging a pull; no latest-object retry exists here.
-        if object.bytes.len() as u64 != self.manifest.files()[index].size {
+        if object.bytes.len() as u64 != self.manifest.files()[self.first_json_index + index].size {
             return Err(rejected());
         }
         {
@@ -415,6 +470,8 @@ pub(crate) mod tests {
         let manifest = plan.log_identity_manifest().unwrap().clone();
         LogInput {
             framing: json_framing::preflight(&bytes, limits).unwrap(),
+            checkpoint_json_records: 0,
+            checkpoint_json_bytes: 0,
             retained_bytes: manifest.retained_bytes()
                 + bytes.capacity()
                 + size_of::<AdmittedRead>(),
@@ -661,17 +718,20 @@ mod fixture_plan_tests {
                 manifest: manifest.clone(),
                 reads,
                 framing,
+                checkpoint_json_records: 0,
+                checkpoint_json_bytes: 0,
             };
             let store = Arc::new(AdmittedLogStore::try_new(input, logs.len(), limits).unwrap());
             let injected: Arc<dyn ObjectStore> = store.clone();
             let logical =
-                crate::plan::lower_plan(plan.plan(), Some((&manifest, &injected))).unwrap();
+                crate::plan::lower_plan(plan.plan(), Some((&manifest, &[], &injected, None)))
+                    .unwrap();
             let session = SessionContext::new();
             session.runtime_env().register_object_store(
                 &url::Url::parse("memory:///").unwrap(),
                 Arc::new(object_store::memory::InMemory::new()),
             );
-            let state = crate::metadata_session::new(&session).unwrap();
+            let state = crate::metadata_session::new(&session, false).unwrap();
             let physical = state.create_physical_plan(&logical).await.unwrap();
             let batches = datafusion::physical_plan::collect(physical, state.task_ctx())
                 .await

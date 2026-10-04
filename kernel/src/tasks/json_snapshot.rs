@@ -4,7 +4,7 @@ use std::sync::Arc;
 use url::Url;
 
 use super::json_materialization::{check, engine, exhausted, preflight_pm};
-use super::log_manifest::commit_version;
+use super::log_manifest::{checkpoint_version, commit_version};
 use super::plan_admission::JsonPlanBudget;
 use super::*;
 use crate::log_segment::protocol_metadata_replay::{task_pm_from_plan_output, PmCandidate};
@@ -46,8 +46,8 @@ impl SnapshotLoadTask {
             )));
         }
         let slots = limits.limit(Resource::LogDescriptors);
-        if version.is_some_and(|v| v >= slots as u64 || v > i64::MAX as u64) {
-            return Err(exhausted(Resource::LogDescriptors, &limits));
+        if version.is_some_and(|v| v > i64::MAX as u64) {
+            return Err(OperationFailure::malformed_response());
         }
         let roots = root_owner_peak(table_root.as_str().len())
             .ok_or_else(|| exhausted(Resource::TaskStateBytes, &limits))?;
@@ -200,22 +200,21 @@ impl SnapshotState {
         accounting: &TaskAccounting,
         cpu: CpuSlice,
     ) -> Result<(), OperationFailure> {
-        if self
-            .version
-            .is_some_and(|v| self.files.len() as u64 != v + 1)
-            || self.files.is_empty()
-        {
+        if self.files.is_empty() {
             return Err(engine(crate::Error::MissingVersion));
         }
         if cpu.plan_nodes() < 8 {
             return Err(exhausted(Resource::TurnPlanNodes, &self.limits));
         }
         let producer_work =
-            JsonPlanBudget::producer_work(self.files.len(), self.log_root.len(), &self.limits)
+            JsonPlanBudget::producer_work(self.files.len(), self.file_path_capacity, &self.limits)
                 .map_err(OperationFailure::from)?;
-        let manifest_work =
-            super::json_producer_shape::manifest_work(self.files.len(), self.log_root.len())
-                .ok_or_else(|| exhausted(Resource::WorkUnits, &self.limits))?;
+        let manifest_work = super::json_producer_shape::manifest_work(
+            self.files.len(),
+            self.log_root.len(),
+            self.file_path_capacity,
+        )
+        .ok_or_else(|| exhausted(Resource::WorkUnits, &self.limits))?;
         let work = producer_work
             .checked_add(manifest_work)
             .ok_or_else(|| exhausted(Resource::WorkUnits, &self.limits))?;
@@ -239,7 +238,7 @@ impl SnapshotState {
             .and_then(|n| n.checked_add(budget.backing))
             .ok_or_else(|| exhausted(Resource::TaskStateBytes, &self.limits))?;
         self.admit_extra(accounting, simultaneous)?;
-        let segment = manifest.select_log_segment(&self.table_root, &self.limits)?;
+        let segment = manifest.select_log_segment(&self.table_root, self.version, &self.limits)?;
         let manifest = Arc::new(manifest);
         let plan = AdmittedPlan::try_snapshot_json(&segment, manifest.clone(), &self.limits)
             .map_err(OperationFailure::from)?;
@@ -269,7 +268,14 @@ impl SnapshotState {
             .manifest
             .as_ref()
             .ok_or_else(OperationFailure::malformed_response)?;
-        if metadata_version != 0 {
+        let has_checkpoint = self
+            .segment
+            .as_ref()
+            .is_some_and(|segment| segment.checkpoint_version.is_some());
+        if metadata_version < 0 || metadata_version as u64 > manifest.version() {
+            return Err(OperationFailure::malformed_response());
+        }
+        if !has_checkpoint && metadata_version != 0 {
             return Err(engine(crate::Error::unsupported(
                 "metadata evolution is outside JSON operation tasks",
             )));
@@ -277,18 +283,38 @@ impl SnapshotState {
         if protocol_version < 0 || protocol_version as u64 > manifest.version() {
             return Err(OperationFailure::malformed_response());
         }
-        if protocol.min_reader_version() != 1
-            || protocol.min_writer_version() > 2
-            || protocol.reader_features().is_some_and(|f| !f.is_empty())
-            || protocol.writer_features().is_some_and(|f| !f.is_empty())
-        {
+        let legacy_protocol = protocol.min_reader_version() == 1
+            && protocol.min_writer_version() <= 2
+            && protocol.reader_features().is_none_or(<[_]>::is_empty)
+            && protocol.writer_features().is_none_or(<[_]>::is_empty);
+        let checkpoint_feature_protocol = has_checkpoint
+            && protocol.min_reader_version() == 3
+            && protocol.min_writer_version() == 7
+            && protocol.reader_features().is_some_and(|features| {
+                features
+                    .iter()
+                    .all(|feature| matches!(feature.as_ref(), "deletionVectors" | "v2Checkpoint"))
+            })
+            && protocol.writer_features().is_some_and(|features| {
+                features.iter().all(|feature| {
+                    matches!(
+                        feature.as_ref(),
+                        "deletionVectors" | "v2Checkpoint" | "appendOnly" | "invariants"
+                    )
+                })
+            });
+        if !legacy_protocol && !checkpoint_feature_protocol {
             return Err(engine(crate::Error::unsupported(
                 "table protocol/features are outside JSON operation tasks",
             )));
         }
-        if !metadata.partition_columns().is_empty() {
+        if metadata
+            .configuration()
+            .get("delta.columnMapping.mode")
+            .is_some_and(|mode| mode != "none")
+        {
             return Err(engine(crate::Error::unsupported(
-                "partitioned tables are outside JSON operation tasks",
+                "column mapping is outside JSON operation tasks",
             )));
         }
         // Reject recursive/metadata-bearing schema materializers before entering serde's
@@ -298,8 +324,27 @@ impl SnapshotState {
             &self.limits,
             |scratch| self.admit_extra(accounting, scratch),
         )?;
+        if !metadata.partition_columns().is_empty() {
+            let initial = shape
+                .fields
+                .checked_mul(3)
+                .ok_or_else(|| exhausted(Resource::WorkUnits, &self.limits))?;
+            let partition_work = metadata
+                .partition_columns()
+                .iter()
+                .try_fold(initial, |n, name| {
+                    n.checked_add(name.len().checked_mul(8)?.checked_add(6)?)
+                })
+                .ok_or_else(|| exhausted(Resource::WorkUnits, &self.limits))?;
+            accounting.charge(Resource::WorkUnits, partition_work)?;
+        }
+        let feature_scratch = super::json_schema_shape::vector_peak::<
+            crate::table_features::TableFeature,
+        >(protocol.reader_features().map_or(0, <[_]>::len))
+        .ok_or_else(|| exhausted(Resource::MetadataAllocatedBytes, &self.limits))?;
         let configuration_bytes = shape
             .configuration_bytes(&metadata, self.table_root.as_str().len())
+            .and_then(|bytes| bytes.checked_add(feature_scratch))
             .ok_or_else(|| exhausted(Resource::MetadataAllocatedBytes, &self.limits))?;
         check(
             Resource::MetadataAllocatedBytes,
@@ -307,6 +352,7 @@ impl SnapshotState {
             &self.limits,
         )?;
         self.admit_extra(accounting, configuration_bytes)?;
+        crate::table_features::ensure_table_can_be_read(&protocol).map_err(engine)?;
         let configuration = TableConfiguration::try_new_json_task(
             metadata,
             protocol,
@@ -314,11 +360,22 @@ impl SnapshotState {
             manifest.version(),
         )
         .map_err(engine)?;
+        let logical_schema = configuration.logical_schema();
+        for name in configuration.logical_partition_columns() {
+            let field = logical_schema
+                .field(name)
+                .ok_or_else(OperationFailure::malformed_response)?;
+            if field.data_type() != &crate::schema::DataType::STRING {
+                return Err(engine(crate::Error::unsupported(
+                    "only string partition columns are supported by JSON operation tasks",
+                )));
+            }
+        }
         self.materialized_bytes = self
             .materialized_bytes
             .checked_add(configuration_bytes)
             .ok_or_else(|| exhausted(Resource::TaskStateBytes, &self.limits))?;
-        for field in configuration.logical_schema().fields() {
+        for field in logical_schema.fields() {
             if !field.metadata().is_empty()
                 || !matches!(field.data_type(), crate::schema::DataType::Primitive(_))
             {
@@ -427,14 +484,14 @@ impl TaskState for SnapshotState {
                     .path
                     .strip_prefix(&self.log_root)
                     .ok_or_else(OperationFailure::malformed_response)?;
-                if let Some(version) = commit_version(&self.log_root, &file.path) {
+                let commit = commit_version(&self.log_root, &file.path);
+                if let Some(version) =
+                    commit.or_else(|| checkpoint_version(&self.log_root, &file.path))
+                {
                     if self.version.is_some_and(|wanted| version > wanted) {
                         self.discovery_done = true;
                         self.listing_index = self.listing.len();
                         break;
-                    }
-                    if version != self.files.len() as u64 {
-                        return Err(engine(crate::Error::MissingVersion));
                     }
                     if self.files.len() == self.files.capacity() {
                         return Err(exhausted(Resource::LogDescriptors, &self.limits));
@@ -458,7 +515,9 @@ impl TaskState for SnapshotState {
                         modification_time: file.modification_time,
                         identity: file.identity,
                     });
-                    if self.version == Some(version) {
+                    // Checkpoint names sort before a same-version commit. A commit therefore
+                    // completes the requested version without dropping its checkpoint parts.
+                    if commit.is_some() && self.version == Some(version) {
                         self.discovery_done = true;
                         self.listing_index = self.listing.len();
                         break;
@@ -519,9 +578,14 @@ impl TaskState for SnapshotState {
                     if batch.accounted_bytes()? > cpu.bytes() {
                         return Err(exhausted(Resource::TurnInputBytes, &self.limits));
                     }
-                    let charge = preflight_pm(batch.as_ref(), &self.limits, |bytes| {
-                        self.admit_extra(accounting, bytes)
-                    })?;
+                    let has_checkpoint = self
+                        .segment
+                        .as_ref()
+                        .is_some_and(|segment| segment.checkpoint_version.is_some());
+                    let charge =
+                        preflight_pm(batch.as_ref(), &self.limits, has_checkpoint, |bytes| {
+                            self.admit_extra(accounting, bytes)
+                        })?;
                     accounting.charge(Resource::DecodedBytes, charge)?;
                     accounting.charge(Resource::WorkUnits, batch.accounted_bytes()?)?;
                     self.candidate =
@@ -780,6 +844,68 @@ pub(super) mod tests {
             .contains("adaptive metadata is outside JSON operation tasks"));
     }
 
+    #[test]
+    #[cfg(not(feature = "adaptive-metadata-in-dev"))]
+    fn exact_version_does_not_consume_one_descriptor_per_prior_version() {
+        let id = TaskId::allocate().unwrap();
+        let evaluation = EvaluationKey::allocate(id.get()).unwrap();
+        let limits = TaskLimits::qualification().with_limit(Resource::LogDescriptors, 3);
+        let task = SnapshotLoadTask::try_new(
+            id,
+            evaluation,
+            &Url::parse("memory:///table/").unwrap(),
+            Some(7),
+            limits,
+        );
+        assert!(
+            task.is_ok(),
+            "requesting version 7 must not reserve eight log descriptors"
+        );
+    }
+
+    #[test]
+    #[cfg(not(feature = "adaptive-metadata-in-dev"))]
+    fn checkpoint_and_tail_reach_evaluation_without_earlier_commits() {
+        let id = TaskId::allocate().unwrap();
+        let evaluation = EvaluationKey::allocate(id.get()).unwrap();
+        let root = Url::parse("memory:///table/").unwrap();
+        let mut task =
+            SnapshotLoadTask::try_new(id, evaluation, &root, Some(6), TaskLimits::qualification())
+                .unwrap();
+        let TaskStep::Execute(request) = task.start(cpu()).unwrap() else {
+            panic!("expected log listing");
+        };
+        let log_root = root.join("_delta_log/").unwrap();
+        let files = [
+            "00000000000000000005.checkpoint.parquet",
+            "00000000000000000006.json",
+            "00000000000000000007.json",
+        ]
+        .into_iter()
+        .map(|name| FileDescriptor {
+            path: log_root.join(name).unwrap().to_string(),
+            size: 1,
+            modification_time: 0,
+            identity: ObjectIdentity::new([1; 32]),
+        })
+        .collect();
+        let step = task
+            .resume(
+                request.key,
+                Ok(TaskResponseV1::Listing {
+                    files,
+                    continuation: None,
+                }),
+                cpu(),
+            )
+            .unwrap();
+        match step {
+            TaskStep::Execute(_) => {}
+            TaskStep::Failed(error) => panic!("checkpoint discovery failed: {error:?}"),
+            _ => panic!("checkpoint 5 and commit 6 must enter evaluation for exact version 6"),
+        }
+    }
+
     fn state(limits: TaskLimits, evaluation: EvaluationKey) -> SnapshotState {
         SnapshotState {
             table_root: Url::parse("memory:///table/").unwrap(),
@@ -996,13 +1122,10 @@ pub(super) mod tests {
     fn manifest_and_producer_work_is_prepaid_before_ownership_transfer() {
         let root = "memory:///table/_delta_log/";
         let profile = TaskLimits::qualification();
-        let required = JsonPlanBudget::producer_work(64, root.len(), &profile).unwrap()
-            + super::super::json_producer_shape::manifest_work(64, root.len()).unwrap();
-        for available in [required - 1, required] {
-            let limits = profile.with_limit(Resource::WorkUnits, available);
+        for one_less in [true, false] {
             let id = TaskId::allocate().unwrap();
             let evaluation = EvaluationKey::allocate(id.get()).unwrap();
-            let mut state = state(limits, evaluation);
+            let mut state = state(profile, evaluation);
             state.log_root = root.into();
             state.files = (0..64)
                 .map(|version| FileDescriptor {
@@ -1013,9 +1136,20 @@ pub(super) mod tests {
                 })
                 .collect();
             state.file_path_capacity = state.files.iter().map(|f| f.path.capacity()).sum();
+            let required = JsonPlanBudget::producer_work(64, state.file_path_capacity, &profile)
+                .unwrap()
+                + super::super::json_producer_shape::manifest_work(
+                    64,
+                    root.len(),
+                    state.file_path_capacity,
+                )
+                .unwrap();
+            let available = required - usize::from(one_less);
+            let limits = profile.with_limit(Resource::WorkUnits, available);
+            state.limits = limits;
             let accounting = TaskAccounting::new(limits);
             let result = state.finish_discovery(&accounting, cpu());
-            if available < required {
+            if one_less {
                 assert_resource(&result.unwrap_err(), Resource::WorkUnits);
                 assert_eq!(
                     state.files.len(),
@@ -1246,7 +1380,7 @@ pub(super) mod tests {
                 let batch = EmptyPage {
                     visits: visits.clone(),
                 };
-                let first = preflight_pm(&batch, &state.limits, |bytes| {
+                let first = preflight_pm(&batch, &state.limits, false, |bytes| {
                     state.admit_extra(&accounting, bytes)
                 });
                 assert_eq!(first.is_ok(), expected);

@@ -15,6 +15,8 @@ pub(crate) struct LogInput {
     pub manifest: Arc<LogIdentityManifest>,
     pub reads: Vec<AdmittedRead>,
     pub framing: JsonFraming,
+    pub checkpoint_json_records: usize,
+    pub checkpoint_json_bytes: usize,
     pub retained_bytes: usize,
 }
 
@@ -28,9 +30,12 @@ impl LogInput {
         other_retained: usize,
     ) -> Result<Self, OperationFailure> {
         let overflow = || exhausted(Resource::TaskStateBytes, limits, usize::MAX);
-        let slots = manifest
+        let json_files = manifest
             .files()
-            .len()
+            .iter()
+            .filter(|file| file.path.ends_with(".json"));
+        let count = json_files.clone().count();
+        let slots = count
             .checked_mul(size_of::<AdmittedRead>())
             .ok_or_else(overflow)?;
         let mut retained = other_retained
@@ -40,7 +45,7 @@ impl LogInput {
             .ok_or_else(overflow)?;
         check(Resource::TaskStateBytes, limits, retained)?;
         let mut total = 0usize;
-        for file in manifest.files() {
+        for file in json_files.clone() {
             let bounds = JsonLogReadLimits::try_new(file, limits, total, total, retained)?;
             total = total.checked_add(bounds.exact_bytes).ok_or_else(overflow)?;
             retained = retained
@@ -51,10 +56,12 @@ impl LogInput {
         check(Resource::WorkUnits, limits, total)?;
         let final_retained = retained;
         retained -= total;
-        let mut reads = Vec::with_capacity(manifest.files().len());
+        let mut reads = Vec::with_capacity(count);
         let mut requested = 0usize;
         let mut framing = JsonFraming::default();
-        for file in manifest.files() {
+        let mut checkpoint_json_records = 0usize;
+        let mut checkpoint_json_bytes = 0usize;
+        for file in json_files {
             let bounds = JsonLogReadLimits::try_new(file, limits, requested, requested, retained)?;
             requested += bounds.exact_bytes;
             let read = storage.read_log(file, bounds).await?;
@@ -67,6 +74,19 @@ impl LogInput {
                 return Err(OperationFailure::malformed_response());
             }
             let observed = json_framing::preflight(&read.bytes, limits)?;
+            if file
+                .path
+                .rsplit('/')
+                .next()
+                .is_some_and(|name| name.contains(".checkpoint."))
+            {
+                checkpoint_json_records = checkpoint_json_records
+                    .checked_add(observed.records)
+                    .ok_or_else(overflow)?;
+                checkpoint_json_bytes = checkpoint_json_bytes
+                    .checked_add(read.bytes.len())
+                    .ok_or_else(overflow)?;
+            }
             framing.records = framing
                 .records
                 .checked_add(observed.records)
@@ -86,6 +106,8 @@ impl LogInput {
             manifest,
             reads,
             framing,
+            checkpoint_json_records,
+            checkpoint_json_bytes,
             retained_bytes: final_retained,
         })
     }
@@ -105,4 +127,109 @@ fn exhausted(resource: Resource, limits: TaskLimits, observed: usize) -> Operati
         observed,
     }
     .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use delta_kernel::tasks::{
+        AdmittedListingPage, CpuSlice, EvaluationKey, FileDescriptor, ObjectIdentity,
+        OperationTask, SnapshotLoadTask, TaskId, TaskRequestV1, TaskResponseV1, TaskStep,
+    };
+    use object_store::path::Path;
+    use object_store::{GetOptions, ObjectStore};
+
+    use super::*;
+    use crate::log_storage::LogStorageFuture;
+
+    struct TailOnly;
+    impl AdmittedJsonLogStorage for TailOnly {
+        fn list<'a>(
+            &'a self,
+            _: &'a str,
+            _: Option<&'a str>,
+            _: usize,
+            _: usize,
+            _: usize,
+        ) -> LogStorageFuture<'a, AdmittedListingPage> {
+            panic!("discovery already completed")
+        }
+        fn read_log<'a>(
+            &'a self,
+            file: &'a FileDescriptor,
+            _: JsonLogReadLimits,
+        ) -> LogStorageFuture<'a, AdmittedRead> {
+            assert!(
+                file.path.ends_with(".json"),
+                "checkpoint Parquet must not be framed"
+            );
+            Box::pin(std::future::ready(Ok(AdmittedRead {
+                identity: file.identity,
+                offset: 0,
+                bytes: b"{}\n".to_vec(),
+                eof: true,
+            })))
+        }
+    }
+
+    #[tokio::test]
+    async fn checkpoint_parquet_is_not_read_as_json() {
+        let limits = TaskLimits::qualification();
+        let root = url::Url::parse("memory:///table/").unwrap();
+        let log_root = root.join("_delta_log/").unwrap();
+        let files = [
+            "00000000000000000005.checkpoint.parquet",
+            "00000000000000000006.json",
+            "00000000000000000007.json",
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(index, name)| FileDescriptor {
+            path: log_root.join(name).unwrap().to_string(),
+            size: 3,
+            modification_time: 0,
+            identity: ObjectIdentity::new([index as u8; 32]),
+        })
+        .collect();
+        let id = TaskId::allocate().unwrap();
+        let evaluation = EvaluationKey::allocate(id.get()).unwrap();
+        let mut task = SnapshotLoadTask::try_new(id, evaluation, &root, Some(7), limits).unwrap();
+        let cpu = CpuSlice::new(1024, 1 << 20, 256).unwrap();
+        let TaskStep::Execute(list) = task.start(cpu).unwrap() else {
+            panic!("listing")
+        };
+        let TaskStep::Execute(request) = task
+            .resume(
+                list.key,
+                Ok(TaskResponseV1::Listing {
+                    files,
+                    continuation: None,
+                }),
+                cpu,
+            )
+            .unwrap()
+        else {
+            panic!("evaluation")
+        };
+        let TaskRequestV1::EvaluationStart { plan, .. } = request.operation else {
+            panic!("evaluation plan")
+        };
+        let manifest = plan.log_identity_manifest().unwrap().clone();
+        let input = LogInput::load(manifest, &TailOnly, limits, 0)
+            .await
+            .unwrap();
+        assert_eq!(input.reads.len(), 2);
+        assert_eq!(input.framing.records, 2);
+        let store = crate::log_store::AdmittedLogStore::try_new(input, 2, limits).unwrap();
+        for version in [6, 7] {
+            let path = Path::from(format!("table/_delta_log/{version:020}.json"));
+            let bytes = store
+                .get_opts(&path, GetOptions::default())
+                .await
+                .unwrap()
+                .bytes()
+                .await
+                .unwrap();
+            assert_eq!(bytes.as_ref(), b"{}\n");
+        }
+    }
 }

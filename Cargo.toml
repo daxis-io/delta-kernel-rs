@@ -34,5 +34,20 @@ readme = "README.md"
 rust-version = "1.88"
 version = "0.28.0"
 
-# Narrow Phase D qualification-only local dependency overlay.
 [patch.crates-io]
+arrow = { git = "https://github.com/daxis-io/arrow-rs", rev = "e95302d431a14e3980fb75f5bdd26eb02e4b7a85" }
+arrow-arith = { git = "https://github.com/daxis-io/arrow-rs", rev = "e95302d431a14e3980fb75f5bdd26eb02e4b7a85" }
+arrow-array = { git = "https://github.com/daxis-io/arrow-rs", rev = "e95302d431a14e3980fb75f5bdd26eb02e4b7a85" }
+arrow-buffer = { git = "https://github.com/daxis-io/arrow-rs", rev = "e95302d431a14e3980fb75f5bdd26eb02e4b7a85" }
+arrow-cast = { git = "https://github.com/daxis-io/arrow-rs", rev = "e95302d431a14e3980fb75f5bdd26eb02e4b7a85" }
+arrow-csv = { git = "https://github.com/daxis-io/arrow-rs", rev = "e95302d431a14e3980fb75f5bdd26eb02e4b7a85" }
+arrow-data = { git = "https://github.com/daxis-io/arrow-rs", rev = "e95302d431a14e3980fb75f5bdd26eb02e4b7a85" }
+arrow-ipc = { git = "https://github.com/daxis-io/arrow-rs", rev = "e95302d431a14e3980fb75f5bdd26eb02e4b7a85" }
+arrow-json = { git = "https://github.com/daxis-io/arrow-rs", rev = "e95302d431a14e3980fb75f5bdd26eb02e4b7a85" }
+arrow-ord = { git = "https://github.com/daxis-io/arrow-rs", rev = "e95302d431a14e3980fb75f5bdd26eb02e4b7a85" }
+arrow-row = { git = "https://github.com/daxis-io/arrow-rs", rev = "e95302d431a14e3980fb75f5bdd26eb02e4b7a85" }
+arrow-schema = { git = "https://github.com/daxis-io/arrow-rs", rev = "e95302d431a14e3980fb75f5bdd26eb02e4b7a85" }
+arrow-select = { git = "https://github.com/daxis-io/arrow-rs", rev = "e95302d431a14e3980fb75f5bdd26eb02e4b7a85" }
+arrow-string = { git = "https://github.com/daxis-io/arrow-rs", rev = "e95302d431a14e3980fb75f5bdd26eb02e4b7a85" }
+object_store = { git = "https://github.com/daxis-io/arrow-rs-object-store", rev = "98d8d82931cee1861bd500f2a09058ff31123c8a" }
+parquet = { git = "https://github.com/daxis-io/arrow-rs", rev = "e95302d431a14e3980fb75f5bdd26eb02e4b7a85" }

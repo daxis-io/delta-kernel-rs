@@ -106,13 +106,13 @@ pub struct CpuSlice {
 impl CpuSlice {
     /// Sets record, input-byte and plan-node allowances.
     ///
-    /// Returns `InvalidLimits` for zero allowances or values above the finite qualification
-    /// turn ceilings: 1024 records, 1 MiB input and 256 plan nodes.
+    /// Returns `InvalidLimits` for zero allowances or values above the constructor
+    /// ceilings: 1024 records, 8 MiB input and 256 plan nodes. A task may set lower limits.
     pub fn new(records: usize, bytes: usize, plan_nodes: usize) -> Result<Self, TaskProtocolError> {
         if records == 0
             || records > 1024
             || bytes == 0
-            || bytes > 1 << 20
+            || bytes > 8 << 20
             || plan_nodes == 0
             || plan_nodes > 256
         {
@@ -205,6 +205,13 @@ pub enum TaskRequestV1 {
         /// The footer, schema, row-group, metadata and page-index allowances.
         limits: FooterLimits,
     },
+    /// Identifies sidecars referenced by an observed checkpoint.
+    SidecarProbe {
+        /// Exact path from the admitted log manifest.
+        path: String,
+        /// Observed size bound to the log object identity.
+        size: u64,
+    },
     /// Transfers one admitted plan to driver-owned evaluation state.
     EvaluationStart {
         /// Identity the driver must bind to the transferred plan.
@@ -264,6 +271,11 @@ pub enum TaskResponseV1 {
     Footer {
         /// The converted schema, requiring owner-local admission before task retention.
         footer: ParquetFooter,
+    },
+    /// Strongly identified sidecars referenced by the admitted checkpoint.
+    SidecarProbe {
+        /// Empty means file actions are inline.
+        sidecars: Vec<FileDescriptor>,
     },
     /// One internal page or definitive EOF of the referenced evaluation.
     Evaluation {
@@ -357,6 +369,7 @@ impl fmt::Debug for TaskRequestV1 {
             Self::Read { .. } => "Read(..)",
             Self::Head { .. } => "Head(..)",
             Self::Footer { .. } => "Footer(..)",
+            Self::SidecarProbe { .. } => "SidecarProbe(..)",
             Self::EvaluationStart { .. } => "EvaluationStart(..)",
             Self::Evaluation { .. } => "Evaluation(..)",
         })
@@ -379,6 +392,7 @@ impl fmt::Debug for TaskResponseV1 {
             Self::Bytes { .. } => "Bytes(..)",
             Self::Head { .. } => "Head(..)",
             Self::Footer { .. } => "Footer(..)",
+            Self::SidecarProbe { .. } => "SidecarProbe(..)",
             Self::Evaluation { .. } => "Evaluation(..)",
         })
     }
@@ -402,6 +416,7 @@ pub(super) enum ResponseKind {
     Read,
     Head,
     Footer,
+    SidecarProbe,
     Evaluation(EvaluationKey),
 }
 
@@ -412,6 +427,7 @@ impl TaskRequestV1 {
             Self::Read { .. } => ResponseKind::Read,
             Self::Head { .. } => ResponseKind::Head,
             Self::Footer { .. } => ResponseKind::Footer,
+            Self::SidecarProbe { .. } => ResponseKind::SidecarProbe,
             Self::EvaluationStart { evaluation, .. } => ResponseKind::Evaluation(*evaluation),
             Self::Evaluation { evaluation, .. } => ResponseKind::Evaluation(*evaluation),
         }
@@ -424,9 +440,10 @@ impl TaskRequestV1 {
             } => root
                 .capacity()
                 .checked_add(continuation.as_ref().map_or(0, String::capacity))?,
-            Self::Read { path, .. } | Self::Head { path } | Self::Footer { path, .. } => {
-                path.capacity()
-            }
+            Self::Read { path, .. }
+            | Self::Head { path }
+            | Self::Footer { path, .. }
+            | Self::SidecarProbe { path, .. } => path.capacity(),
             Self::EvaluationStart { plan, .. } => plan.retained_bytes(),
             Self::Evaluation { .. } => 0,
         };
@@ -442,6 +459,7 @@ impl ResponseKind {
                 | (Self::Read, TaskResponseV1::Bytes { .. })
                 | (Self::Head, TaskResponseV1::Head { .. })
                 | (Self::Footer, TaskResponseV1::Footer { .. })
+                | (Self::SidecarProbe, TaskResponseV1::SidecarProbe { .. })
                 | (Self::Evaluation(_), TaskResponseV1::Evaluation { .. })
         )
     }
@@ -550,6 +568,15 @@ mod tests {
         assert_eq!(
             EvaluationKey::allocate(0),
             Err(TaskProtocolError::InvalidIdentity)
+        );
+    }
+
+    #[test]
+    fn cpu_turn_can_cover_one_admitted_evaluation_page() {
+        assert!(CpuSlice::new(1024, 8 << 20, 256).is_ok());
+        assert_eq!(
+            CpuSlice::new(1024, (8 << 20) + 1, 256),
+            Err(TaskProtocolError::InvalidLimits)
         );
     }
 }

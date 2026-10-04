@@ -31,7 +31,9 @@ pub(crate) fn lower_plan(
     plan: &KernelPlan,
     json: Option<(
         &delta_kernel::tasks::LogIdentityManifest,
+        &[delta_kernel::tasks::FileDescriptor],
         &Arc<dyn object_store::ObjectStore>,
+        Option<&Arc<dyn datafusion_datasource_parquet::ParquetFileReaderFactory>>,
     )>,
 ) -> Result<DFLogicalPlan, DataFusionError> {
     // A node is identified by its index, and `nodes` is topologically ordered: every input index is
@@ -58,10 +60,40 @@ pub(crate) fn lower_plan(
             })
             .try_collect()?;
         let logical = match (op, json) {
-            (delta_kernel::plans::ir::nodes::Operator::ScanJson(scan), Some((manifest, store)))
-                if inputs.is_empty() =>
-            {
-                crate::json_scan::lower_scan_json(scan, manifest, Arc::clone(store))?
+            (
+                delta_kernel::plans::ir::nodes::Operator::ScanJson(scan),
+                Some((manifest, _, store, _)),
+            ) if inputs.is_empty() => crate::json_scan::lower_scan_json(
+                scan,
+                manifest,
+                Arc::clone(store),
+                scan.files.first().is_some_and(|file| {
+                    file.meta
+                        .location
+                        .path()
+                        .rsplit('/')
+                        .next()
+                        .is_some_and(|name| name.contains(".checkpoint."))
+                }),
+            )?,
+            (
+                delta_kernel::plans::ir::nodes::Operator::ScanParquet(scan),
+                Some((manifest, sidecars, _, reader)),
+            ) if inputs.is_empty() => {
+                crate::parquet_scan::lower_checkpoint_leaf(
+                    scan,
+                    manifest,
+                    sidecars,
+                    Arc::clone(reader.ok_or_else(|| {
+                        DataFusionError::Plan("checkpoint reader is missing".into())
+                    })?),
+                )?
+            }
+            (delta_kernel::plans::ir::nodes::Operator::SemiJoin(join), Some(_)) => {
+                crate::operator::lower_checkpoint_anti_join(join, &inputs)?
+            }
+            (delta_kernel::plans::ir::nodes::Operator::UnionAll(_), Some(_)) => {
+                lower_operator(op, &inputs)?
             }
             (_, Some(_)) => {
                 let schema = node
@@ -98,6 +130,7 @@ pub(crate) fn closed_input_schema(
         let node = plan.nodes.get(index)?;
         match &node.op {
             Operator::ScanJson(op) => return Some(&op.schema),
+            Operator::ScanParquet(op) => return Some(&op.schema),
             Operator::Project(op) => return Some(&op.schema),
             Operator::Aggregate(op) => return Some(&op.schema),
             Operator::Filter(_) => {
@@ -108,6 +141,13 @@ pub(crate) fn closed_input_schema(
                     return None;
                 }
                 index = *parent;
+            }
+            Operator::SemiJoin(_) | Operator::UnionAll(_) => {
+                let parent = *node.inputs.first()?;
+                if parent >= index {
+                    return None;
+                }
+                index = parent;
             }
             _ => return None,
         }

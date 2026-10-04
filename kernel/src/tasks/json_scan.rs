@@ -34,7 +34,13 @@ impl ScanMetadataTask {
                 "scan tasks require a task-built snapshot",
             ))
         })?;
-        let budget = JsonPlanBudget::preflight_scan(
+        let checkpoint = snapshot.log_segment().checkpoint_version.is_some();
+        let preflight = if checkpoint {
+            JsonPlanBudget::preflight_checkpoint_scan
+        } else {
+            JsonPlanBudget::preflight_scan
+        };
+        let budget = preflight(
             manifest,
             snapshot.schema().as_ref(),
             snapshot.table_configuration(),
@@ -55,10 +61,28 @@ impl ScanMetadataTask {
             .and_then(|n| n.checked_add(container))
             .and_then(|n| n.checked_add(size_of::<Self>()))
             .and_then(|n| n.checked_add(size_of::<ScanState>()))
+            .and_then(|n| {
+                n.checked_add(if checkpoint {
+                    snapshot
+                        .log_segment()
+                        .listed
+                        .checkpoint_parts
+                        .first()
+                        .map_or(0, |part| part.location.location.as_str().len())
+                } else {
+                    0
+                })
+            })
             .ok_or_else(|| exhausted(Resource::TaskStateBytes, &limits))?;
         check(Resource::TaskStateBytes, live, &limits)?;
-        let plan = AdmittedPlan::try_scan_json(snapshot.clone(), &limits)
-            .map_err(OperationFailure::from)?;
+        let plan = if checkpoint {
+            None
+        } else {
+            Some(
+                AdmittedPlan::try_scan_json(snapshot.clone(), &limits)
+                    .map_err(OperationFailure::from)?,
+            )
+        };
         let mut output = Vec::new();
         output
             .try_reserve_exact(slots)
@@ -67,7 +91,12 @@ impl ScanMetadataTask {
             snapshot,
             evaluation,
             limits,
-            plan: Some(plan),
+            plan,
+            checkpoint: if checkpoint {
+                CheckpointPhase::RequestHead
+            } else {
+                CheckpointPhase::None
+            },
             pending: Vec::new(),
             pending_bytes: 0,
             host_retained_bytes: 0,
@@ -157,6 +186,7 @@ struct ScanState {
     evaluation: EvaluationKey,
     limits: TaskLimits,
     plan: Option<AdmittedPlan>,
+    checkpoint: CheckpointPhase,
     pending: Vec<Box<dyn AccountedEngineData>>,
     pending_bytes: usize,
     host_retained_bytes: usize,
@@ -164,14 +194,30 @@ struct ScanState {
     output_bytes: usize,
     done: bool,
 }
+enum CheckpointPhase {
+    None,
+    RequestHead,
+    AwaitHead,
+    RequestFooter,
+    AwaitFooter,
+    RequestProbe,
+    AwaitProbe,
+    Ready,
+}
 struct Validation<'a> {
     root: &'a url::Url,
+    partition_columns: &'a [String],
     unsupported: bool,
     malformed: bool,
 }
 fn validate_file(context: &mut Validation<'_>, file: ScanFile) {
-    context.unsupported |=
-        file.dv_info.has_vector() || file.transform.is_some() || !file.partition_values.is_empty();
+    context.unsupported |= file.dv_info.has_vector() || file.transform.is_some();
+    context.malformed |= file.partition_values.keys().any(|name| {
+        !context
+            .partition_columns
+            .iter()
+            .any(|column| column == name)
+    });
     let inside = context.root.join(&file.path).is_ok_and(|url| {
         url.query().is_none()
             && url.fragment().is_none()
@@ -184,6 +230,7 @@ fn validate_file(context: &mut Validation<'_>, file: ScanFile) {
 struct ScanPreflight<'a> {
     accounting: &'a TaskAccounting,
     root_bytes: usize,
+    partition_columns: &'a [String],
     row_peak: usize,
     limits: TaskLimits,
     failure: Option<OperationFailure>,
@@ -213,18 +260,56 @@ impl RowVisitor for ScanPreflight<'_> {
             }
             let partitions =
                 getters[9].get_map(row, "scanFile.fileConstantValues.partitionValues")?;
-            match partitions {
-                Some(map) if map.keys().next().is_none() => {}
-                Some(_) => {
-                    self.failure = Some(engine(crate::Error::unsupported(
-                        "partitioned files are outside JSON operation tasks",
-                    )));
-                    break;
-                }
-                None => {
+            let Some(partitions) = partitions else {
+                self.failure = Some(OperationFailure::malformed_response());
+                break;
+            };
+            if partitions.entry_count() > self.partition_columns.len() {
+                self.failure = Some(OperationFailure::malformed_response());
+                break;
+            }
+            let mut map_bytes = 0usize;
+            for (index, (key, value)) in partitions.entries().enumerate() {
+                if !self.partition_columns.iter().any(|column| column == key)
+                    || partitions
+                        .entries()
+                        .take(index)
+                        .any(|(previous, _)| previous == key)
+                {
                     self.failure = Some(OperationFailure::malformed_response());
                     break;
                 }
+                let Some(next) = map_bytes
+                    .checked_add(key.len())
+                    .and_then(|n| n.checked_add(value.map_or(0, str::len)))
+                else {
+                    self.failure = Some(exhausted(Resource::TaskStateBytes, &self.limits));
+                    break;
+                };
+                map_bytes = next;
+            }
+            if self.failure.is_some() {
+                break;
+            }
+            let map_work = partitions
+                .entry_count()
+                .checked_mul(
+                    self.partition_columns
+                        .len()
+                        .saturating_mul(3)
+                        .saturating_add(4),
+                )
+                .and_then(|n| n.checked_add(map_bytes.checked_mul(3)?));
+            let map_owner =
+                super::json_schema_shape::hash_peak::<(String, String)>(partitions.entry_count())
+                    .and_then(|n| n.checked_add(map_bytes));
+            let Some((map_work, map_owner)) = map_work.zip(map_owner) else {
+                self.failure = Some(exhausted(Resource::TaskStateBytes, &self.limits));
+                break;
+            };
+            if let Err(error) = self.accounting.charge(Resource::WorkUnits, map_work) {
+                self.failure = Some(error.into());
+                break;
             }
             let Some(path) = getters[0]
                 .get_str(row, "scanFile.path")?
@@ -241,9 +326,8 @@ impl RowVisitor for ScanPreflight<'_> {
                 self.failure = Some(OperationFailure::malformed_response());
                 break;
             }
-            // The ordinary visitor materializes one path String and invokes
-            // validate_file before constructing the next ScanFile. Partition
-            // maps are empty; stats/DVs were rejected while still borrowed.
+            // The ordinary visitor materializes one path and partition map
+            // before the next ScanFile. Stats/DVs were rejected while borrowed.
             // Classification inspects borrowed bytes and allocates nothing.
             // Prepay that walk before determining the parser branch.
             if let Err(error) = self.accounting.charge(Resource::WorkUnits, path.len()) {
@@ -263,7 +347,8 @@ impl RowVisitor for ScanPreflight<'_> {
                 break;
             }
             let peak = super::json_url_allocation::join_peak(self.root_bytes, path)
-                .and_then(|n| n.checked_add(path.len()));
+                .and_then(|n| n.checked_add(path.len()))
+                .and_then(|n| n.checked_add(map_owner));
             match peak {
                 Some(peak) => self.row_peak = self.row_peak.max(peak),
                 None => {
@@ -374,6 +459,10 @@ impl TaskState for ScanState {
             let mut preflight = ScanPreflight {
                 accounting,
                 root_bytes: self.snapshot.table_root().as_str().len(),
+                partition_columns: self
+                    .snapshot
+                    .table_configuration()
+                    .logical_partition_columns(),
                 row_peak: 0,
                 limits: self.limits,
                 failure: None,
@@ -403,6 +492,10 @@ impl TaskState for ScanState {
                 .visit_scan_files(
                     Validation {
                         root: self.snapshot.table_root(),
+                        partition_columns: self
+                            .snapshot
+                            .table_configuration()
+                            .logical_partition_columns(),
                         unsupported: false,
                         malformed: false,
                     },
@@ -411,7 +504,7 @@ impl TaskState for ScanState {
                 .map_err(engine)?;
             if validation.unsupported {
                 return Err(engine(crate::Error::unsupported(
-                    "DVs, partitions and row transforms are outside JSON operation tasks",
+                    "DVs and row transforms are outside JSON operation tasks",
                 )));
             }
             if validation.malformed {
@@ -444,7 +537,49 @@ impl TaskState for ScanState {
         }
         Ok(TaskAction::Request)
     }
-    fn take_request(&mut self, _: &TaskAccounting) -> Result<TaskRequestV1, OperationFailure> {
+    fn take_request(
+        &mut self,
+        accounting: &TaskAccounting,
+    ) -> Result<TaskRequestV1, OperationFailure> {
+        if matches!(
+            self.checkpoint,
+            CheckpointPhase::RequestHead
+                | CheckpointPhase::RequestFooter
+                | CheckpointPhase::RequestProbe
+        ) {
+            let part = self
+                .snapshot
+                .log_segment()
+                .listed
+                .checkpoint_parts
+                .first()
+                .ok_or_else(OperationFailure::malformed_response)?;
+            let path = part.location.location.as_str();
+            accounting.charge(Resource::WorkUnits, path.len())?;
+            let path = path.to_owned();
+            return Ok(match self.checkpoint {
+                CheckpointPhase::RequestHead => {
+                    self.checkpoint = CheckpointPhase::AwaitHead;
+                    TaskRequestV1::Head { path }
+                }
+                CheckpointPhase::RequestFooter => {
+                    self.checkpoint = CheckpointPhase::AwaitFooter;
+                    TaskRequestV1::Footer {
+                        path,
+                        size: part.location.size,
+                        limits: self.limits.footer_limits(),
+                    }
+                }
+                CheckpointPhase::RequestProbe => {
+                    self.checkpoint = CheckpointPhase::AwaitProbe;
+                    TaskRequestV1::SidecarProbe {
+                        path,
+                        size: part.location.size,
+                    }
+                }
+                _ => return Err(OperationFailure::malformed_response()),
+            });
+        }
         if let Some(plan) = self.plan.take() {
             Ok(TaskRequestV1::EvaluationStart {
                 evaluation: self.evaluation,
@@ -464,6 +599,122 @@ impl TaskState for ScanState {
         cpu: CpuSlice,
         accounting: &TaskAccounting,
     ) -> Result<TaskAction<Self::Output>, OperationFailure> {
+        if matches!(self.checkpoint, CheckpointPhase::AwaitHead) {
+            let TaskResponseV1::Head { size } = response else {
+                return Err(OperationFailure::malformed_response());
+            };
+            let expected = self
+                .snapshot
+                .log_segment()
+                .listed
+                .checkpoint_parts
+                .first()
+                .ok_or_else(OperationFailure::malformed_response)?
+                .location
+                .size;
+            if size != expected {
+                return Err(OperationFailure::malformed_response());
+            }
+            self.checkpoint = if self
+                .snapshot
+                .log_segment()
+                .listed
+                .checkpoint_parts
+                .first()
+                .is_some_and(|part| part.is_json())
+            {
+                CheckpointPhase::RequestProbe
+            } else {
+                CheckpointPhase::RequestFooter
+            };
+            return Ok(TaskAction::Request);
+        }
+        if matches!(self.checkpoint, CheckpointPhase::AwaitFooter) {
+            let TaskResponseV1::Footer { footer } = response else {
+                return Err(OperationFailure::malformed_response());
+            };
+            if !footer.schema.contains("add") {
+                return Err(engine(crate::Error::unsupported(
+                    "checkpoint missing add column is outside scan tasks",
+                )));
+            }
+            if footer.schema.contains("sidecar") {
+                self.checkpoint = CheckpointPhase::RequestProbe;
+                return Ok(TaskAction::Request);
+            }
+            self.plan = Some(
+                AdmittedPlan::try_scan_checkpoint_leaf(self.snapshot.clone(), &self.limits)
+                    .map_err(OperationFailure::from)?,
+            );
+            self.checkpoint = CheckpointPhase::Ready;
+            return Ok(TaskAction::Request);
+        }
+        if matches!(self.checkpoint, CheckpointPhase::AwaitProbe) {
+            let TaskResponseV1::SidecarProbe { mut sidecars } = response else {
+                return Err(OperationFailure::malformed_response());
+            };
+            check(Resource::ListingEntries, sidecars.len(), &self.limits)?;
+            let descriptor_bytes = sidecars
+                .iter()
+                .try_fold(0usize, |bytes, sidecar| {
+                    bytes
+                        .checked_add(size_of::<FileDescriptor>())?
+                        .checked_add(sidecar.path.capacity())
+                })
+                .ok_or_else(OperationFailure::malformed_response)?;
+            check(
+                Resource::ListingDescriptorBytes,
+                descriptor_bytes,
+                &self.limits,
+            )?;
+            let max_path = sidecars
+                .iter()
+                .map(|file| file.path.len())
+                .max()
+                .unwrap_or(0);
+            let sort_work = sidecars
+                .len()
+                .checked_mul(
+                    2 * (usize::BITS - sidecars.len().saturating_sub(1).leading_zeros()) as usize,
+                )
+                .and_then(|work| work.checked_mul(max_path))
+                .ok_or_else(OperationFailure::malformed_response)?;
+            accounting.charge(Resource::WorkUnits, sort_work)?;
+            sidecars.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+            if sidecars.windows(2).any(|pair| pair[0].path == pair[1].path) {
+                return Err(OperationFailure::malformed_response());
+            }
+            self.plan = Some(if !sidecars.is_empty() {
+                for sidecar in &sidecars {
+                    let name = sidecar
+                        .path
+                        .strip_prefix(self.snapshot.log_segment().log_root.as_str())
+                        .and_then(|path| path.strip_prefix("_sidecars/"))
+                        .ok_or_else(OperationFailure::malformed_response)?;
+                    if name.is_empty()
+                        || !name.ends_with(".parquet")
+                        || !name.bytes().all(|byte| {
+                            byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_')
+                        })
+                        || sidecar.size == 0
+                        || sidecar.modification_time < 0
+                    {
+                        return Err(OperationFailure::malformed_response());
+                    }
+                }
+                AdmittedPlan::try_scan_checkpoint_sidecar(
+                    self.snapshot.clone(),
+                    sidecars,
+                    &self.limits,
+                )
+                .map_err(OperationFailure::from)?
+            } else {
+                AdmittedPlan::try_scan_checkpoint_leaf(self.snapshot.clone(), &self.limits)
+                    .map_err(OperationFailure::from)?
+            });
+            self.checkpoint = CheckpointPhase::Ready;
+            return Ok(TaskAction::Request);
+        }
         let TaskResponseV1::Evaluation { evaluation, page } = response else {
             return Err(OperationFailure::malformed_response());
         };
@@ -512,6 +763,231 @@ mod tests {
     use crate::schema::{DataType, StructField, StructType};
     use crate::tasks::json_snapshot::tests::Batch;
     use crate::tasks::plan_admission::json_tests::snapshot;
+
+    fn checkpoint_snapshot(checkpoint_name: &str) -> SnapshotRef {
+        let base =
+            snapshot(StructType::try_new([StructField::nullable("id", DataType::LONG)]).unwrap());
+        let root = base.table_root();
+        let log_root = root.join("_delta_log/").unwrap();
+        let files = [
+            checkpoint_name,
+            "00000000000000000006.json",
+            "00000000000000000007.json",
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(index, name)| FileDescriptor {
+            path: log_root.join(name).unwrap().to_string(),
+            size: 1,
+            modification_time: 0,
+            identity: ObjectIdentity::new([index as u8; 32]),
+        })
+        .collect();
+        let limits = TaskLimits::qualification();
+        let mut manifest =
+            LogIdentityManifest::try_new(log_root.to_string(), files, &limits).unwrap();
+        let segment = manifest.select_log_segment(root, Some(7), &limits).unwrap();
+        let configuration = crate::table_configuration::TableConfiguration::try_new_from(
+            base.table_configuration(),
+            None,
+            None,
+            7,
+        )
+        .unwrap();
+        let mut snapshot =
+            crate::snapshot::Snapshot::new_with_crc(segment, configuration, None, false).unwrap();
+        snapshot.log_identity_manifest = Some(Arc::new(manifest));
+        snapshot.json_task_retained_bytes = 1 << 20;
+        Arc::new(snapshot)
+    }
+
+    #[test]
+    fn checkpoint_scan_requires_head_then_leaf_footer_before_evaluation() {
+        let snapshot = checkpoint_snapshot("00000000000000000005.checkpoint.parquet");
+        let id = TaskId::allocate().unwrap();
+        let evaluation = EvaluationKey::allocate(id.get()).unwrap();
+        let mut task =
+            ScanMetadataTask::try_new(id, evaluation, snapshot, TaskLimits::qualification())
+                .unwrap();
+        let cpu = CpuSlice::new(1024, 1 << 20, 256).unwrap();
+        let TaskStep::Execute(head) = task.start(cpu).unwrap() else {
+            panic!("HEAD expected");
+        };
+        assert!(matches!(head.operation, TaskRequestV1::Head { .. }));
+        let TaskStep::Execute(footer) = task
+            .resume(head.key, Ok(TaskResponseV1::Head { size: 1 }), cpu)
+            .unwrap()
+        else {
+            panic!("footer expected");
+        };
+        assert!(matches!(footer.operation, TaskRequestV1::Footer { .. }));
+        let schema = StructType::try_new([StructField::nullable("add", DataType::LONG)]).unwrap();
+        let step = task
+            .resume(
+                footer.key,
+                Ok(TaskResponseV1::Footer {
+                    footer: crate::ParquetFooter {
+                        schema: Arc::new(schema),
+                    },
+                }),
+                cpu,
+            )
+            .unwrap();
+        match step {
+            TaskStep::Execute(request) => {
+                assert!(matches!(
+                    request.operation,
+                    TaskRequestV1::EvaluationStart { .. }
+                ));
+            }
+            TaskStep::Failed(error) => panic!("leaf plan rejected: {error:?}"),
+            _ => panic!("evaluation expected"),
+        }
+    }
+
+    #[test]
+    fn checkpoint_scan_rejects_outside_root_sidecar() {
+        let snapshot = checkpoint_snapshot("00000000000000000005.checkpoint.parquet");
+        let id = TaskId::allocate().unwrap();
+        let evaluation = EvaluationKey::allocate(id.get()).unwrap();
+        let mut task =
+            ScanMetadataTask::try_new(id, evaluation, snapshot, TaskLimits::qualification())
+                .unwrap();
+        let cpu = CpuSlice::new(1024, 1 << 20, 256).unwrap();
+        let TaskStep::Execute(head) = task.start(cpu).unwrap() else {
+            panic!("HEAD expected");
+        };
+        let TaskStep::Execute(footer) = task
+            .resume(head.key, Ok(TaskResponseV1::Head { size: 1 }), cpu)
+            .unwrap()
+        else {
+            panic!("footer expected");
+        };
+        let schema = StructType::try_new([
+            StructField::nullable("add", DataType::LONG),
+            StructField::nullable("sidecar", DataType::LONG),
+        ])
+        .unwrap();
+        let TaskStep::Execute(probe) = task
+            .resume(
+                footer.key,
+                Ok(TaskResponseV1::Footer {
+                    footer: crate::ParquetFooter {
+                        schema: Arc::new(schema),
+                    },
+                }),
+                cpu,
+            )
+            .unwrap()
+        else {
+            panic!("sidecar probe expected");
+        };
+        assert!(matches!(
+            probe.operation,
+            TaskRequestV1::SidecarProbe { .. }
+        ));
+        let TaskStep::Failed(failure) = task
+            .resume(
+                probe.key,
+                Ok(TaskResponseV1::SidecarProbe {
+                    sidecars: vec![FileDescriptor {
+                        path: "memory:///outside.parquet".into(),
+                        size: 1,
+                        modification_time: 0,
+                        identity: ObjectIdentity::new([1; 32]),
+                    }],
+                }),
+                cpu,
+            )
+            .unwrap()
+        else {
+            panic!("manifest rows must fail");
+        };
+        assert_eq!(failure.kind(), FailureKind::MalformedResponse);
+    }
+
+    #[test]
+    fn json_checkpoint_scan_probes_without_a_parquet_footer() {
+        let snapshot = checkpoint_snapshot(
+            "00000000000000000005.checkpoint.11111111-1111-1111-1111-111111111111.json",
+        );
+        let id = TaskId::allocate().unwrap();
+        let evaluation = EvaluationKey::allocate(id.get()).unwrap();
+        let mut task =
+            ScanMetadataTask::try_new(id, evaluation, snapshot, TaskLimits::qualification())
+                .unwrap();
+        let cpu = CpuSlice::new(1024, 1 << 20, 256).unwrap();
+        let TaskStep::Execute(head) = task.start(cpu).unwrap() else {
+            panic!("HEAD expected");
+        };
+        let TaskStep::Execute(probe) = task
+            .resume(head.key, Ok(TaskResponseV1::Head { size: 1 }), cpu)
+            .unwrap()
+        else {
+            panic!("sidecar probe expected");
+        };
+        assert!(matches!(
+            probe.operation,
+            TaskRequestV1::SidecarProbe { .. }
+        ));
+        let TaskStep::Execute(request) = task
+            .resume(
+                probe.key,
+                Ok(TaskResponseV1::SidecarProbe { sidecars: vec![] }),
+                cpu,
+            )
+            .unwrap()
+        else {
+            panic!("leaf evaluation expected");
+        };
+        assert!(matches!(
+            request.operation,
+            TaskRequestV1::EvaluationStart { .. }
+        ));
+    }
+
+    #[test]
+    fn checkpoint_scan_cancellation_rejects_late_sidecar_probe() {
+        let snapshot = checkpoint_snapshot(
+            "00000000000000000005.checkpoint.11111111-1111-1111-1111-111111111111.json",
+        );
+        let id = TaskId::allocate().unwrap();
+        let evaluation = EvaluationKey::allocate(id.get()).unwrap();
+        let mut task =
+            ScanMetadataTask::try_new(id, evaluation, snapshot, TaskLimits::qualification())
+                .unwrap();
+        let cpu = CpuSlice::new(1024, 1 << 20, 256).unwrap();
+        let TaskStep::Execute(head) = task.start(cpu).unwrap() else {
+            panic!("HEAD expected");
+        };
+        let TaskStep::Execute(probe) = task
+            .resume(head.key, Ok(TaskResponseV1::Head { size: 1 }), cpu)
+            .unwrap()
+        else {
+            panic!("sidecar probe expected");
+        };
+        assert!(matches!(
+            probe.operation,
+            TaskRequestV1::SidecarProbe { .. }
+        ));
+        assert_eq!(
+            task.cancel(CancelReason::Caller),
+            CancelDisposition::Cancelled(Some(probe.key))
+        );
+        assert_eq!(
+            task.accounting().usage(Resource::TaskStateBytes).live(),
+            size_of::<TaskMachine<ScanState>>()
+        );
+        assert!(matches!(
+            task.resume(
+                probe.key,
+                Ok(TaskResponseV1::SidecarProbe { sidecars: vec![] }),
+                cpu
+            ),
+            Err(TaskProtocolError::Terminal)
+        ));
+        assert!(matches!(task.start(cpu), Ok(TaskStep::Cancelled)));
+    }
 
     #[test]
     fn json_task_scan_producer_work_survives_cancel_before_start() {
@@ -566,6 +1042,7 @@ mod tests {
             evaluation,
             limits,
             plan: None,
+            checkpoint: CheckpointPhase::None,
             pending: Vec::new(),
             pending_bytes: 0,
             host_retained_bytes: 0,
@@ -653,6 +1130,7 @@ mod tests {
             evaluation,
             limits,
             plan: None,
+            checkpoint: CheckpointPhase::None,
             pending: Vec::new(),
             pending_bytes: 0,
             host_retained_bytes: 0,
