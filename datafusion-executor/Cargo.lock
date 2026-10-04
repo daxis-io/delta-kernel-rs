@@ -3075,3 +3075,78 @@ name = "zmij"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
+
+[[patch.unused]]
+name = "arrow-pyarrow"
+version = "59.3.0"
+source = "git+https://github.com/daxis-io/arrow-rs?rev=e95302d431a14e3980fb75f5bdd26eb02e4b7a85#e95302d431a14e3980fb75f5bdd26eb02e4b7a85"
+
+[[patch.unused]]
+name = "datafusion-datasource-arrow"
+version = "55.0.0"
+source = "git+https://github.com/daxis-io/datafusion?rev=5791b64dd7ce8e72654f99534d3d8d9dacc41b6b#5791b64dd7ce8e72654f99534d3d8d9dacc41b6b"
+
+[[patch.unused]]
+name = "datafusion-datasource-avro"
+version = "55.0.0"
+source = "git+https://github.com/daxis-io/datafusion?rev=5791b64dd7ce8e72654f99534d3d8d9dacc41b6b#5791b64dd7ce8e72654f99534d3d8d9dacc41b6b"
+
+[[patch.unused]]
+name = "datafusion-datasource-csv"
+version = "55.0.0"
+source = "git+https://github.com/daxis-io/datafusion?rev=5791b64dd7ce8e72654f99534d3d8d9dacc41b6b#5791b64dd7ce8e72654f99534d3d8d9dacc41b6b"
+
+[[patch.unused]]
+name = "datafusion-ffi"
+version = "55.0.0"
+source = "git+https://github.com/daxis-io/datafusion?rev=5791b64dd7ce8e72654f99534d3d8d9dacc41b6b#5791b64dd7ce8e72654f99534d3d8d9dacc41b6b"
+
+[[patch.unused]]
+name = "datafusion-proto"
+version = "55.0.0"
+source = "git+https://github.com/daxis-io/datafusion?rev=5791b64dd7ce8e72654f99534d3d8d9dacc41b6b#5791b64dd7ce8e72654f99534d3d8d9dacc41b6b"
+
+[[patch.unused]]
+name = "datafusion-proto-common"
+version = "55.0.0"
+source = "git+https://github.com/daxis-io/datafusion?rev=5791b64dd7ce8e72654f99534d3d8d9dacc41b6b#5791b64dd7ce8e72654f99534d3d8d9dacc41b6b"
+
+[[patch.unused]]
+name = "datafusion-proto-models"
+version = "55.0.0"
+source = "git+https://github.com/daxis-io/datafusion?rev=5791b64dd7ce8e72654f99534d3d8d9dacc41b6b#5791b64dd7ce8e72654f99534d3d8d9dacc41b6b"
+
+[[patch.unused]]
+name = "datafusion-spark"
+version = "55.0.0"
+source = "git+https://github.com/daxis-io/datafusion?rev=5791b64dd7ce8e72654f99534d3d8d9dacc41b6b#5791b64dd7ce8e72654f99534d3d8d9dacc41b6b"
+
+[[patch.unused]]
+name = "datafusion-sql"
+version = "55.0.0"
+source = "git+https://github.com/daxis-io/datafusion?rev=5791b64dd7ce8e72654f99534d3d8d9dacc41b6b#5791b64dd7ce8e72654f99534d3d8d9dacc41b6b"
+
+[[patch.unused]]
+name = "datafusion-substrait"
+version = "55.0.0"
+source = "git+https://github.com/daxis-io/datafusion?rev=5791b64dd7ce8e72654f99534d3d8d9dacc41b6b#5791b64dd7ce8e72654f99534d3d8d9dacc41b6b"
+
+[[patch.unused]]
+name = "parquet-geospatial"
+version = "59.3.0"
+source = "git+https://github.com/daxis-io/arrow-rs?rev=e95302d431a14e3980fb75f5bdd26eb02e4b7a85#e95302d431a14e3980fb75f5bdd26eb02e4b7a85"
+
+[[patch.unused]]
+name = "parquet-variant"
+version = "59.3.0"
+source = "git+https://github.com/daxis-io/arrow-rs?rev=e95302d431a14e3980fb75f5bdd26eb02e4b7a85#e95302d431a14e3980fb75f5bdd26eb02e4b7a85"
+
+[[patch.unused]]
+name = "parquet-variant-compute"
+version = "59.3.0"
+source = "git+https://github.com/daxis-io/arrow-rs?rev=e95302d431a14e3980fb75f5bdd26eb02e4b7a85#e95302d431a14e3980fb75f5bdd26eb02e4b7a85"
+
+[[patch.unused]]
+name = "parquet-variant-json"
+version = "59.3.0"
+source = "git+https://github.com/daxis-io/arrow-rs?rev=e95302d431a14e3980fb75f5bdd26eb02e4b7a85#e95302d431a14e3980fb75f5bdd26eb02e4b7a85"
