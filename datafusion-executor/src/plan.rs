@@ -27,6 +27,10 @@ pub(crate) fn to_df_plan(plan: &KernelPlan) -> Result<DFLogicalPlan, DataFusionE
     lower_plan(plan, None)
 }
 
+#[expect(
+    clippy::type_complexity,
+    reason = "keep borrowed scan authority together"
+)]
 pub(crate) fn lower_plan(
     plan: &KernelPlan,
     json: Option<(

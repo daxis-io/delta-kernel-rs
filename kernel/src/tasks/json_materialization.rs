@@ -167,6 +167,16 @@ impl RowVisitor for SchemaPreflight<'_> {
                 owned = owned.and_then(|n| {
                     n.checked_add(super::json_schema_shape::vector_peak::<String>(list.len())?)
                 });
+                let admission = owned
+                    .ok_or_else(|| exhausted(Resource::MetadataAllocatedBytes, self.limits))
+                    .and_then(|bytes| {
+                        check(Resource::MetadataAllocatedBytes, bytes, self.limits)?;
+                        check(Resource::TaskStateBytes, bytes, self.limits)
+                    });
+                if let Err(failure) = admission {
+                    self.failure = Some(failure);
+                    return Ok(());
+                }
                 for index in 0..list.len() {
                     owned = owned.and_then(|n| n.checked_add(list.value(index).len()));
                 }
@@ -280,10 +290,10 @@ pub(super) fn engine(error: crate::Error) -> OperationFailure {
 mod tests {
     use super::*;
     use crate::engine_data::{ListItem, StringArrayAccessor};
-    struct UnreadableList;
+    struct UnreadableList(usize);
     impl StringArrayAccessor for UnreadableList {
         fn len(&self) -> usize {
-            usize::MAX
+            self.0
         }
         fn value(&self, _: usize) -> &str {
             panic!("rejected list element must not be materialized")
@@ -294,7 +304,7 @@ mod tests {
     }
     impl<'a> GetData<'a> for UnreadableList {
         fn get_list(&'a self, _: usize, _: &str) -> crate::DeltaResult<Option<ListItem<'a>>> {
-            Ok(Some(ListItem::new(self, 0..usize::MAX)))
+            Ok(Some(ListItem::new(self, 0..self.0)))
         }
     }
     struct Int(i32);
@@ -311,7 +321,7 @@ mod tests {
     }
     #[test]
     fn protocol_features_reject_before_accessing_or_cloning_elements() {
-        let getters: [&dyn GetData<'_>; 4] = [&Int(1), &Int(2), &UnreadableList, &()];
+        let getters: [&dyn GetData<'_>; 4] = [&Int(1), &Int(2), &UnreadableList(usize::MAX), &()];
         let limits = TaskLimits::qualification();
         let mut preflight = ProtocolPreflight {
             limits: &limits,
@@ -383,8 +393,14 @@ mod tests {
         preflight.visit(1, &getters).unwrap();
         assert!(preflight.failure.is_some());
     }
-    #[test]
-    fn metadata_partitions_reject_before_accessing_or_cloning_elements() {
+    #[rstest::rstest]
+    #[case(usize::MAX, Resource::MetadataAllocatedBytes)]
+    #[case(2, Resource::MetadataAllocatedBytes)]
+    #[case(2, Resource::TaskStateBytes)]
+    fn metadata_partitions_reject_before_accessing_or_cloning_elements(
+        #[case] length: usize,
+        #[case] resource: Resource,
+    ) {
         let getters: [&dyn GetData<'_>; 9] = [
             &Text("id"),
             &(),
@@ -392,11 +408,11 @@ mod tests {
             &(),
             &(),
             &(),
-            &UnreadableList,
+            &UnreadableList(length),
             &(),
             &(),
         ];
-        let limits = TaskLimits::qualification();
+        let limits = TaskLimits::qualification().with_limit(resource, 1);
         let mut preflight = SchemaPreflight {
             limits: &limits,
             failure: None,
@@ -404,8 +420,8 @@ mod tests {
         };
         preflight.visit(1, &getters).unwrap();
         assert!(matches!(
-            preflight.failure.unwrap().into_error(),
-            crate::Error::Unsupported(_)
+            preflight.failure.unwrap().kind(),
+            FailureKind::ResourceExhausted(error) if error.resource == resource
         ));
     }
 }

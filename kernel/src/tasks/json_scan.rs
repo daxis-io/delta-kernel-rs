@@ -1221,6 +1221,7 @@ mod borrowed_preflight_tests {
             let mut preflight = ScanPreflight {
                 accounting: &accounting,
                 root_bytes: 0,
+                partition_columns: &[],
                 row_peak: 0,
                 limits: TaskLimits::qualification(),
                 failure: None,

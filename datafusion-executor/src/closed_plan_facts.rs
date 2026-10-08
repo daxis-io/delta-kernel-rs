@@ -107,8 +107,10 @@ impl ClosedPlanFacts {
                 return Err(OperationFailure::malformed_response());
             }
         }
-        let mut facts = Self::default();
-        facts.checkpoint = checkpoint;
+        let mut facts = Self {
+            checkpoint,
+            ..Self::default()
+        };
         for (index, node) in plan.plan().nodes.iter().enumerate() {
             facts.step(1, limits)?;
             add(&mut facts.nodes, 1, limits)?;
