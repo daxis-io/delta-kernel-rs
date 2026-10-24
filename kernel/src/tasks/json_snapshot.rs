@@ -12,14 +12,13 @@ use crate::log_segment::LogSegment;
 use crate::snapshot::{Snapshot, SnapshotRef};
 use crate::table_configuration::TableConfiguration;
 
-/// Bounded JSON-only snapshot discovery and projected protocol/metadata replay. The host supplies
+/// Bounded snapshot discovery and projected protocol/metadata replay. The host supplies
 /// an independent task/evaluation identity and owns every external effect. Successful snapshots
 /// retain immutable discovery provenance for a later independent `ScanMetadataTask`.
 ///
-/// This narrow task accepts unpartitioned primitive fields with empty field metadata.
+/// This narrow task accepts primitive fields with empty field metadata.
 /// Even otherwise harmless field metadata such as a comment is rejected as unsupported;
-/// it is never silently discarded. Checkpoints, reader features and row transforms
-/// remain outside this JSON-only task path.
+/// it is never silently discarded.
 pub struct SnapshotLoadTask {
     machine: TaskMachine<SnapshotState>,
 }
@@ -759,6 +758,8 @@ pub(super) fn task_evaluation_limits(
 pub(super) mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    use rstest::rstest;
+
     use super::*;
     use crate::engine_data::{GetData, RowVisitor};
     use crate::expressions::{ArrayData, ColumnName};
@@ -903,6 +904,61 @@ pub(super) mod tests {
             TaskStep::Execute(_) => {}
             TaskStep::Failed(error) => panic!("checkpoint discovery failed: {error:?}"),
             _ => panic!("checkpoint 5 and commit 6 must enter evaluation for exact version 6"),
+        }
+    }
+
+    #[rstest]
+    #[case::latest_missing_zero(None, &[1], FailureKind::Engine)]
+    #[case::exact_missing_zero(Some(1), &[1], FailureKind::Engine)]
+    #[case::latest_internal_gap(None, &[0, 2], FailureKind::Engine)]
+    #[case::exact_internal_gap(Some(2), &[0, 2], FailureKind::Engine)]
+    #[case::duplicate(None, &[0, 0], FailureKind::MalformedResponse)]
+    #[case::out_of_order(None, &[1, 0], FailureKind::MalformedResponse)]
+    #[case::out_of_range(None, &[i64::MAX as u64 + 1], FailureKind::MalformedResponse)]
+    #[cfg(not(feature = "adaptive-metadata-in-dev"))]
+    fn json_history_errors_remain_typed(
+        #[case] version: Option<u64>,
+        #[case] commits: &[u64],
+        #[case] expected: FailureKind,
+    ) {
+        let id = TaskId::allocate().unwrap();
+        let evaluation = EvaluationKey::allocate(id.get()).unwrap();
+        let root = Url::parse("memory:///table/").unwrap();
+        let mut task =
+            SnapshotLoadTask::try_new(id, evaluation, &root, version, TaskLimits::qualification())
+                .unwrap();
+        let TaskStep::Execute(request) = task.start(cpu()).unwrap() else {
+            panic!("expected log listing");
+        };
+        let log_root = root.join("_delta_log/").unwrap();
+        let files = commits
+            .iter()
+            .map(|version| FileDescriptor {
+                path: log_root
+                    .join(&format!("{version:020}.json"))
+                    .unwrap()
+                    .to_string(),
+                size: 1,
+                modification_time: 0,
+                identity: ObjectIdentity::new([1; 32]),
+            })
+            .collect();
+        let step = task
+            .resume(
+                request.key,
+                Ok(TaskResponseV1::Listing {
+                    files,
+                    continuation: None,
+                }),
+                cpu(),
+            )
+            .unwrap();
+        let TaskStep::Failed(failure) = step else {
+            panic!("invalid JSON history must fail before evaluation");
+        };
+        assert_eq!(failure.kind(), expected);
+        if expected == FailureKind::Engine {
+            assert!(matches!(failure.into_error(), crate::Error::MissingVersion));
         }
     }
 

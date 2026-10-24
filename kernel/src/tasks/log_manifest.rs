@@ -290,8 +290,14 @@ impl LogIdentityManifest {
                         .checked_add(u64::from(digit - b'0'))
                 })
                 .ok_or_else(OperationFailure::malformed_response)?;
-            if version > i64::MAX as u64 || (!has_checkpoints && version != index as u64) {
+            if version > i64::MAX as u64 {
                 return Err(OperationFailure::malformed_response());
+            }
+            if !has_checkpoints && version != index as u64 {
+                return Err(OperationFailure::new(
+                    super::FailureKind::Engine,
+                    crate::Error::MissingVersion,
+                ));
             }
             previous = Some(&file.path);
             path_bytes = path_bytes
