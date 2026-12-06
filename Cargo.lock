@@ -1545,6 +1545,7 @@ dependencies = [
  "delta_kernel_derive",
  "derive_more",
  "futures",
+ "getrandom 0.3.4",
  "hdfs-native 0.13.5",
  "hdfs-native-object-store 0.16.0",
  "indexmap",
@@ -1825,6 +1826,14 @@ name = "dunce"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "92773504d58c093f6de2459af4af33faa518c13451eb8f2b5698ed3d36e7c813"
+
+[[package]]
+name = "dv-decode"
+version = "0.31.0"
+dependencies = [
+ "delta_kernel",
+ "url",
+]
 
 [[package]]
 name = "either"
