@@ -26,7 +26,7 @@ use url::Url;
 use crate::last_checkpoint_hint::LastCheckpointHint;
 use crate::path::LogPathFileType::*;
 use crate::path::{may_begin_listable_log_path, LogPathFileType, ParsedLogPath};
-use crate::{DeltaResult, Error, StorageHandler, Version};
+use crate::{DeltaResult, StorageHandler, Version};
 
 #[cfg(test)]
 mod tests;
@@ -558,45 +558,45 @@ impl LogSegmentFiles {
         Self::build_log_segment_files(fs_iter, log_tail, start, end_version)
     }
 
-    /// List all commit and checkpoint files after the provided checkpoint. It is guaranteed that
-    /// all the returned [`ParsedLogPath`]s will have a version less than or equal to the
-    /// `end_version`.
+    /// List from the hint, retrying from version zero if the listing contains no complete
+    /// checkpoint. Drop a contradicted hint so its metadata cannot be reused by the snapshot.
     pub(crate) fn list_with_checkpoint_hint(
-        checkpoint_metadata: &LastCheckpointHint,
+        hint: LastCheckpointHint,
         storage: &dyn StorageHandler,
         log_root: &Url,
         log_tail: Vec<ParsedLogPath>,
         end_version: Option<Version>,
-    ) -> DeltaResult<Self> {
-        let listed_files = Self::list(
+    ) -> DeltaResult<(Self, Option<LastCheckpointHint>)> {
+        let listed = Self::list(
             storage,
             log_root,
-            log_tail,
-            Some(checkpoint_metadata.version),
+            log_tail.clone(),
+            Some(hint.version),
             end_version,
         )?;
-
-        let Some(latest_checkpoint) = listed_files.checkpoint_parts.last() else {
-            // Kernel should not compensate for corrupt tables, so we fail if we can't find a
-            // checkpoint
-            return Err(Error::invalid_checkpoint(
-                "Had a _last_checkpoint hint but didn't find any checkpoints",
-            ));
+        let Some(checkpoint) = listed.checkpoint_parts.first() else {
+            warn!(
+                hint_version = hint.version,
+                "No complete checkpoint at or after hint; listing from version zero"
+            );
+            drop(listed);
+            let files = Self::list(storage, log_root, log_tail, None, end_version)?;
+            return Ok((files, None));
         };
-        if latest_checkpoint.version != checkpoint_metadata.version {
+        if checkpoint.version != hint.version {
             info!(
-            "_last_checkpoint hint is out of date. _last_checkpoint version: {}. Using actual most recent: {}",
-            checkpoint_metadata.version,
-            latest_checkpoint.version
-        );
-        } else if listed_files.checkpoint_parts.len() != checkpoint_metadata.parts.unwrap_or(1) {
-            return Err(Error::InvalidCheckpoint(format!(
-                "_last_checkpoint indicated that checkpoint should have {} parts, but it has {}",
-                checkpoint_metadata.parts.unwrap_or(1),
-                listed_files.checkpoint_parts.len()
-            )));
+                hint_version = hint.version,
+                checkpoint_version = checkpoint.version,
+                "Found a newer checkpoint than the hint"
+            );
+        } else if !hint.applies_to(checkpoint.version, &listed.checkpoint_parts) {
+            warn!(
+                version = hint.version,
+                "Ignoring hint for a different checkpoint at the same version"
+            );
+            return Ok((listed, None));
         }
-        Ok(listed_files)
+        Ok((listed, Some(hint)))
     }
 
     /// Returns a [`LogSegmentFiles`] ending at `end_version`, rooted at the most recent complete

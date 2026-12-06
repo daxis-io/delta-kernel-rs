@@ -383,38 +383,20 @@ impl LogSegment {
         // time_travel_version is not present
         let end_version = time_travel_version;
 
-        // Keep the hint only if it points at or before end_version, or if there is no end_version
-        // bound
-        let usable_hint = checkpoint_hint
-            .as_ref()
-            .filter(|cp| end_version.is_none_or(|v| cp.version <= v));
-
-        // Cases:
-        //
-        // 1. usable_hint present, end_version is Some  --> list_with_checkpoint_hint from
-        //    hint.version TO end_version
-        // 2. usable_hint present, end_version is None  --> list_with_checkpoint_hint from
-        //    hint.version unbounded
-        // 3. no usable_hint,      end_version is Some  --> backward-scan for checkpoint before
-        //    end_version, list from that checkpoint TO end_version (falls back to v0 if no
-        //    checkpoint found)
-        // 4. no usable_hint,      end_version is None  --> list from v0 unbounded
-
-        let listed_files = match (usable_hint, end_version) {
-            // Cases 1 and 2
-            (Some(cp), end_version) => LogSegmentFiles::list_with_checkpoint_hint(
-                cp,
-                storage,
-                &log_root,
-                log_tail,
-                end_version,
-            )?,
-            // Case 3
-            (None, Some(end)) => LogSegmentFiles::list_with_backward_checkpoint_scan(
-                storage, &log_root, log_tail, end,
-            )?,
-            // Case 4
-            (None, None) => LogSegmentFiles::list(storage, &log_root, log_tail, None, None)?,
+        let (listed_files, checkpoint_hint) = match (checkpoint_hint, end_version) {
+            (Some(hint), end) if end.is_none_or(|v| hint.version <= v) => {
+                LogSegmentFiles::list_with_checkpoint_hint(hint, storage, &log_root, log_tail, end)?
+            }
+            (hint, Some(end)) => (
+                LogSegmentFiles::list_with_backward_checkpoint_scan(
+                    storage, &log_root, log_tail, end,
+                )?,
+                hint,
+            ),
+            (hint, None) => (
+                LogSegmentFiles::list(storage, &log_root, log_tail, None, None)?,
+                hint,
+            ),
         };
 
         // Without a checkpoint, only a replay from version zero covers all file actions.
