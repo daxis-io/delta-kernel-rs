@@ -1167,6 +1167,8 @@ const STATS_TIMESTAMP_MICROS_FORMATS: TimestampFormats = TimestampFormats {
 };
 
 /// Converts a StructArray to JSON-encoded strings, as [`UnaryExpressionOp::TO_JSON`] does.
+// AXON(arrow-only): only engines call this, so an Arrow-only build leaves it unused.
+#[cfg_attr(not(feature = "default-engine-base"), allow(dead_code))]
 #[internal_api]
 pub(crate) fn to_json(input: &dyn Datum) -> KernelResult<ArrayRef, ArrowError> {
     to_json_with_timestamp_formats(input, STATS_TIMESTAMP_MILLIS_FORMATS)

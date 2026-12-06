@@ -18,9 +18,9 @@ use crate::arrow::compute::cast;
 use crate::arrow::datatypes::{
     DataType as ArrowDataType, Field as ArrowField, FieldRef, Schema as ArrowSchema,
 };
+use crate::engine::arrow_conversion::PARQUET_FIELD_ID_META_KEY;
 use crate::engine::ensure_data_types::{DataTypeCompat, ValidationMode, ensure_data_types};
 use crate::error::KernelError;
-use crate::parquet::arrow::PARQUET_FIELD_ID_META_KEY;
 use crate::schema::{
     ArrayType, ColumnMetadataKey, DataType, FILE_FIELDS, MapType, Schema, StructField,
 };
@@ -554,11 +554,11 @@ mod apply_schema_validation_tests {
         TimestampMicrosecondType,
     };
     use crate::arrow::error::ArrowError;
+    use crate::engine::arrow_conversion::PARQUET_FIELD_ID_META_KEY;
     #[cfg(feature = "udt-in-dev")]
     use crate::engine::arrow_conversion::TryIntoArrow as _;
     use crate::engine::arrow_utils::{ReorderIndex, list_type_with_element, reorder_struct_array};
     use crate::engine::test_utils::{ListFlavor, struct_list_fixture_as};
-    use crate::parquet::arrow::PARQUET_FIELD_ID_META_KEY;
     use crate::schema::{
         ColumnMetadataKey, DataType, MetadataValue, StructField, StructType, schema,
     };
