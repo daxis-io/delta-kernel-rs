@@ -52,5 +52,12 @@ jobs:
         run: cargo +1.95.0 check --locked --manifest-path wasm-check/Cargo.toml --target wasm32-unknown-unknown --no-default-features
       - name: lint both feature sets
         run: |
-          cargo +1.95.0 clippy --locked --manifest-path wasm-check/Cargo.toml --target wasm32-unknown-unknown -- -D warnings
-          cargo +1.95.0 clippy --locked --manifest-path wasm-check/Cargo.toml --target wasm32-unknown-unknown --no-default-features -- -D warnings
+          cargo +1.95.0 clippy --locked --manifest-path wasm-check/Cargo.toml --target wasm32-unknown-unknown --tests -- -D warnings
+          cargo +1.95.0 clippy --locked --manifest-path wasm-check/Cargo.toml --target wasm32-unknown-unknown --tests --no-default-features -- -D warnings
+      # The runner version must match the locked `wasm-bindgen`.
+      - name: Install wasm-bindgen-test-runner
+        run: cargo +1.95.0 install --locked wasm-bindgen-cli --version 0.2.114
+      - name: run wasm32 runtime tests in Node
+        env:
+          CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER: wasm-bindgen-test-runner
+        run: cargo +1.95.0 test --locked --manifest-path wasm-check/Cargo.toml --target wasm32-unknown-unknown --test wasm_runtime
