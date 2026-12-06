@@ -1,0 +1,29 @@
+[package]
+name = "delta-kernel-wasm-check"
+description = "Compile-only downstream consumer that checks delta_kernel builds for wasm32-unknown-unknown."
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.95"
+license = "Apache-2.0"
+publish = false
+
+# A standalone workspace, like `integration-tests/`: a downstream consumer outside the root
+# workspace, so root `--workspace` commands and feature unification are unaffected.
+[workspace]
+
+[features]
+default = ["coordinator"]
+# Planning APIs used by Axon's scan coordinator, which enables kernel `internal-api`. Without it,
+# this crate builds kernel with no features at all, as Axon's scan leaf does.
+coordinator = ["delta_kernel/internal-api"]
+
+[dependencies]
+# No Arrow and no engine: Axon's coordinator planning types and scan leaf need neither.
+delta_kernel = { path = "../kernel", default-features = false }
+url = "2"
+
+# wasm32-unknown-unknown has no OS randomness source. As Axon does, select the JS backends for
+# kernel's `rand` (getrandom 0.3) and `uuid` dependencies.
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+getrandom = { version = "0.3", features = ["wasm_js"] }
+uuid = { version = "1", features = ["js"] }
