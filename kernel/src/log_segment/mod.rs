@@ -417,6 +417,19 @@ impl LogSegment {
             (None, None) => LogSegmentFiles::list(storage, &log_root, log_tail, None, None)?,
         };
 
+        // Without a checkpoint, only a replay from version zero covers all file actions.
+        if let ([], Some(first)) = (
+            listed_files.checkpoint_parts.as_slice(),
+            listed_files.ascending_commit_files.first(),
+        ) {
+            require!(
+                first.version == 0,
+                Error::generic(format!(
+                    "Expected snapshot history from version 0 without a checkpoint, found first commit at version {}",
+                    first.version
+                ))
+            );
+        }
         LogSegment::try_new(listed_files, log_root, time_travel_version, checkpoint_hint)
     }
 

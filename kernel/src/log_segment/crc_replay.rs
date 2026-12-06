@@ -1045,14 +1045,9 @@ mod tests {
         .await
         .unwrap();
         let log_root = url::Url::parse(root).unwrap().join("_delta_log/").unwrap();
-        let segment = LogSegment::for_snapshot_impl(
-            engine.storage_handler().as_ref(),
-            log_root,
-            vec![],
-            None,
-            Some(1),
-        )
-        .unwrap();
+        let segment =
+            LogSegment::for_table_changes(engine.storage_handler().as_ref(), log_root, 1, 1)
+                .unwrap();
         assert_result_error_with_message(
             segment.build_crc_from_version_zero(&engine),
             "log appears truncated without a checkpoint",
