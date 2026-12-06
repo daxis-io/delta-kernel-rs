@@ -12,8 +12,13 @@ one deliberately.
 |---|---|---|
 | wasm32 local-file gate | `kernel/src/utils.rs` (`try_parse_uri`, `resolve_uri_type`), `kernel/src/lib.rs` (`local_file_url`, `TryFrom<DirEntry> for FileMeta`) | `Url::{from_directory_path, to_file_path, from_file_path}` do not exist on `wasm32-unknown-unknown`, so bare kernel does not compile there. On that target only, local paths and `file://` table URIs return `InvalidTableLocation` and `DirEntry` conversion returns a generic error. Native behavior is unchanged. Same gate as Axon's `delta_kernel-0.30.1-wasm32.patch`. Each site is marked `AXON(wasm32)`. |
 | Borrowed DV descriptor accessor | `kernel/src/scan/state.rs` (`DvInfo::deletion_vector_descriptor`, `ScanFile::deletion_vector_descriptor`, `visit_scan_files` docs, unit tests); `kernel/tests/integration/features/dv_descriptor.rs` and its `mod` line in `features/mod.rs` | `DvInfo` keeps its descriptor `pub(crate)`, so Axon's coordinator visited the scan rows a second time to read `deletionVector.*`. The accessor is additive. The descriptor's fields and `absolute_path(table_root)` are already public upstream. |
-| Downstream wasm32 compile and runtime check | `wasm-check/` (own workspace and `Cargo.lock`) | A consumer of kernel with `default-features = false`. Its default `coordinator` feature adds `internal-api`, the feature set of Axon's coordinator planning types. `--no-default-features` builds kernel with no features, as Axon's scan leaf does. `tests/wasm_runtime.rs` runs in Node and checks that local paths and `file://` URIs return errors instead of panicking. It is outside the root workspace so root `--workspace` commands and feature unification are unchanged. |
-| wasm32 CI job | `.github/workflows/axon-wasm-check.yml` | Runs the wasm-check commands below, including the runtime test, on Rust 1.95.0, Axon's pinned compiler. |
+| Downstream wasm32 compile and runtime check | `wasm-check/` (own workspace and `Cargo.lock`) | A consumer of kernel with `default-features = false`. Its default `coordinator` feature adds `internal-api`, the feature set of Axon's coordinator planning types. `--no-default-features` builds kernel with no features, as Axon's scan leaf does. `tests/wasm_runtime.rs` runs in Node and checks that local paths and `file://` URIs return errors instead of panicking. The `arrow-leaf` feature adds kernel `parquet-read-plan`: `src/arrow_leaf.rs` builds `ArrowEngineData`, evaluates a StructPatch transform with a partition literal and a residual predicate, and runs the strict matcher on a synthetic schema and an in-memory Parquet file; `tests/arrow_leaf.rs` runs it natively and in Node. It is outside the root workspace so root `--workspace` commands and feature unification are unchanged. |
+| wasm32 CI job | `.github/workflows/axon-wasm-check.yml` | Runs the wasm-check commands below, including the runtime tests, on Rust 1.95.0, Axon's pinned compiler. Its `arrow-only-lint` job lints kernel alone with no default features and each Arrow-only feature set, on stable as `build.yml` does. |
+| Arrow-only feature split | `kernel/Cargo.toml` (`arrow_60`/`parquet_60` without default features, `arrow-60` turns them back on; new `arrow-only` and `parquet-read-plan`; `arrow-expression` implies `arrow-conversion`), `kernel/src/arrow_compat.rs`, `kernel/src/lib.rs` (re-export gate), `kernel/src/engine/mod.rs` (module gates), `kernel/src/error.rs` (`Arrow` on `arrow-conversion`, `Parquet` on `default-engine-base` or `parquet-read-plan`), `kernel/src/engine/arrow_conversion/mod.rs` (local `PARQUET_FIELD_ID_META_KEY`), `kernel/src/engine/arrow_utils/{mod.rs,apply_schema.rs}`, `kernel/src/schema/{mod.rs,file_utils.rs}`, `kernel/src/{file_uri.rs,mumbling.rs,uri_reference.rs}`, `kernel/src/expressions/mod.rs`, `to_json` in `evaluate_expression.rs` | Upstream's `arrow` selects Parquet and object_store with cloud/TLS features, and `ArrowEngineData`/`ArrowEvaluationHandler` also need `default-engine-base`, so none of it builds for `wasm32-unknown-unknown`. `arrow-only` selects Arrow 60 compute only; `arrow-expression` now compiles `ArrowEngineData`, `ArrowEvaluationHandler`, `Scalar::to_array` and the Arrow helpers without the default engine. Parquet-typed helpers compile with `default-engine-base` or `parquet-read-plan`. `arrow-only` with `arrow-59` alone, and `default-engine-base` without `arrow-59`/`arrow-60`, are compile errors. Native builds of the existing features are unchanged (same crate features, same code). Sites are marked `AXON(arrow-only)`; forward-ported from `axon/native-stack` (0.28). |
+| Strict Parquet field matching | `kernel/src/engine/parquet_read_plan.rs` (`ParquetReadPlan`, `ParquetFieldMatching`); `kernel/src/engine/arrow_utils/mod.rs` (`match_parquet_fields_with`, `match_parquet_fields_strict`, `parquet_read_plan_with_matching`, `fixup_parquet_batch`, `reorder_struct_array` takes `&mut dyn Iterator<Item = i64>`) | Kernel's matcher falls back to the file field's name when its ID is unknown, and has no entry point for a footer and batches the caller decoded. The plan takes an already-read footer (or Arrow schema plus `SchemaDescriptor`) and decoded batches; `Id` matching never uses names, `Name` matching ignores IDs. The default engine's `parquet_read_plan`/`fixup_parquet_read` keep their signatures and permissive (`IdOrName`) behavior. |
+| `transform_to_logical_with_handler` | `kernel/src/scan/state.rs` | `transform_to_logical` needs a whole `Engine`; the leaf has only an `EvaluationHandler`. `transform_to_logical` now delegates to it. |
+| Required struct-patch check by name | `kernel/src/engine/arrow_expression/evaluate_expression.rs` (`evaluate_struct_patch_expression`, two tests) | Upstream counted every matched patch against the number of required ones, so a present optional patch masked an absent required patch. Marked `AXON(patch-count)`; an upstream candidate. |
+| Arrow-only differential tests | `kernel/tests/integration/read/arrow_only.rs` and its `mod` line in `read/mod.rs` | Compares the Arrow-only read path with `Scan::execute` on column-mapped (id and name), partitioned, nested and DV tables. |
 | This file | `AXON.md` | Records the divergences. |
 
 ## Commands
@@ -30,9 +35,24 @@ export AR_wasm32_unknown_unknown=/opt/homebrew/opt/llvm/bin/llvm-ar
 cargo check --locked --manifest-path wasm-check/Cargo.toml --target wasm32-unknown-unknown
 # Leaf feature set (kernel without features)
 cargo check --locked --manifest-path wasm-check/Cargo.toml --target wasm32-unknown-unknown --no-default-features
-# Runtime test in Node; needs wasm-bindgen-cli 0.2.114, matching the locked wasm-bindgen
+# Arrow-only leaf feature set (kernel parquet-read-plan)
+cargo check --locked --manifest-path wasm-check/Cargo.toml --target wasm32-unknown-unknown --no-default-features --features arrow-leaf
+# Runtime tests in Node; need wasm-bindgen-cli 0.2.114, matching the locked wasm-bindgen
 CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER=wasm-bindgen-test-runner \
   cargo test --locked --manifest-path wasm-check/Cargo.toml --target wasm32-unknown-unknown --test wasm_runtime
+CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER=wasm-bindgen-test-runner \
+  cargo test --locked --manifest-path wasm-check/Cargo.toml --target wasm32-unknown-unknown --no-default-features --features arrow-leaf --test arrow_leaf
+# The same Arrow-only leaf tests, natively
+cargo test --locked --manifest-path wasm-check/Cargo.toml --no-default-features --features arrow-leaf
+```
+
+Kernel's Arrow-only feature sets, each built alone (the `arrow-only-lint` job):
+
+```bash
+for features in arrow-only arrow-only,arrow-conversion arrow-only,arrow-expression \
+    parquet-read-plan parquet-read-plan,internal-api; do
+  cargo clippy --locked -p delta_kernel --lib --no-default-features --features "$features" -- -D warnings
+done
 ```
 
 `wasm-check/Cargo.toml` selects the JS randomness backends (`getrandom` 0.3 `wasm_js`, `uuid`
@@ -59,4 +79,8 @@ cargo +nightly fmt --manifest-path wasm-check/Cargo.toml -- --check
   without `--locked`. Cargo prunes unused packages and adds only `wasm-bindgen-test` and its
   dependencies. Keep `wasm-bindgen-test` and the CI `wasm-bindgen-cli` version paired with the
   locked `wasm-bindgen`.
+- For the Arrow-only split, move `arrow-only` and `parquet-read-plan` to the newest Arrow version
+  the rebase keeps, and re-check that `arrow-expression` modules still need nothing from Parquet or
+  object_store (`cargo clippy -p delta_kernel --no-default-features --features arrow-only,arrow-expression`).
+  Drop the struct-patch row once upstream checks required patches by name.
 - Keep the workflow toolchain at or above the kernel `rust-version`.
