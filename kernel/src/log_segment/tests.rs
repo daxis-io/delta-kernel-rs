@@ -489,7 +489,7 @@ async fn build_snapshot_with_correct_last_multipart_checkpoint() {
 }
 
 #[tokio::test]
-async fn build_snapshot_with_missing_checkpoint_part_from_hint_fails() {
+async fn checkpoint_hint_missing_part_uses_previous_checkpoint() {
     let checkpoint_metadata = LastCheckpointHint {
         v2_checkpoint: None,
         version: 5,
@@ -528,15 +528,15 @@ async fn build_snapshot_with_missing_checkpoint_part_from_hint_fails() {
         vec![], // log_tail
         Some(checkpoint_metadata),
         None,
-    );
-    assert_result_error_with_message(
-        log_segment,
-        "Invalid Checkpoint: Had a _last_checkpoint hint but didn't find any checkpoints",
     )
+    .unwrap();
+    assert_eq!(log_segment.checkpoint_version, Some(3));
+    assert_eq!(log_segment.end_version, 7);
+    assert!(log_segment.last_checkpoint_version().is_none());
 }
 
 #[tokio::test]
-async fn build_snapshot_with_bad_checkpoint_hint_fails() {
+async fn checkpoint_hint_wrong_part_count_uses_complete_checkpoint() {
     let checkpoint_metadata = LastCheckpointHint {
         v2_checkpoint: None,
         version: 5,
@@ -574,12 +574,11 @@ async fn build_snapshot_with_bad_checkpoint_hint_fails() {
         vec![], // log_tail
         Some(checkpoint_metadata),
         None,
-    );
-    assert_result_error_with_message(
-        log_segment,
-        "Invalid Checkpoint: _last_checkpoint indicated that checkpoint should have 1 parts, but \
-        it has 2",
     )
+    .unwrap();
+    assert_eq!(log_segment.checkpoint_version, Some(5));
+    assert_eq!(log_segment.listed.checkpoint_parts.len(), 2);
+    assert!(log_segment.last_checkpoint_version().is_none());
 }
 
 #[tokio::test]
