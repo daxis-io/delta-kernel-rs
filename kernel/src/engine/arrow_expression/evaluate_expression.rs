@@ -1,6 +1,6 @@
 //! Expression handling based on arrow-rs compute kernels.
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Display;
 use std::sync::Arc;
 
@@ -190,7 +190,10 @@ fn evaluate_struct_patch_expression(
     batch: &RecordBatch,
     output_schema: &StructType,
 ) -> KernelResult<ArrayRef> {
-    let mut used_field_patches = 0;
+    // AXON(patch-count): names of the field patches whose input field exists. Required patches are
+    // checked by name: a count would let a present optional patch (or a duplicated input name) mask
+    // an absent required one.
+    let mut used_field_patches = HashSet::with_capacity(patch.field_patches.len());
 
     // Collect output columns directly to avoid creating intermediate Expr::Column instances.
     let mut output_cols = Vec::with_capacity(output_schema.num_fields());
@@ -238,20 +241,25 @@ fn evaluate_struct_patch_expression(
             for expr in &field_patch.insertions {
                 output_cols.push(evaluate_expression(expr, batch, Some(next_output_type()?))?);
             }
-            used_field_patches += 1;
+            used_field_patches.insert(field_name);
         }
     }
 
-    // Verify that all non-optional field patches were used
-    let required_count = patch
+    // Verify that every non-optional field patch was used
+    let missing_required: Vec<&str> = patch
         .field_patches
-        .values()
-        .filter(|ft| !ft.optional)
-        .count();
-    if used_field_patches < required_count {
-        return Err(KernelError::generic(
-            "Some non-optional field patches reference invalid input field names",
-        ));
+        .iter()
+        .filter(|(name, field_patch)| {
+            !field_patch.optional && !used_field_patches.contains(name.as_str())
+        })
+        .map(|(name, _)| name.as_str())
+        .sorted()
+        .collect();
+    if !missing_required.is_empty() {
+        return Err(KernelError::generic(format!(
+            "Some non-optional field patches reference invalid input field names: {}",
+            missing_required.join(", ")
+        )));
     }
 
     // Handle appends (insertions after all input fields and field-specific insertions)
@@ -1946,6 +1954,45 @@ mod tests {
                 .to_string()
                 .contains("reference invalid input field names")
         );
+    }
+
+    /// A present optional patch must not satisfy the check for an absent required one.
+    #[test]
+    fn test_present_optional_patch_does_not_mask_absent_required_patch() {
+        let batch = create_test_batch();
+        let patch = ExpressionStructPatchBuilder::new()
+            .drop_if_exists("b")
+            .drop("nonexistent");
+        let output_schema = schema! {
+            not_null "a": INTEGER,
+            not_null "c": INTEGER,
+        };
+        let expr = Expr::struct_patch(patch).unwrap();
+        let err = evaluate_expression(&expr, &batch, Some(&DataType::from(output_schema)))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("reference invalid input field names: nonexistent"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn test_absent_optional_patch_with_present_required_patch_succeeds() {
+        let batch = create_test_batch();
+        let patch = ExpressionStructPatchBuilder::new()
+            .drop_if_exists("nonexistent")
+            .drop("b");
+        let output_schema = schema! {
+            not_null "a": INTEGER,
+            not_null "c": INTEGER,
+        };
+        let expr = Expr::struct_patch(patch).unwrap();
+        let result =
+            evaluate_expression(&expr, &batch, Some(&DataType::from(output_schema))).unwrap();
+        let result = result.as_any().downcast_ref::<StructArray>().unwrap();
+        validate_i32_column(result, 0, &[1, 2, 3]);
+        validate_i32_column(result, 1, &[100, 200, 300]);
     }
 
     #[test]
