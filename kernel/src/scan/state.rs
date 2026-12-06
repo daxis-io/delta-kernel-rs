@@ -40,6 +40,15 @@ pub struct Stats {
 }
 
 impl DvInfo {
+    /// Returns the file's deletion vector descriptor, or `None` if the file has no deletion vector.
+    ///
+    /// The descriptor carries the storage type, encoded location, offset, size and cardinality
+    /// exactly as the Delta log recorded them; this does not read the deletion vector itself. Use
+    /// [`DeletionVectorDescriptor::absolute_path`] with the table root to locate a stored vector.
+    pub fn deletion_vector_descriptor(&self) -> Option<&DeletionVectorDescriptor> {
+        self.deletion_vector.as_ref()
+    }
+
     /// Returns the number of rows the deletion vector removes, or `None` if there is no deletion
     /// vector. This reads the descriptor metadata without loading the deletion vector.
     ///
@@ -141,6 +150,14 @@ pub struct ScanFile {
     pub partition_values: HashMap<String, String>,
 }
 
+impl ScanFile {
+    /// Returns this file's deletion vector descriptor, or `None` if the file has no deletion
+    /// vector. Equivalent to [`DvInfo::deletion_vector_descriptor`] on [`Self::dv_info`].
+    pub fn deletion_vector_descriptor(&self) -> Option<&DeletionVectorDescriptor> {
+        self.dv_info.deletion_vector_descriptor()
+    }
+}
+
 pub type ScanCallback<T> = fn(context: &mut T, scan_file: ScanFile);
 
 /// Request that the kernel call a callback on each valid file that needs to be read for the
@@ -149,7 +166,8 @@ pub type ScanCallback<T> = fn(context: &mut T, scan_file: ScanFile);
 /// The arguments to the callback are:
 /// * `context`: an `&mut context` argument. this can be anything that engine needs to pass through
 ///   to each call
-/// * `scan_file`: a [`ScanFile`] struct with all the information about the file
+/// * `scan_file`: a [`ScanFile`] struct with all the information about the file. Its
+///   [`ScanFile::deletion_vector_descriptor`] borrows the file's deletion vector descriptor.
 ///
 /// ## Context
 /// A note on the `context`. This can be any value the engine wants. This function takes ownership
@@ -244,11 +262,11 @@ impl<T> FilteredRowVisitor for ScanFileVisitor<'_, T> {
 mod tests {
     use rstest::rstest;
 
-    use crate::KernelError;
     use crate::actions::deletion_vector::{DeletionVectorDescriptor, DeletionVectorStorageType};
     use crate::scan::COMMIT_READ_SCHEMA;
     use crate::scan::state::{DvInfo, ScanFile};
     use crate::scan::test_utils::{add_batch_simple, run_with_validate_callback};
+    use crate::{KernelError, KernelResult};
 
     #[rstest]
     #[case::negative(-1)]
@@ -267,6 +285,54 @@ mod tests {
         assert_eq!(
             error.to_string(),
             "Deletion Vector error: cardinality must be non-negative"
+        );
+    }
+
+    #[test]
+    fn deletion_vector_descriptor_is_none_without_vector() {
+        let dv_info = DvInfo::default();
+        assert_eq!(dv_info.deletion_vector_descriptor(), None);
+    }
+
+    #[rstest]
+    #[case::inline(DeletionVectorDescriptor::try_new(
+        DeletionVectorStorageType::Inline,
+        "^Bg9^0rr910000000000iXQKl0rr91000005c8Xg##093",
+        None,
+        34,
+        1,
+    ))]
+    #[case::relative_uuid(DeletionVectorDescriptor::try_new(
+        DeletionVectorStorageType::PersistedRelative,
+        "ab^-aqEH.-t@S}K{vb[*k^",
+        Some(4),
+        40,
+        6,
+    ))]
+    #[case::absolute_path(DeletionVectorDescriptor::try_new(
+        DeletionVectorStorageType::PersistedAbsolute,
+        "s3://mytable/deletion_vector_d2c639aa-8816-431a-aaf6-d3fe2512ff61.bin",
+        Some(1),
+        36,
+        2,
+    ))]
+    fn deletion_vector_descriptor_borrows_stored_descriptor(
+        #[case] descriptor: KernelResult<DeletionVectorDescriptor>,
+    ) {
+        let descriptor = descriptor.unwrap();
+        let dv_info = DvInfo::from(descriptor.clone());
+
+        let borrowed = dv_info.deletion_vector_descriptor().unwrap();
+
+        assert_eq!(borrowed, &descriptor);
+        assert!(std::ptr::eq(
+            borrowed,
+            dv_info.deletion_vector.as_ref().unwrap()
+        ));
+        assert!(dv_info.has_vector());
+        assert_eq!(
+            dv_info.cardinality().unwrap(),
+            Some(descriptor.cardinality as u64)
         );
     }
 
@@ -340,6 +406,19 @@ mod tests {
         assert_eq!(scan_file.partition_values.get("non-existent"), None);
         assert_eq!(scan_file.dv_info.cardinality().unwrap(), Some(2_u64));
         assert!(scan_file.dv_info.deletion_vector.is_some());
+        let descriptor = scan_file.deletion_vector_descriptor().unwrap();
+        assert_eq!(
+            descriptor.storage_type,
+            DeletionVectorStorageType::PersistedRelative
+        );
+        assert_eq!(descriptor.path_or_inline_dv, "vBn[lx{q8@P<9BNH/isA");
+        assert_eq!(descriptor.offset, Some(1));
+        assert_eq!(descriptor.size_in_bytes, 36);
+        assert_eq!(descriptor.cardinality, 2);
+        assert!(std::ptr::eq(
+            descriptor,
+            scan_file.dv_info.deletion_vector.as_ref().unwrap()
+        ));
         let dv = scan_file.dv_info.deletion_vector.unwrap();
         assert_eq!(dv.legacy_unique_id(), "uvBn[lx{q8@P<9BNH/isA@1");
         assert!(scan_file.transform.is_none());
