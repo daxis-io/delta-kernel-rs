@@ -8,13 +8,14 @@ use itertools::Itertools;
 use tracing::{debug, info, instrument, warn};
 use url::Url;
 
-use crate::actions::visitors::SidecarVisitor;
+use crate::actions::visitors::{SelectionVectorVisitor, SidecarVisitor};
 use crate::actions::{
-    schema_contains_file_actions, Sidecar, DOMAIN_METADATA_NAME, LOG_ADD_SCHEMA, MAX_VALUES,
-    METADATA_NAME, MIN_VALUES, PROTOCOL_NAME, SET_TRANSACTION_NAME, SIDECAR_NAME,
+    schema_contains_file_actions, Sidecar, ADD_NAME, DOMAIN_METADATA_NAME, LOG_ADD_SCHEMA,
+    MAX_VALUES, METADATA_NAME, MIN_VALUES, PROTOCOL_NAME, REMOVE_NAME, SET_TRANSACTION_NAME,
+    SIDECAR_NAME,
 };
 use crate::committer::CatalogCommit;
-use crate::expressions::{column_name, ColumnName};
+use crate::expressions::{col, column_name, ColumnName};
 use crate::last_checkpoint_hint::LastCheckpointHint;
 use crate::log_reader::commit::CommitReader;
 use crate::log_replay::ActionsBatch;
@@ -1054,26 +1055,50 @@ impl LogSegment {
         engine: &dyn Engine,
         checkpoint: &ParsedLogPath,
     ) -> DeltaResult<Vec<FileMeta>> {
-        // Read checkpoint with just the sidecar column
+        // One leaf per file-action struct preserves the parent's validity in the projection.
+        static PROBE_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
+            nullable SIDECAR_NAME: (Sidecar::to_schema()),
+            nullable ADD_NAME: { nullable "path": STRING },
+            nullable REMOVE_NAME: { nullable "path": STRING },
+        };
         let batches = match checkpoint.extension.as_str() {
             "json" => engine.json_handler().read_json_files(
                 std::slice::from_ref(&checkpoint.location),
-                Self::sidecar_read_schema(),
+                PROBE_SCHEMA.clone(),
                 None,
             )?,
             "parquet" => engine.parquet_handler().read_parquet_files(
                 std::slice::from_ref(&checkpoint.location),
-                Self::sidecar_read_schema(),
+                PROBE_SCHEMA.clone(),
                 None,
             )?,
             _ => return Ok(vec![]),
         };
 
-        // Extract sidecar file references
+        let inline_action = engine.evaluation_handler().new_predicate_evaluator(
+            PROBE_SCHEMA.clone(),
+            Arc::new(Predicate::or(
+                col!(ADD_NAME).is_not_null(),
+                col!(REMOVE_NAME).is_not_null(),
+            )),
+        )?;
         let mut visitor = SidecarVisitor::default();
+        let mut has_inline = false;
         for batch_result in batches {
             let batch = batch_result?;
             visitor.visit_rows_of(batch.as_ref())?;
+            if !has_inline {
+                let present = inline_action.evaluate(batch.as_ref())?;
+                let mut rows = SelectionVectorVisitor::default();
+                rows.visit_rows_of(present.as_ref())?;
+                has_inline = rows.selection_vector.contains(&true);
+            }
+            require!(
+                !has_inline || visitor.sidecars.is_empty(),
+                Error::invalid_checkpoint(
+                    "V2 checkpoint contains both inline file actions and sidecar references"
+                )
+            );
         }
 
         // Convert to FileMeta
@@ -1193,6 +1218,7 @@ impl LogSegment {
     }
 
     /// Schema to read just the sidecar column from a checkpoint file.
+    #[cfg(feature = "declarative-plans")]
     pub(crate) fn sidecar_read_schema() -> SchemaRef {
         static SIDECAR_SCHEMA: LazyLock<SchemaRef> =
             lazy_schema_ref! { nullable SIDECAR_NAME: (Sidecar::to_schema()) };

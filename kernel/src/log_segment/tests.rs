@@ -1423,6 +1423,46 @@ async fn test_create_checkpoint_stream_reads_json_checkpoint_batch_without_sidec
     Ok(())
 }
 
+#[rstest]
+#[case::add_before_sidecar(r#"{"add":{"path":"data.parquet"}}"#, true)]
+#[case::remove_after_sidecar(r#"{"remove":{"path":"old.parquet"}}"#, false)]
+#[case::present_add_with_null_path(r#"{"add":{"path":null}}"#, false)]
+#[case::present_remove_with_null_path(r#"{"remove":{}}"#, true)]
+#[tokio::test]
+async fn rejects_mixed_v2_checkpoint_actions(
+    #[case] inline: &str,
+    #[case] inline_first: bool,
+) -> DeltaResult<()> {
+    let (store, log_root) = new_in_memory_store();
+    let engine = SyncEngine::new_with_store(store.clone());
+    let name = "00000000000000000010.checkpoint.80a083e8-7026-4e79-81be-64bd76c43a11.json";
+    let sidecar = r#"{"sidecar":{"path":"part.parquet","sizeInBytes":1,"modificationTime":0}}"#;
+    let (first, last) = if inline_first {
+        (inline, sidecar)
+    } else {
+        (sidecar, inline)
+    };
+    // Put the two actions in different JSON reader batches.
+    let padding = r#"{"txn":{"appId":"app","version":1}}"#.to_owned() + "\n";
+    let body = format!("{first}\n{}{last}\n", padding.repeat(2048));
+    store
+        .put(&Path::from(format!("_delta_log/{name}")), body.into())
+        .await?;
+    let checkpoint = create_log_path(log_root.join(name)?.as_str());
+    let segment = LogSegment::try_new(
+        LogSegmentFiles {
+            checkpoint_parts: vec![checkpoint.clone()],
+            ..Default::default()
+        },
+        log_root,
+        None,
+        None,
+    )?;
+    let result = segment.extract_sidecar_refs(&engine, &checkpoint);
+    assert!(matches!(result, Err(Error::InvalidCheckpoint(msg)) if msg.contains("inline")));
+    Ok(())
+}
+
 // Tests the end-to-end process of creating a checkpoint stream.
 // Verifies that:
 // - The checkpoint file is read and produces batches containing references to sidecar files.
