@@ -113,7 +113,8 @@ impl DvInfo {
 /// utility function for applying a transform expression to convert data from physical to logical
 /// format
 ///
-/// Uses the engine's [`EvaluationHandler`]; see [`transform_to_logical_with_handler`].
+/// Uses the engine's [`EvaluationHandler`]; see [`transform_to_logical_with_handler`]. Without a
+/// transform, the engine is not consulted.
 pub fn transform_to_logical(
     engine: &dyn Engine,
     physical_data: Box<dyn EngineData>,
@@ -121,12 +122,15 @@ pub fn transform_to_logical(
     logical_schema: &Schema,
     transform: Option<ExpressionRef>,
 ) -> KernelResult<Box<dyn EngineData>> {
+    let Some(transform) = transform else {
+        return Ok(physical_data);
+    };
     transform_to_logical_with_handler(
         engine.evaluation_handler().as_ref(),
         physical_data,
         physical_schema,
         logical_schema,
-        transform,
+        Some(transform),
     )
 }
 
@@ -299,6 +303,7 @@ mod tests {
     use crate::arrow::datatypes::{
         DataType as ArrowDataType, Field as ArrowField, Int32Type, Schema as ArrowSchema,
     };
+    use crate::engine::PanicEngine;
     use crate::engine::arrow_data::ArrowEngineData;
     use crate::engine::arrow_expression::ArrowEvaluationHandler;
     use crate::engine::sync::SyncEngine;
@@ -310,6 +315,29 @@ mod tests {
     use crate::scan::test_utils::{add_batch_simple, run_with_validate_callback};
     use crate::schema::{DataType, StructField, StructType};
     use crate::{EngineData, KernelError, KernelResult};
+
+    /// Without a transform the physical batch is returned as is, and the engine is never asked
+    /// for an evaluation handler.
+    #[test]
+    fn transform_to_logical_without_transform_does_not_touch_the_engine() {
+        let schema = ArrowSchema::new(vec![ArrowField::new("a", ArrowDataType::Int32, true)]);
+        let column = Arc::new(Int32Array::from(vec![1, 2, 3]));
+        let batch = RecordBatch::try_new(schema.into(), vec![column]).unwrap();
+        let physical_schema = Arc::new(StructType::new_unchecked([StructField::nullable(
+            "a",
+            DataType::INTEGER,
+        )]));
+        let data = transform_to_logical(
+            &PanicEngine,
+            Box::new(ArrowEngineData::new(batch.clone())),
+            &physical_schema,
+            &physical_schema,
+            None,
+        )
+        .unwrap();
+        let data = ArrowEngineData::try_from_engine_data(data).unwrap();
+        assert_eq!(data.record_batch(), &batch);
+    }
 
     /// A physical column `col-1` becomes logical `id`, and a partition literal is inserted after
     /// it, as a column-mapped, partitioned table's per-file transform does.
