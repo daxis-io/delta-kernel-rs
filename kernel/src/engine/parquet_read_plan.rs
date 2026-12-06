@@ -19,10 +19,15 @@
 //! [`transform_to_logical_with_handler`]: crate::scan::state::transform_to_logical_with_handler
 
 use std::borrow::Cow;
+use std::sync::Arc;
 
-use crate::KernelResult;
+use itertools::Itertools as _;
+
 use crate::arrow::array::RecordBatch;
-use crate::arrow::datatypes::Schema as ArrowSchema;
+use crate::arrow::datatypes::{
+    DataType as ArrowDataType, FieldRef as ArrowFieldRef, Fields as ArrowFields,
+    Schema as ArrowSchema, SchemaRef as ArrowSchemaRef,
+};
 use crate::engine::arrow_data::ArrowEngineData;
 use crate::engine::arrow_utils::{
     ReorderIndex, fixup_parquet_batch, ordering_needs_row_indexes, parquet_read_plan_with_matching,
@@ -33,6 +38,7 @@ use crate::parquet::schema::types::SchemaDescriptor;
 use crate::schema::{ColumnMetadataKey, SchemaRef, StructField};
 use crate::table_features::ColumnMappingMode;
 use crate::transforms::{SchemaTransform, transform_output_type};
+use crate::{KernelError, KernelResult};
 
 /// How a [`ParquetReadPlan`] resolves each requested field to a field of the Parquet file.
 ///
@@ -40,6 +46,11 @@ use crate::transforms::{SchemaTransform, transform_output_type};
 /// element and a map's key and value are matched by position within their parent. A requested
 /// field that matches no file field is filled with nulls if it is nullable; otherwise the plan
 /// fails. File fields that match nothing are not read.
+///
+/// Under [`Id`](Self::Id) and [`Name`](Self::Name), a matched struct (or list or map of structs)
+/// none of whose requested children are in the file keeps the file's validity, list lengths and
+/// element validity, with every requested child null. [`IdOrName`](Self::IdOrName) keeps the
+/// default engine's behavior of reading such a column as entirely null.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ParquetFieldMatching {
     /// Match by Parquet field ID when the file field has an ID that a requested field carries
@@ -48,9 +59,21 @@ pub enum ParquetFieldMatching {
     IdOrName,
     /// Match only by Parquet field ID, as the `id` column mapping mode requires. Names are never
     /// compared: a file field with no ID, or with an ID no requested field carries, never matches,
-    /// even if its name equals a requested name. Every requested non-metadata struct field must
-    /// carry a distinct `parquet.field.id`. A file field ID that does not parse, or two file fields
-    /// with the same requested ID, fail the plan.
+    /// even if its name equals a requested name.
+    ///
+    /// The plan validates both whole schemas, whatever the projection reaches: every requested
+    /// non-metadata struct field, at any depth, must carry a `parquet.field.id` that no other
+    /// requested field carries, and every file field ID must parse and be unique across the file
+    /// schema. The members of VARIANT and FILE columns carry no requested IDs: the column is
+    /// matched by its ID and its members by their fixed names.
+    ///
+    /// A file written without field IDs therefore matches nothing: its nullable columns read as
+    /// nulls and its required columns fail the plan. Readers that must refuse such files should
+    /// check for IDs themselves.
+    ///
+    /// The IDs of list elements and map keys and values are not checked. Reading a file this way
+    /// establishes nothing about its conformance to a writer requirement such as IcebergCompatV2,
+    /// which also requires those IDs.
     Id,
     /// Match only by name and ignore field IDs, as the `name` column mapping mode (physical names)
     /// and tables without column mapping (logical names) require. Two file fields with the same
@@ -80,6 +103,8 @@ pub struct ParquetReadPlan {
     output_schema: SchemaRef,
     reorder: Vec<ReorderIndex>,
     projection: Option<ProjectionMask>,
+    /// The file's Arrow schema reduced to the projected leaves: the schema decoded batches have.
+    projected_file_schema: ArrowSchemaRef,
     matching: ParquetFieldMatching,
 }
 
@@ -134,11 +159,14 @@ impl ParquetReadPlan {
             }
             ParquetFieldMatching::IdOrName | ParquetFieldMatching::Id => requested_schema.clone(),
         };
+        let projected_file_schema =
+            project_file_schema(file_arrow_schema, file_parquet_schema, projection.as_ref())?;
         Ok(Self {
             requested_schema,
             output_schema,
             reorder,
             projection,
+            projected_file_schema,
             matching,
         })
     }
@@ -178,14 +206,30 @@ impl ParquetReadPlan {
     /// `batch.num_rows()` values from it, so one iterator can serve consecutive batches.
     /// `file_location` fills a file path metadata column, if requested.
     ///
-    /// Fails if `batch` does not have the projected file columns, if row indexes or the file
-    /// location are needed but absent, or if a required (non-nullable) value is null.
+    /// Fails if `batch` does not have exactly the projected file columns and types, if row indexes
+    /// or the file location are needed but absent, or if a required (non-nullable) value is null.
     pub fn fixup(
         &self,
         batch: RecordBatch,
         row_indexes: Option<&mut dyn Iterator<Item = i64>>,
         file_location: Option<&str>,
     ) -> KernelResult<ArrowEngineData> {
+        // The reordering reads input columns by position, so check the batch's shape first.
+        let expected = self.projected_file_schema.fields();
+        let actual = batch.schema_ref().fields();
+        let matches = expected.len() == actual.len()
+            && expected
+                .iter()
+                .zip(actual.iter())
+                .all(|(expected, actual)| expected.data_type().equals_datatype(actual.data_type()));
+        if !matches {
+            return Err(KernelError::generic(format!(
+                "The decoded batch does not match the read plan's projection: expected [{}], got \
+                 [{}]",
+                describe_fields(expected),
+                describe_fields(actual)
+            )));
+        }
         fixup_parquet_batch(
             batch,
             &self.reorder,
@@ -194,6 +238,87 @@ impl ParquetReadPlan {
             Some(&self.output_schema),
         )
     }
+}
+
+/// Reduces `file_arrow_schema` to the leaves `projection` selects (all of them when `None`), as a
+/// Parquet decoder does. Leaves are numbered in schema order, as in `file_parquet_schema`.
+fn project_file_schema(
+    file_arrow_schema: &ArrowSchema,
+    file_parquet_schema: &SchemaDescriptor,
+    projection: Option<&ProjectionMask>,
+) -> KernelResult<ArrowSchemaRef> {
+    fn project_field(
+        field: &ArrowFieldRef,
+        selected: &[bool],
+        next_leaf: &mut usize,
+    ) -> Option<ArrowFieldRef> {
+        project_type(field.data_type(), selected, next_leaf)
+            .map(|data_type| Arc::new(field.as_ref().clone().with_data_type(data_type)))
+    }
+    fn project_fields(
+        fields: &ArrowFields,
+        selected: &[bool],
+        next_leaf: &mut usize,
+    ) -> Vec<ArrowFieldRef> {
+        // Visit every field, selected or not, so leaf numbering stays aligned.
+        let projected: Vec<_> = fields
+            .iter()
+            .map(|field| project_field(field, selected, next_leaf))
+            .collect();
+        projected.into_iter().flatten().collect()
+    }
+    fn project_type(
+        data_type: &ArrowDataType,
+        selected: &[bool],
+        next_leaf: &mut usize,
+    ) -> Option<ArrowDataType> {
+        match data_type {
+            ArrowDataType::Struct(fields) => {
+                let fields = project_fields(fields, selected, next_leaf);
+                (!fields.is_empty()).then(|| ArrowDataType::Struct(fields.into()))
+            }
+            ArrowDataType::List(field) => {
+                project_field(field, selected, next_leaf).map(ArrowDataType::List)
+            }
+            ArrowDataType::LargeList(field) => {
+                project_field(field, selected, next_leaf).map(ArrowDataType::LargeList)
+            }
+            ArrowDataType::FixedSizeList(field, size) => project_field(field, selected, next_leaf)
+                .map(|field| ArrowDataType::FixedSizeList(field, *size)),
+            ArrowDataType::Map(field, sorted) => project_field(field, selected, next_leaf)
+                .map(|field| ArrowDataType::Map(field, *sorted)),
+            _ => {
+                let leaf = *next_leaf;
+                *next_leaf += 1;
+                selected
+                    .get(leaf)
+                    .copied()
+                    .unwrap_or(false)
+                    .then(|| data_type.clone())
+            }
+        }
+    }
+
+    let num_leaves = file_parquet_schema.num_columns();
+    let selected: Vec<bool> = (0..num_leaves)
+        .map(|leaf| projection.is_none_or(|mask| mask.leaf_included(leaf)))
+        .collect();
+    let mut next_leaf = 0;
+    let fields = project_fields(file_arrow_schema.fields(), &selected, &mut next_leaf);
+    if next_leaf != num_leaves {
+        return Err(KernelError::generic(format!(
+            "The file's Arrow schema has {next_leaf} leaf columns, but its Parquet schema has \
+             {num_leaves}"
+        )));
+    }
+    Ok(Arc::new(ArrowSchema::new(fields)))
+}
+
+fn describe_fields(fields: &ArrowFields) -> String {
+    fields
+        .iter()
+        .map(|field| format!("{}: {}", field.name(), field.data_type()))
+        .join(", ")
 }
 
 /// Removes the Parquet field IDs (`parquet.field.id` and the column mapping nested IDs) from every
@@ -233,9 +358,10 @@ mod tests {
 
     use super::*;
     use crate::arrow::array::{
-        Array, ArrayRef, AsArray as _, Int32Array, Int64Array, ListArray, StructArray,
+        Array, ArrayRef, AsArray as _, BinaryArray, Int32Array, Int64Array, ListArray, MapArray,
+        StringArray, StructArray,
     };
-    use crate::arrow::buffer::OffsetBuffer;
+    use crate::arrow::buffer::{NullBuffer, OffsetBuffer};
     use crate::arrow::compute::concat_batches;
     use crate::arrow::datatypes::{
         DataType as ArrowDataType, Field as ArrowField, Fields as ArrowFields, Int32Type,
@@ -244,7 +370,9 @@ mod tests {
     use crate::engine::arrow_conversion::PARQUET_FIELD_ID_META_KEY;
     use crate::parquet::arrow::ArrowWriter;
     use crate::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
-    use crate::schema::{ArrayType, DataType, MetadataColumnSpec, MetadataValue, StructType};
+    use crate::schema::{
+        ArrayType, DataType, MapType, MetadataColumnSpec, MetadataValue, StructType,
+    };
 
     // === Helpers ===
 
@@ -554,7 +682,7 @@ mod tests {
             file_field("b", ArrowDataType::Int32, Some(1)),
         ],
         vec![requested("a", DataType::INTEGER, true, Some(1))],
-        "More than one Parquet field matches"
+        "Parquet field ID 1 appears more than once in the file schema"
     )]
     #[case::requested_field_without_id(
         vec![file_field("a", ArrowDataType::Int32, Some(1))],
@@ -661,5 +789,476 @@ mod tests {
         let schema = StructType::new_unchecked([requested("a", DataType::INTEGER, true, Some(1))]);
         let batch = read(file, schema, ParquetFieldMatching::Name).unwrap();
         assert!(batch.schema().field(0).metadata().is_empty());
+    }
+
+    // === Regression tests with independent expected values ===
+
+    fn int_values(array: &dyn Array) -> Vec<Option<i32>> {
+        array.as_primitive::<Int32Type>().iter().collect()
+    }
+
+    fn validity(array: &dyn Array) -> Vec<bool> {
+        (0..array.len()).map(|i| array.is_valid(i)).collect()
+    }
+
+    fn struct_type(fields: Vec<ArrowField>) -> ArrowDataType {
+        ArrowDataType::Struct(fields.into())
+    }
+
+    /// `items` (ID 1) is a list of structs with one child `old` (ID 2). Rows: `[{old: 7}]`, a null
+    /// list, an empty list, and a list holding one null element. The request keeps the list and
+    /// asks only for a new nullable child `new` (ID 3).
+    #[rstest]
+    fn matched_list_with_all_requested_children_missing_keeps_structure(
+        #[values(ParquetFieldMatching::Id, ParquetFieldMatching::Name)]
+        matching: ParquetFieldMatching,
+    ) {
+        let old = file_field("old", ArrowDataType::Int32, Some(2));
+        let element = Arc::new(ArrowField::new(
+            "element",
+            struct_type(vec![old.clone()]),
+            true,
+        ));
+        let elements = StructArray::new(
+            vec![old].into(),
+            vec![Arc::new(Int32Array::from(vec![Some(7), None]))],
+            Some(NullBuffer::from(vec![true, false])),
+        );
+        let items = ListArray::new(
+            element.clone(),
+            OffsetBuffer::new(vec![0, 1, 1, 1, 2].into()),
+            Arc::new(elements),
+            Some(NullBuffer::from(vec![true, false, true, true])),
+        );
+        let file = parquet_file(
+            vec![file_field("items", ArrowDataType::List(element), Some(1))],
+            vec![Arc::new(items)],
+        );
+        let schema = StructType::new_unchecked([requested(
+            "items",
+            ArrayType::new(
+                StructType::new_unchecked([requested("new", DataType::INTEGER, true, Some(3))]),
+                true,
+            ),
+            true,
+            Some(1),
+        )]);
+
+        let batch = read(file, schema, matching).unwrap();
+        let items = batch.column_by_name("items").unwrap();
+        assert_eq!(validity(items.as_ref()), [true, false, true, true]);
+        let items = items.as_list::<i32>();
+        assert_eq!(items.value_offsets(), &[0, 1, 1, 1, 2]);
+        let elements = items.values().as_struct();
+        assert_eq!(elements.column_names(), ["new"]);
+        assert_eq!(validity(elements), [true, false]);
+        assert_eq!(int_values(elements.column(0).as_ref()), [None, None]);
+    }
+
+    /// `s` (ID 1) has one child `old` (ID 2). Rows: `{old: 7}`, null, `{old: null}`. The request
+    /// keeps `s` and asks only for a new nullable child `new` (ID 3).
+    #[rstest]
+    fn matched_struct_with_all_requested_children_missing_keeps_validity(
+        #[values(ParquetFieldMatching::Id, ParquetFieldMatching::Name)]
+        matching: ParquetFieldMatching,
+    ) {
+        let old = file_field("old", ArrowDataType::Int32, Some(2));
+        let s = StructArray::new(
+            vec![old.clone()].into(),
+            vec![Arc::new(Int32Array::from(vec![Some(7), None, None]))],
+            Some(NullBuffer::from(vec![true, false, true])),
+        );
+        let file = parquet_file(
+            vec![file_field("s", struct_type(vec![old]), Some(1))],
+            vec![Arc::new(s)],
+        );
+        let schema = StructType::new_unchecked([requested(
+            "s",
+            StructType::new_unchecked([requested("new", DataType::INTEGER, true, Some(3))]),
+            true,
+            Some(1),
+        )]);
+
+        let batch = read(file, schema, matching).unwrap();
+        let s = batch.column_by_name("s").unwrap();
+        assert_eq!(validity(s.as_ref()), [true, false, true]);
+        let s = s.as_struct();
+        assert_eq!(s.column_names(), ["new"]);
+        assert_eq!(int_values(s.column(0).as_ref()), NULLS);
+    }
+
+    /// ID validation covers both whole schemas, whatever the projection matches.
+    #[rstest]
+    #[case::unrequested_duplicate_file_ids(
+        vec![
+            file_field("a", ArrowDataType::Int32, Some(1)),
+            file_field("b", ArrowDataType::Int32, Some(9)),
+            file_field("c", ArrowDataType::Int32, Some(9)),
+        ],
+        vec![requested("a", DataType::INTEGER, true, Some(1))],
+        "Parquet field ID 9 appears more than once in the file schema"
+    )]
+    #[case::duplicate_file_ids_across_levels(
+        vec![
+            file_field("a", ArrowDataType::Int32, Some(1)),
+            file_field(
+                "s",
+                struct_type(vec![file_field("x", ArrowDataType::Int32, Some(1))]),
+                Some(2),
+            ),
+        ],
+        vec![requested("a", DataType::INTEGER, true, Some(1))],
+        "Parquet field ID 1 appears more than once in the file schema"
+    )]
+    #[case::requested_child_without_id_under_absent_parent(
+        vec![file_field("a", ArrowDataType::Int32, Some(1))],
+        vec![
+            requested("a", DataType::INTEGER, true, Some(1)),
+            requested(
+                "s",
+                StructType::new_unchecked([requested("x", DataType::INTEGER, true, None)]),
+                true,
+                Some(5),
+            ),
+        ],
+        "Requested field 'x' has no Parquet field ID"
+    )]
+    #[case::duplicate_requested_ids_across_levels(
+        vec![file_field("a", ArrowDataType::Int32, Some(1))],
+        vec![
+            requested("a", DataType::INTEGER, true, Some(1)),
+            requested(
+                "s",
+                StructType::new_unchecked([requested("x", DataType::INTEGER, true, Some(1))]),
+                true,
+                Some(5),
+            ),
+        ],
+        "more than one field with Parquet field ID 1"
+    )]
+    fn id_validation_does_not_depend_on_projection(
+        #[case] file_fields: Vec<ArrowField>,
+        #[case] requested_fields: Vec<StructField>,
+        #[case] message: &str,
+    ) {
+        let columns = file_fields
+            .iter()
+            .map(|field| match field.data_type() {
+                ArrowDataType::Struct(children) => Arc::new(StructArray::new(
+                    children.clone(),
+                    vec![ints(&[1, 2, 3])],
+                    None,
+                )) as ArrayRef,
+                _ => ints(&[1, 2, 3]),
+            })
+            .collect();
+        let file = parquet_file(file_fields, columns);
+        let schema = StructType::new_unchecked(requested_fields);
+        let err = read(file, schema, ParquetFieldMatching::Id).unwrap_err();
+        assert!(err.to_string().contains(message), "{err}");
+    }
+
+    /// VARIANT and FILE columns match by their Delta column's ID; their canonical members carry no
+    /// requested IDs and are read by name, whether or not the file gives them IDs.
+    #[rstest]
+    fn id_matching_reads_variant_and_file_members_by_layout(
+        #[values(None, Some(100))] member_id_base: Option<i32>,
+    ) {
+        let member = |name: &str, data_type, nullable, offset: i32| {
+            let field = ArrowField::new(name, data_type, nullable);
+            match member_id_base {
+                Some(base) => field.with_metadata(HashMap::from([(
+                    PARQUET_FIELD_ID_META_KEY.to_string(),
+                    (base + offset).to_string(),
+                )])),
+                None => field,
+            }
+        };
+        let variant_members = vec![
+            member("metadata", ArrowDataType::Binary, false, 0),
+            member("value", ArrowDataType::Binary, false, 1),
+        ];
+        let variant = StructArray::new(
+            variant_members.clone().into(),
+            vec![
+                Arc::new(BinaryArray::from(vec![&b"\x01\x00\x00"[..]])),
+                Arc::new(BinaryArray::from(vec![&b"\x0c\x2a"[..]])),
+            ],
+            None,
+        );
+        let file_members = vec![
+            member("uri", ArrowDataType::Utf8, true, 2),
+            member("offset", ArrowDataType::Int64, true, 3),
+            member("size", ArrowDataType::Int64, true, 4),
+            member("content_type", ArrowDataType::Utf8, true, 5),
+            member("checksum", ArrowDataType::Utf8, true, 6),
+            member("inline", ArrowDataType::Binary, true, 7),
+        ];
+        let file_value = StructArray::new(
+            file_members.clone().into(),
+            vec![
+                Arc::new(StringArray::from(vec![Some("_files/a.png")])),
+                Arc::new(Int64Array::from(vec![None::<i64>])),
+                Arc::new(Int64Array::from(vec![None::<i64>])),
+                Arc::new(StringArray::from(vec![None::<&str>])),
+                Arc::new(StringArray::from(vec![None::<&str>])),
+                Arc::new(BinaryArray::from(vec![None::<&[u8]>])),
+            ],
+            None,
+        );
+        let file = parquet_file(
+            vec![
+                file_field("v", struct_type(variant_members), Some(1)),
+                file_field("f", struct_type(file_members), Some(2)),
+            ],
+            vec![Arc::new(variant), Arc::new(file_value)],
+        );
+        let schema = StructType::new_unchecked([
+            requested("v", DataType::unshredded_variant(), true, Some(1)),
+            requested("f", DataType::file_type(), true, Some(2)),
+        ]);
+
+        let batch = read(file, schema, ParquetFieldMatching::Id).unwrap();
+        let v = batch.column_by_name("v").unwrap().as_struct();
+        let bytes = |name: &str| s_binary(v, name);
+        assert_eq!(bytes("metadata"), [b"\x01\x00\x00".to_vec()]);
+        assert_eq!(bytes("value"), [b"\x0c\x2a".to_vec()]);
+        let f = batch.column_by_name("f").unwrap().as_struct();
+        let uri: Vec<_> = f
+            .column_by_name("uri")
+            .unwrap()
+            .as_string::<i32>()
+            .iter()
+            .collect();
+        assert_eq!(uri, [Some("_files/a.png")]);
+    }
+
+    fn s_binary(s: &StructArray, name: &str) -> Vec<Vec<u8>> {
+        s.column_by_name(name)
+            .unwrap()
+            .as_binary::<i32>()
+            .iter()
+            .map(|value| value.unwrap().to_vec())
+            .collect()
+    }
+
+    /// `aa` (ID 1) is `array<array<struct<a (ID 2), b (ID 3)>>>` and the request reverses the
+    /// struct's children. Rows: `[[{1, 2}, {3, 4}]]` and `[[{5, 6}], []]`.
+    #[rstest]
+    fn reordering_structs_inside_nested_lists(
+        #[values(ParquetFieldMatching::IdOrName, ParquetFieldMatching::Id)]
+        matching: ParquetFieldMatching,
+    ) {
+        let leaf_fields = vec![
+            file_field("a", ArrowDataType::Int32, Some(2)),
+            file_field("b", ArrowDataType::Int32, Some(3)),
+        ];
+        let structs = StructArray::new(
+            leaf_fields.clone().into(),
+            vec![ints(&[1, 3, 5]), ints(&[2, 4, 6])],
+            None,
+        );
+        let inner_element = Arc::new(ArrowField::new("element", struct_type(leaf_fields), true));
+        let inner = ListArray::new(
+            inner_element.clone(),
+            OffsetBuffer::new(vec![0, 2, 3, 3].into()),
+            Arc::new(structs),
+            None,
+        );
+        let outer_element = Arc::new(ArrowField::new(
+            "element",
+            ArrowDataType::List(inner_element),
+            true,
+        ));
+        let outer = ListArray::new(
+            outer_element.clone(),
+            OffsetBuffer::new(vec![0, 1, 3].into()),
+            Arc::new(inner),
+            None,
+        );
+        let file = parquet_file(
+            vec![file_field(
+                "aa",
+                ArrowDataType::List(outer_element),
+                Some(1),
+            )],
+            vec![Arc::new(outer)],
+        );
+        let leaf = StructType::new_unchecked([
+            requested("b", DataType::INTEGER, true, Some(3)),
+            requested("a", DataType::INTEGER, true, Some(2)),
+        ]);
+        let schema = StructType::new_unchecked([requested(
+            "aa",
+            ArrayType::new(ArrayType::new(leaf, true), true),
+            true,
+            Some(1),
+        )]);
+
+        let batch = read(file, schema, matching).unwrap();
+        let outer = batch.column_by_name("aa").unwrap().as_list::<i32>();
+        assert_eq!(outer.value_offsets(), &[0, 1, 3]);
+        let inner = outer.values().as_list::<i32>();
+        assert_eq!(inner.value_offsets(), &[0, 2, 3, 3]);
+        let structs = inner.values().as_struct();
+        assert_eq!(structs.column_names(), ["b", "a"]);
+        assert_eq!(
+            int_values(structs.column(0).as_ref()),
+            [Some(2), Some(4), Some(6)]
+        );
+        assert_eq!(
+            int_values(structs.column(1).as_ref()),
+            [Some(1), Some(3), Some(5)]
+        );
+    }
+
+    /// `m` (ID 1) is a nullable `map<int, struct<a (ID 2), b (ID 3)>>` whose second row is null,
+    /// and the request reverses the value struct's children.
+    #[rstest]
+    fn reordering_map_values_keeps_null_map_rows(
+        #[values(ParquetFieldMatching::IdOrName, ParquetFieldMatching::Id)]
+        matching: ParquetFieldMatching,
+    ) {
+        let value_fields = vec![
+            file_field("a", ArrowDataType::Int32, Some(2)),
+            file_field("b", ArrowDataType::Int32, Some(3)),
+        ];
+        let entry_fields = vec![
+            ArrowField::new("key", ArrowDataType::Int32, false),
+            ArrowField::new("value", struct_type(value_fields.clone()), true),
+        ];
+        let values = StructArray::new(value_fields.into(), vec![ints(&[1]), ints(&[2])], None);
+        let entries = StructArray::new(
+            entry_fields.clone().into(),
+            vec![ints(&[10]), Arc::new(values)],
+            None,
+        );
+        let entries_field = Arc::new(ArrowField::new(
+            "key_value",
+            struct_type(entry_fields),
+            false,
+        ));
+        let map = MapArray::new(
+            entries_field.clone(),
+            OffsetBuffer::new(vec![0, 1, 1].into()),
+            entries,
+            Some(NullBuffer::from(vec![true, false])),
+            false,
+        );
+        let file = parquet_file(
+            vec![file_field(
+                "m",
+                ArrowDataType::Map(entries_field, false),
+                Some(1),
+            )],
+            vec![Arc::new(map)],
+        );
+        let value = StructType::new_unchecked([
+            requested("b", DataType::INTEGER, true, Some(3)),
+            requested("a", DataType::INTEGER, true, Some(2)),
+        ]);
+        let schema = StructType::new_unchecked([requested(
+            "m",
+            MapType::new(DataType::INTEGER, value, true),
+            true,
+            Some(1),
+        )]);
+
+        let batch = read(file, schema, matching).unwrap();
+        let m = batch.column_by_name("m").unwrap();
+        assert!(batch.schema().field_with_name("m").unwrap().is_nullable());
+        assert_eq!(validity(m.as_ref()), [true, false]);
+        let m = m.as_map();
+        assert_eq!(m.value_offsets(), &[0, 1, 1]);
+        assert_eq!(int_values(m.keys().as_ref()), [Some(10)]);
+        let values = m.values().as_struct();
+        assert_eq!(values.column_names(), ["b", "a"]);
+        assert_eq!(int_values(values.column(0).as_ref()), [Some(2)]);
+        assert_eq!(int_values(values.column(1).as_ref()), [Some(1)]);
+    }
+
+    /// A batch that lacks a projected column is rejected, whether or not the plan reorders.
+    #[rstest]
+    #[case::identity_order(["a", "b"])]
+    #[case::reordered(["b", "a"])]
+    fn fixup_rejects_batch_that_does_not_match_projection(#[case] requested_order: [&str; 2]) {
+        let file = parquet_file(
+            vec![
+                file_field("a", ArrowDataType::Int32, Some(1)),
+                file_field("b", ArrowDataType::Int32, Some(2)),
+            ],
+            vec![ints(&[1, 2, 3]), ints(&[4, 5, 6])],
+        );
+        let metadata =
+            ArrowReaderMetadata::load(&file, ParquetReadPlan::arrow_reader_options()).unwrap();
+        let id = |name: &str| if name == "a" { 1 } else { 2 };
+        let schema = StructType::new_unchecked(
+            requested_order.map(|name| requested(name, DataType::INTEGER, true, Some(id(name)))),
+        );
+        let plan =
+            ParquetReadPlan::try_new(schema.into(), &metadata, ParquetFieldMatching::Id).unwrap();
+        let only_a = RecordBatch::try_new(
+            Arc::new(ArrowSchema::new(vec![file_field(
+                "a",
+                ArrowDataType::Int32,
+                Some(1),
+            )])),
+            vec![ints(&[1, 2, 3])],
+        )
+        .unwrap();
+        let Err(err) = plan.fixup(only_a, None, None) else {
+            panic!("fixup accepted a batch without column b");
+        };
+        assert!(err.to_string().contains("does not match"), "{err}");
+    }
+
+    /// The caller drops deleted rows before fixup and supplies the surviving file positions; the
+    /// row index column carries exactly those positions across batches.
+    #[test]
+    fn row_indexes_of_prefiltered_batches_cross_batch_boundaries() {
+        let file = parquet_file(
+            vec![file_field("a", ArrowDataType::Int32, Some(1))],
+            vec![ints(&[1, 2, 3])],
+        );
+        let metadata =
+            ArrowReaderMetadata::load(&file, ParquetReadPlan::arrow_reader_options()).unwrap();
+        let schema = Arc::new(StructType::new_unchecked([
+            requested("a", DataType::INTEGER, true, Some(1)),
+            StructField::create_metadata_column("row_index", MetadataColumnSpec::RowIndex),
+        ]));
+        let plan = ParquetReadPlan::try_new(schema, &metadata, ParquetFieldMatching::Id).unwrap();
+        let batch = |values: &[i32]| {
+            RecordBatch::try_new(
+                Arc::new(ArrowSchema::new(vec![file_field(
+                    "a",
+                    ArrowDataType::Int32,
+                    Some(1),
+                )])),
+                vec![ints(values)],
+            )
+            .unwrap()
+        };
+        // File positions 101 and 102 were deleted: the first batch keeps 99 and 100, the second
+        // keeps 103.
+        let mut surviving = [99_i64, 100, 103].into_iter();
+        let row_index = |batch: RecordBatch| -> Vec<Option<i64>> {
+            batch
+                .column_by_name("row_index")
+                .unwrap()
+                .as_primitive::<Int64Type>()
+                .iter()
+                .collect()
+        };
+        let first: RecordBatch = plan
+            .fixup(batch(&[1, 2]), Some(&mut surviving), None)
+            .unwrap()
+            .into();
+        let second: RecordBatch = plan
+            .fixup(batch(&[5]), Some(&mut surviving), None)
+            .unwrap()
+            .into();
+        assert_eq!(row_index(first), [Some(99), Some(100)]);
+        assert_eq!(row_index(second), [Some(103)]);
+        assert_eq!(surviving.next(), None);
     }
 }

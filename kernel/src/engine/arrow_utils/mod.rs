@@ -20,7 +20,7 @@ use tracing::trace;
 use {
     self::apply_schema::apply_schema_to_struct,
     self::file_type_validation::validate_file_values_for_read,
-    crate::arrow::datatypes::{Fields as ArrowFields, SchemaRef as ArrowSchemaRef},
+    crate::arrow::datatypes::SchemaRef as ArrowSchemaRef,
     crate::engine::arrow_conversion::PARQUET_FIELD_ID_META_KEY,
     crate::engine::ensure_data_types::DataTypeCompat,
     crate::engine::parquet_read_plan::ParquetFieldMatching,
@@ -45,8 +45,8 @@ use crate::arrow::array::{
 use crate::arrow::buffer::NullBuffer;
 use crate::arrow::compute::{CastOptions, cast_with_options};
 use crate::arrow::datatypes::{
-    DataType as ArrowDataType, Field as ArrowField, FieldRef as ArrowFieldRef, Int64Type,
-    Schema as ArrowSchema,
+    DataType as ArrowDataType, Field as ArrowField, FieldRef as ArrowFieldRef,
+    Fields as ArrowFields, Int64Type, Schema as ArrowSchema,
 };
 use crate::arrow::json::writer::{LineDelimited, NullableEncoder, make_encoder};
 use crate::arrow::json::{Encoder, EncoderFactory, EncoderOptions, ReaderBuilder, WriterBuilder};
@@ -595,13 +595,23 @@ fn get_indices(
                     | DataType::Variant(requested_schema)
                     | DataType::File(requested_schema) = requested_type
                     {
+                        // AXON(arrow-only): VARIANT and FILE members have a fixed physical layout
+                        // and carry no requested field IDs, so ID matching reads them by name.
+                        let member_matching = match (requested_type, matching) {
+                            (
+                                DataType::Variant(_) | DataType::File(_),
+                                ParquetFieldMatching::Id,
+                            ) => ParquetFieldMatching::Name,
+                            _ => matching,
+                        };
+                        let first_leaf = parquet_index + parquet_offset;
                         let mask_before = mask_indices.len();
                         let (parquet_advance, children) = get_indices(
-                            parquet_index + parquet_offset,
+                            first_leaf,
                             requested_schema.as_ref(),
                             fields,
                             mask_indices,
-                            matching,
+                            member_matching,
                             false,
                         )?;
                         // advance the number of parquet fields, but subtract 1 because the
@@ -615,6 +625,17 @@ fn get_indices(
                         // `parquet_advance` value.
                         found_fields.insert(requested_field.name());
                         if mask_indices.len() > mask_before {
+                            reorder_indices.push(ReorderIndex::nested(index, children));
+                        } else if matching != ParquetFieldMatching::IdOrName
+                            && count_cols(field) > 0
+                        {
+                            // AXON(arrow-only): the struct is in the file but none of its
+                            // requested children are. Read one of its leaves anyway, so the struct
+                            // keeps the file's validity (and enclosing lists their lengths and
+                            // validity) while every requested child is filled with nulls. The
+                            // default engine's `IdOrName` keeps upstream's behavior of treating the
+                            // whole struct as missing.
+                            mask_indices.push(first_leaf);
                             reorder_indices.push(ReorderIndex::nested(index, children));
                         } else {
                             // The recursive call resolved all children (as nullable/missing
@@ -1025,6 +1046,77 @@ fn match_parquet_fields_strict<'k, 'p>(
     Ok(matched)
 }
 
+/// Fails unless every requested non-metadata struct field, at any depth, carries a
+/// `parquet.field.id` that no other requested field carries. VARIANT and FILE members are exempt:
+/// they are read by name.
+#[cfg(any(feature = "default-engine-base", feature = "parquet-read-plan"))]
+fn validate_requested_field_ids(schema: &StructType) -> KernelResult<()> {
+    fn visit_struct(schema: &StructType, seen: &mut HashSet<i64>) -> KernelResult<()> {
+        for field in schema.fields() {
+            if field.is_metadata_column() {
+                continue;
+            }
+            let Some(MetadataValue::Number(id)) =
+                field.get_config_value(&ColumnMetadataKey::ParquetFieldId)
+            else {
+                return Err(KernelError::generic(format!(
+                    "Requested field '{}' has no Parquet field ID, which ID field matching \
+                     requires",
+                    field.name()
+                )));
+            };
+            if !seen.insert(*id) {
+                return Err(KernelError::generic(format!(
+                    "Requested schema has more than one field with Parquet field ID {id}"
+                )));
+            }
+            visit_type(field.data_type().physical_type(), seen)?;
+        }
+        Ok(())
+    }
+    fn visit_type(data_type: &DataType, seen: &mut HashSet<i64>) -> KernelResult<()> {
+        match data_type {
+            DataType::Struct(schema) => visit_struct(schema, seen),
+            DataType::Array(array) => visit_type(array.element_type.physical_type(), seen),
+            DataType::Map(map) => {
+                visit_type(map.key_type.physical_type(), seen)?;
+                visit_type(map.value_type.physical_type(), seen)
+            }
+            _ => Ok(()),
+        }
+    }
+    visit_struct(schema, &mut HashSet::new())
+}
+
+/// Fails if a Parquet field ID anywhere in the file's Arrow schema does not parse or appears more
+/// than once.
+#[cfg(any(feature = "default-engine-base", feature = "parquet-read-plan"))]
+fn validate_file_field_ids(fields: &ArrowFields) -> KernelResult<()> {
+    fn visit(field: &ArrowField, seen: &mut HashSet<i64>) -> KernelResult<()> {
+        if let Some(id) = parquet_field_id(field)?
+            && !seen.insert(id)
+        {
+            return Err(KernelError::generic(format!(
+                "Parquet field ID {id} appears more than once in the file schema"
+            )));
+        }
+        match field.data_type() {
+            ArrowDataType::Struct(children) => {
+                children.iter().try_for_each(|child| visit(child, seen))
+            }
+            ArrowDataType::List(child)
+            | ArrowDataType::LargeList(child)
+            | ArrowDataType::ListView(child)
+            | ArrowDataType::LargeListView(child)
+            | ArrowDataType::FixedSizeList(child, _)
+            | ArrowDataType::Map(child, _) => visit(child, seen),
+            _ => Ok(()),
+        }
+    }
+    let mut seen = HashSet::new();
+    fields.iter().try_for_each(|field| visit(field, &mut seen))
+}
+
 /// The Parquet field ID of `field`, or `None` if it has none. Fails if the ID does not parse.
 #[cfg(any(feature = "default-engine-base", feature = "parquet-read-plan"))]
 fn parquet_field_id(field: &ArrowField) -> KernelResult<Option<i64>> {
@@ -1071,6 +1163,12 @@ pub(crate) fn parquet_read_plan_with_matching(
     file_parquet_schema: &SchemaDescriptor,
     matching: ParquetFieldMatching,
 ) -> KernelResult<(Vec<ReorderIndex>, Option<ProjectionMask>)> {
+    if matching == ParquetFieldMatching::Id {
+        // AXON(arrow-only): validate both whole schemas, independently of what the projection
+        // reaches.
+        validate_requested_field_ids(requested_schema)?;
+        validate_file_field_ids(file_arrow_schema.fields())?;
+    }
     let (indices, reorder) =
         get_requested_indices_with(requested_schema, file_arrow_schema, matching)?;
     let mask = generate_mask(file_parquet_schema, &indices);
@@ -1197,10 +1295,11 @@ pub(crate) fn reorder_struct_array(
             // requested_ordering tells us where it is in the parquet data
             match &reorder_index.transform {
                 ReorderIndexTransform::Cast(target) => {
-                    let col = input_cols[parquet_position].as_ref();
-                    let col = Arc::new(crate::arrow::compute::cast(col, target)?);
+                    let (input_field, input_col) =
+                        input_column(&input_fields, &input_cols, parquet_position)?;
+                    let col = Arc::new(crate::arrow::compute::cast(input_col.as_ref(), target)?);
                     let new_field = Arc::new(
-                        input_fields[parquet_position]
+                        input_field
                             .as_ref()
                             .clone()
                             .with_data_type(col.data_type().clone()),
@@ -1208,10 +1307,11 @@ pub(crate) fn reorder_struct_array(
                     final_fields_cols[reorder_index.index] = Some((new_field, col));
                 }
                 ReorderIndexTransform::Nested(children) => {
-                    let field = &input_fields[parquet_position];
-                    match input_cols[parquet_position].data_type() {
+                    let (field, input_col) =
+                        input_column(&input_fields, &input_cols, parquet_position)?;
+                    match input_col.data_type() {
                         ArrowDataType::Struct(_) => {
-                            let struct_array = input_cols[parquet_position].as_struct().clone();
+                            let struct_array = input_col.as_struct().clone();
                             let result_array = Arc::new(reorder_struct_array(
                                 struct_array,
                                 children,
@@ -1230,7 +1330,7 @@ pub(crate) fn reorder_struct_array(
                                 Some((new_field, result_array));
                         }
                         ArrowDataType::List(_) => {
-                            let list_array = input_cols[parquet_position].as_list::<i32>().clone();
+                            let list_array = input_col.as_list::<i32>().clone();
                             final_fields_cols[reorder_index.index] = reorder_list(
                                 list_array,
                                 field.name(),
@@ -1239,7 +1339,7 @@ pub(crate) fn reorder_struct_array(
                             )?;
                         }
                         ArrowDataType::LargeList(_) => {
-                            let list_array = input_cols[parquet_position].as_list::<i64>().clone();
+                            let list_array = input_col.as_list::<i64>().clone();
                             final_fields_cols[reorder_index.index] = reorder_list(
                                 list_array,
                                 field.name(),
@@ -1248,8 +1348,7 @@ pub(crate) fn reorder_struct_array(
                             )?;
                         }
                         ArrowDataType::ListView(_) => {
-                            let list_view_array =
-                                input_cols[parquet_position].as_list_view::<i32>().clone();
+                            let list_view_array = input_col.as_list_view::<i32>().clone();
                             final_fields_cols[reorder_index.index] = reorder_list_view(
                                 list_view_array,
                                 field.name(),
@@ -1258,8 +1357,7 @@ pub(crate) fn reorder_struct_array(
                             )?;
                         }
                         ArrowDataType::LargeListView(_) => {
-                            let list_view_array =
-                                input_cols[parquet_position].as_list_view::<i64>().clone();
+                            let list_view_array = input_col.as_list_view::<i64>().clone();
                             final_fields_cols[reorder_index.index] = reorder_list_view(
                                 list_view_array,
                                 field.name(),
@@ -1268,9 +1366,13 @@ pub(crate) fn reorder_struct_array(
                             )?;
                         }
                         ArrowDataType::Map(_, _) => {
-                            let map_array = input_cols[parquet_position].as_map().clone();
-                            final_fields_cols[reorder_index.index] =
-                                reorder_map(map_array, field.name(), children)?;
+                            let map_array = input_col.as_map().clone();
+                            final_fields_cols[reorder_index.index] = reorder_map(
+                                map_array,
+                                field.name(),
+                                field.is_nullable(),
+                                children,
+                            )?;
                         }
                         _ => {
                             return Err(KernelError::internal_error(
@@ -1280,9 +1382,11 @@ pub(crate) fn reorder_struct_array(
                     }
                 }
                 ReorderIndexTransform::Identity => {
+                    let (input_field, input_col) =
+                        input_column(&input_fields, &input_cols, parquet_position)?;
                     final_fields_cols[reorder_index.index] = Some((
-                        input_fields[parquet_position].clone(), // cheap Arc clone
-                        input_cols[parquet_position].clone(),   // cheap Arc clone
+                        input_field.clone(), // cheap Arc clone
+                        input_col.clone(),   // cheap Arc clone
                     ));
                 }
                 ReorderIndexTransform::Missing(field) => {
@@ -1335,6 +1439,26 @@ pub(crate) fn reorder_struct_array(
     }
 }
 
+/// The field and column at `position` of the data being reordered.
+///
+/// AXON(arrow-only): fails instead of panicking when the data has fewer columns than the reordering
+/// reads, for example when a caller decodes Parquet with a different projection than planned.
+fn input_column<'a>(
+    fields: &'a ArrowFields,
+    columns: &'a [ArrowArrayRef],
+    position: usize,
+) -> KernelResult<(&'a ArrowFieldRef, &'a ArrowArrayRef)> {
+    fields
+        .get(position)
+        .zip(columns.get(position))
+        .ok_or_else(|| {
+            KernelError::generic(format!(
+                "Reordering reads input column {position}, but the data has only {} columns",
+                columns.len()
+            ))
+        })
+}
+
 fn reorder_list<O: OffsetSizeTrait>(
     list_array: GenericListArray<O>,
     input_field_name: &str,
@@ -1342,7 +1466,7 @@ fn reorder_list<O: OffsetSizeTrait>(
     children: &[ReorderIndex],
 ) -> KernelResult<FieldArrayOpt> {
     let (values_field, offset_buffer, values, null_buf) = list_array.into_parts();
-    let (new_values_field, values) = reorder_list_struct_fields(values_field, values, children)?;
+    let (new_values_field, values) = reorder_container_values(values_field, values, children)?;
     let list = Arc::new(GenericListArray::try_new(
         new_values_field,
         offset_buffer,
@@ -1365,7 +1489,7 @@ fn reorder_list_view<O: OffsetSizeTrait>(
     children: &[ReorderIndex],
 ) -> KernelResult<FieldArrayOpt> {
     let (values_field, offsets, sizes, values, null_buf) = list_view_array.into_parts();
-    let (new_values_field, values) = reorder_list_struct_fields(values_field, values, children)?;
+    let (new_values_field, values) = reorder_container_values(values_field, values, children)?;
     let list_view = Arc::new(GenericListViewArray::try_new(
         new_values_field,
         offsets,
@@ -1382,26 +1506,58 @@ fn reorder_list_view<O: OffsetSizeTrait>(
     Ok(Some((new_field, list_view)))
 }
 
-/// Reorders the struct fields within the values of a list or list-view column.
+/// Applies `children` to the values of a list or list-view column.
+///
+/// A list's reorder entry carries the reordering of the struct (or map) its elements eventually
+/// hold, so this descends through every nested list layer until it reaches that container.
+/// AXON(arrow-only): upstream assumed the values were a struct, so `array<array<struct>>` failed.
 ///
 /// The element field keeps its name, declared nullability, and metadata; only its data type is
-/// replaced with the reordered struct.
-fn reorder_list_struct_fields(
+/// replaced with the reordered one.
+fn reorder_container_values(
     values_field: Arc<ArrowField>,
     values: Arc<dyn ArrowArray>,
     children: &[ReorderIndex],
 ) -> KernelResult<(Arc<ArrowField>, Arc<dyn ArrowArray>)> {
-    let Some(struct_array) = values.as_struct_opt() else {
+    let name = values_field.name();
+    let nullable = values_field.is_nullable();
+    let reordered = match values.data_type() {
+        ArrowDataType::Struct(_) => Some((
+            values_field.clone(),
+            Arc::new(reorder_struct_array(
+                values.as_struct().clone(),
+                children,
+                None, /* Nested structures don't need row indexes since metadata columns can't
+                       * be nested */
+                None, // No file_location passed since metadata columns can't be nested
+            )?) as Arc<dyn ArrowArray>,
+        )),
+        ArrowDataType::List(_) => {
+            reorder_list(values.as_list::<i32>().clone(), name, nullable, children)?
+        }
+        ArrowDataType::LargeList(_) => {
+            reorder_list(values.as_list::<i64>().clone(), name, nullable, children)?
+        }
+        ArrowDataType::ListView(_) => reorder_list_view(
+            values.as_list_view::<i32>().clone(),
+            name,
+            nullable,
+            children,
+        )?,
+        ArrowDataType::LargeListView(_) => reorder_list_view(
+            values.as_list_view::<i64>().clone(),
+            name,
+            nullable,
+            children,
+        )?,
+        ArrowDataType::Map(_, _) => reorder_map(values.as_map().clone(), name, nullable, children)?,
+        _ => None,
+    };
+    let Some((_, values)) = reordered else {
         return Err(KernelError::internal_error(
             "Nested reorder of list should have had struct child.",
         ));
     };
-    let values = Arc::new(reorder_struct_array(
-        struct_array.clone(),
-        children,
-        None, /* Nested structures don't need row indexes since metadata columns can't be nested */
-        None, // No file_location passed since metadata columns can't be nested
-    )?);
     let new_values_field = Arc::new(
         values_field
             .as_ref()
@@ -1411,9 +1567,14 @@ fn reorder_list_struct_fields(
     Ok((new_values_field, values))
 }
 
+/// Applies `children` to the key and value of a map column.
+///
+/// AXON(arrow-only): `map_nullable` is the map field's own nullability. Upstream used the entries
+/// field's (always non-nullable), so reordering a nullable map with a null row failed.
 fn reorder_map(
     map_array: MapArray,
     input_field_name: &str,
+    map_nullable: bool,
     children: &[ReorderIndex],
 ) -> KernelResult<FieldArrayOpt> {
     let (map_field, offset_buffer, struct_array, null_buf, ordered) = map_array.into_parts();
@@ -1437,7 +1598,7 @@ fn reorder_map(
         key_field,
         val_field,
         ordered,
-        map_field.is_nullable(),
+        map_nullable,
     ));
     let map = Arc::new(MapArray::try_new(
         new_map_field,

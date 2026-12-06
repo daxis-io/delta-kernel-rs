@@ -93,6 +93,15 @@ fn transform_struct(
 ) -> KernelResult<StructArray> {
     let (input_fields, arrow_cols, nulls) = struct_array.clone().into_parts();
     let input_col_count = arrow_cols.len();
+    // AXON(arrow-only): `zip` below stops at the shorter side. The check after it catches extra
+    // columns; this one catches missing ones, which otherwise came back short instead of failing.
+    let target_fields: Vec<_> = target_fields.collect();
+    if target_fields.len() > input_col_count {
+        return Err(KernelError::generic(format!(
+            "Data has {input_col_count} columns, but the target schema has {} fields",
+            target_fields.len()
+        )));
+    }
     let result_iter = arrow_cols
         .into_iter()
         .zip(input_fields.iter())
