@@ -548,7 +548,7 @@ pub struct MumblingBitmapContainsPredicate {
 #[serde(try_from = "Vec<u8>", into = "Vec<u8>")]
 struct ParsedMumblingBitmap {
     bytes: Bytes,
-    #[cfg_attr(not(feature = "arrow-expression"), allow(dead_code))]
+    #[cfg_attr(not(feature = "default-engine-base"), allow(dead_code))]
     parsed: Arc<MumblingBitmap>,
 }
 
@@ -1033,7 +1033,7 @@ impl MumblingBitmapContainsPredicate {
     }
 
     /// The parsed bitmap.
-    #[cfg_attr(not(feature = "arrow-expression"), allow(dead_code))]
+    #[cfg_attr(not(feature = "default-engine-base"), allow(dead_code))]
     pub(crate) fn bitmap(&self) -> &MumblingBitmap {
         &self.bitmap.parsed
     }

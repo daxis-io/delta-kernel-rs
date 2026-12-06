@@ -121,7 +121,7 @@ impl MumblingBitmap {
     }
 
     /// Whether position `pos` is set. Positions beyond the bitmap's containers are unset.
-    #[cfg_attr(not(feature = "arrow-expression"), allow(dead_code))]
+    #[cfg_attr(not(feature = "default-engine-base"), allow(dead_code))]
     pub(crate) fn contains(&self, pos: u32) -> bool {
         let (container, value) = split_position(pos);
         self.containers
@@ -201,7 +201,7 @@ impl Container {
     }
 
     /// Whether in-container `value` is set.
-    #[cfg_attr(not(feature = "arrow-expression"), allow(dead_code))]
+    #[cfg_attr(not(feature = "default-engine-base"), allow(dead_code))]
     fn contains(&self, value: u8) -> bool {
         match self {
             Container::Sparse(values) => values.contains(&value),

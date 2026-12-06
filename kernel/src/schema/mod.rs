@@ -2834,8 +2834,15 @@ impl DataType {
     /// Returns the storage type used to represent this data type.
     ///
     /// A UDT is stored as its `sqlType`; every other type is stored as itself.
-    // AXON(arrow-only): unused with `arrow-conversion` alone, which `arrow-only` makes buildable.
-    #[cfg_attr(not(feature = "arrow-expression"), allow(dead_code))]
+    #[cfg_attr(
+        not(any(feature = "arrow-conversion", feature = "arrow-expression")),
+        allow(dead_code)
+    )]
+    // AXON(arrow-only): unused when `arrow-only` builds the conversions without the evaluator.
+    #[cfg_attr(
+        all(feature = "arrow-only", not(feature = "arrow-expression")),
+        allow(dead_code)
+    )]
     pub(crate) fn physical_type(&self) -> &DataType {
         match self {
             #[cfg(feature = "udt-in-dev")]

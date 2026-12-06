@@ -100,15 +100,37 @@ pub use parquet_file_type::{FileGroup, file_groups};
 #[cfg(feature = "arrow-conversion")]
 pub mod arrow_conversion;
 
-// AXON(arrow-only): the Arrow data, evaluation and conversion helpers need only Arrow compute, so
-// they are gated on `arrow-expression` instead of `default-engine-base`.
-#[cfg(feature = "arrow-expression")]
+// AXON(arrow-only): the Arrow data and evaluation modules need only Arrow compute, so they also
+// compile with `arrow-only` + `arrow-expression`. Pre-existing feature sets compile them exactly
+// when upstream does (with `default-engine-base`).
+#[cfg(any(
+    feature = "default-engine-base",
+    all(feature = "arrow-only", feature = "arrow-expression")
+))]
 pub mod arrow_expression;
-#[cfg(all(feature = "arrow-expression", feature = "internal-api"))]
+#[cfg(all(
+    feature = "internal-api",
+    any(
+        feature = "default-engine-base",
+        all(feature = "arrow-only", feature = "arrow-expression")
+    )
+))]
 pub mod arrow_utils;
-#[cfg(all(feature = "arrow-expression", not(feature = "internal-api")))]
+#[cfg(all(
+    not(feature = "internal-api"),
+    any(
+        feature = "default-engine-base",
+        all(feature = "arrow-only", feature = "arrow-expression")
+    )
+))]
 pub(crate) mod arrow_utils;
-#[cfg(all(feature = "arrow-expression", feature = "internal-api"))]
+#[cfg(all(
+    feature = "internal-api",
+    any(
+        feature = "default-engine-base",
+        all(feature = "arrow-only", feature = "arrow-expression")
+    )
+))]
 pub use self::arrow_utils::{parse_json, to_json_bytes};
 #[cfg(any(feature = "default-engine-base", feature = "parquet-read-plan"))]
 pub mod parquet_read_plan;
@@ -132,14 +154,32 @@ mod test_delegating;
 #[cfg(any(test, feature = "test-utils"))]
 pub use test_delegating::{DelegatingEngine, PanicEngine};
 
-#[cfg(feature = "arrow-expression")]
+#[cfg(any(
+    feature = "default-engine-base",
+    all(feature = "arrow-only", feature = "arrow-expression")
+))]
 pub mod arrow_data;
-#[cfg(feature = "arrow-expression")]
+#[cfg(any(
+    feature = "default-engine-base",
+    all(feature = "arrow-only", feature = "arrow-expression")
+))]
 pub(crate) mod arrow_get_data;
 
-#[cfg(all(feature = "arrow-expression", feature = "internal-api"))]
+#[cfg(all(
+    feature = "internal-api",
+    any(
+        feature = "default-engine-base",
+        all(feature = "arrow-only", feature = "arrow-expression")
+    )
+))]
 pub mod ensure_data_types;
-#[cfg(all(feature = "arrow-expression", not(feature = "internal-api")))]
+#[cfg(all(
+    not(feature = "internal-api"),
+    any(
+        feature = "default-engine-base",
+        all(feature = "arrow-only", feature = "arrow-expression")
+    )
+))]
 pub(crate) mod ensure_data_types;
 #[cfg(feature = "default-engine-base")]
 // module is always pub; trait inside is gated by #[internal_api]

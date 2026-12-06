@@ -100,6 +100,7 @@ mod arrow_compat_shims {
 #[cfg(all(
     feature = "need-arrow",
     not(feature = "arrow-59"),
+    not(feature = "arrow-60"),
     not(feature = "arrow-only")
 ))]
 compile_error!(
@@ -127,6 +128,6 @@ compile_error!(
     "`default-engine-base` needs Parquet and object_store. Please enable the `arrow-59` or `arrow-60` feature"
 );
 
-#[cfg(any(feature = "arrow-59", feature = "arrow-only"))]
+#[cfg(any(feature = "arrow-59", feature = "arrow-60", feature = "arrow-only"))]
 #[doc(hidden)]
 pub use arrow_compat_shims::*;
