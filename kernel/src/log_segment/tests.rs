@@ -864,6 +864,53 @@ async fn build_snapshot_time_travel_no_checkpoint_falls_back_to_v0(
     assert_eq!(versions, vec![0, 1, 2, 3, 4, 5]);
 }
 
+#[rstest]
+#[tokio::test]
+async fn snapshot_requires_version_zero_without_checkpoint(
+    #[values(None, Some(2))] end: Option<Version>,
+) {
+    let (storage, root) = build_log_with_paths_and_checkpoint(
+        &[
+            delta_path_for_version(1, "crc"),
+            delta_path_for_version(2, "json"),
+        ],
+        None,
+    )
+    .await;
+    let segment = LogSegment::for_snapshot_impl(storage.as_ref(), root, vec![], None, end);
+    assert_result_error_with_message(
+        segment,
+        "Generic delta kernel error: Expected snapshot history from version 0 without a checkpoint, found first commit at version 2",
+    );
+}
+
+#[rstest]
+#[case::contiguous(2)]
+#[case::gap(3)]
+#[tokio::test]
+async fn snapshot_after_log_cleanup(#[case] next: Version, #[values(false, true)] exact: bool) {
+    let (storage, root) = build_log_with_paths_and_checkpoint(
+        &[
+            delta_path_for_version(1, "checkpoint.parquet"),
+            delta_path_for_version(next, "json"),
+        ],
+        None,
+    )
+    .await;
+    let segment =
+        LogSegment::for_snapshot_impl(storage.as_ref(), root, vec![], None, exact.then_some(next));
+    if next == 2 {
+        let segment = segment.unwrap();
+        assert_eq!(segment.checkpoint_version, Some(1));
+        assert_eq!(segment.end_version, next);
+    } else {
+        assert_result_error_with_message(
+            segment,
+            "Invalid Checkpoint: Gap between checkpoint version 1 and next commit 3",
+        );
+    }
+}
+
 #[tokio::test]
 async fn build_snapshot_time_travel_no_hint_checkpoint_at_end_version_included() {
     let (storage, log_root) = build_log_with_paths_and_checkpoint(
