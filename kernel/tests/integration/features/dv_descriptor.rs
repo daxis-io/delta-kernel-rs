@@ -2,15 +2,19 @@
 //!
 //! Each table is scanned through `ScanMetadata::visit_scan_files`, and the descriptor returned by
 //! `ScanFile::deletion_vector_descriptor` is compared field-for-field with an independent read of
-//! the same scan rows' `deletionVector.*` columns.
+//! the same scan rows' `deletionVector.*` columns. Checkpoint-sourced descriptors are also compared
+//! with the checkpoint's own `add.deletionVector.*` columns.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
 use delta_kernel::actions::deletion_vector::{DeletionVectorDescriptor, DeletionVectorStorageType};
+use delta_kernel::arrow::array::{Array, AsArray as _};
+use delta_kernel::arrow::datatypes::{Int32Type, Int64Type};
 use delta_kernel::engine_data::{FilteredRowVisitor, GetData, RowIndexIterator, TypedGetData as _};
 use delta_kernel::expressions::ColumnName;
+use delta_kernel::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use delta_kernel::scan::state::ScanFile;
 use delta_kernel::schema::DataType;
 use delta_kernel::{Engine, KernelResult, Snapshot, Version};
@@ -99,6 +103,18 @@ struct RawDv {
     cardinality: i64,
 }
 
+impl From<&DeletionVectorDescriptor> for RawDv {
+    fn from(descriptor: &DeletionVectorDescriptor) -> Self {
+        Self {
+            storage_type: descriptor.storage_type.to_string(),
+            path_or_inline_dv: descriptor.path_or_inline_dv.clone(),
+            offset: descriptor.offset,
+            size_in_bytes: descriptor.size_in_bytes,
+            cardinality: descriptor.cardinality,
+        }
+    }
+}
+
 static RAW_DV_COLUMNS: LazyLock<(Vec<ColumnName>, Vec<DataType>)> = LazyLock::new(|| {
     let dv = |leaf: &str| ColumnName::new(["deletionVector", leaf]);
     (
@@ -184,13 +200,7 @@ fn scan_files_via_accessor(
         assert_eq!(visited.len(), raw.rows.len());
         for (file, (raw_path, raw_dv)) in visited.iter().zip(&raw.rows) {
             assert_eq!(&file.path, raw_path);
-            let from_accessor = file.descriptor.as_ref().map(|d| RawDv {
-                storage_type: d.storage_type.to_string(),
-                path_or_inline_dv: d.path_or_inline_dv.clone(),
-                offset: d.offset,
-                size_in_bytes: d.size_in_bytes,
-                cardinality: d.cardinality,
-            });
+            let from_accessor = file.descriptor.as_ref().map(RawDv::from);
             assert_eq!(&from_accessor, raw_dv, "descriptor of {raw_path}");
             assert_eq!(file.has_vector, file.descriptor.is_some());
             assert_eq!(
@@ -201,6 +211,48 @@ fn scan_files_via_accessor(
         files.extend(visited);
     }
     files
+}
+
+/// Reads `add.path` and `add.deletionVector.*` of every add row directly from a checkpoint file,
+/// without kernel log replay.
+fn read_checkpoint_add_dvs(checkpoint: &Path) -> BTreeMap<String, Option<RawDv>> {
+    let file = std::fs::File::open(checkpoint).unwrap();
+    let reader = ParquetRecordBatchReaderBuilder::try_new(file)
+        .unwrap()
+        .build()
+        .unwrap();
+    let mut adds = BTreeMap::new();
+    for batch in reader {
+        let batch = batch.unwrap();
+        let add = batch.column_by_name("add").unwrap().as_struct();
+        let path = add.column_by_name("path").unwrap().as_string::<i32>();
+        let dv = add.column_by_name("deletionVector").unwrap().as_struct();
+        let dv_field = |name: &str| dv.column_by_name(name).unwrap();
+        let storage_type = dv_field("storageType").as_string::<i32>();
+        let path_or_inline_dv = dv_field("pathOrInlineDv").as_string::<i32>();
+        let offset = dv_field("offset").as_primitive::<Int32Type>();
+        let size_in_bytes = dv_field("sizeInBytes").as_primitive::<Int32Type>();
+        let cardinality = dv_field("cardinality").as_primitive::<Int64Type>();
+        for row in 0..batch.num_rows() {
+            if add.is_null(row) || path.is_null(row) {
+                continue;
+            }
+            let raw = dv.is_valid(row).then(|| RawDv {
+                storage_type: storage_type.value(row).to_string(),
+                path_or_inline_dv: path_or_inline_dv.value(row).to_string(),
+                offset: offset.is_valid(row).then(|| offset.value(row)),
+                size_in_bytes: size_in_bytes.value(row),
+                cardinality: cardinality.value(row),
+            });
+            let previous = adds.insert(path.value(row).to_string(), raw);
+            assert!(
+                previous.is_none(),
+                "duplicate checkpoint add {}",
+                path.value(row)
+            );
+        }
+    }
+    adds
 }
 
 fn expected_descriptor(expected: ExpectedDv) -> DeletionVectorDescriptor {
@@ -327,7 +379,8 @@ fn kernel_test_tables_expose_exact_descriptor(
 #[case::column_mapping("dv-with-columnmapping")]
 #[case::log_replay_key_cases("log-replay-dv-key-cases")]
 fn golden_dv_tables_expose_descriptor_matching_scan_rows(#[case] table: &'static str) {
-    // GIVEN: a golden table with relative-UUID deletion vectors, including checkpoint-sourced rows
+    // GIVEN: a golden table at its latest version, whose active relative-UUID deletion vectors come
+    // from JSON commits (the checkpoint fixtures replace their checkpointed DV files after it)
     let (table_root, _guard) = TableSource::GoldenArchive(table).open();
     let engine = create_default_engine(&table_root).unwrap();
 
@@ -346,6 +399,69 @@ fn golden_dv_tables_expose_descriptor_matching_scan_rows(#[case] table: &'static
         );
         let dv_url = descriptor.absolute_path(&table_root).unwrap().unwrap();
         assert!(dv_url.as_str().starts_with(table_root.as_str()), "{dv_url}");
+        assert!(dv_url.to_file_path().unwrap().is_file(), "{dv_url}");
+        let deleted = deleted_rows(engine.as_ref(), &table_root, descriptor);
+        assert_eq!(deleted.len() as i64, descriptor.cardinality);
+    }
+}
+
+#[rstest]
+#[case::partitioned(
+    "dv-partitioned-with-checkpoint",
+    &[
+        "part=0/part-00000-8387c699-30b1-4734-a791-9278d560ec19.c000.snappy.parquet",
+        "part=2/part-00000-ad58cb56-93db-4374-91ba-e65e7fa68e76.c000.snappy.parquet",
+        "part=4/part-00000-69ec928d-3737-4eb3-a3d8-9555a6b55ff5.c000.snappy.parquet",
+    ],
+)]
+#[case::column_mapping(
+    "dv-with-columnmapping",
+    &[
+        "col-60c949ca-b8bc-4330-b931-b73fb4c60037=0/part-00000-d1888b8a-150e-4fe3-a397-1514739499b4.c000.snappy.parquet",
+        "col-60c949ca-b8bc-4330-b931-b73fb4c60037=2/part-00000-3f054c46-7f8f-45f3-a541-25525787b631.c000.snappy.parquet",
+        "col-60c949ca-b8bc-4330-b931-b73fb4c60037=4/part-00000-dbfb557b-b778-454e-bef4-bab9481bcea7.c000.snappy.parquet",
+    ],
+)]
+fn checkpoint_rows_expose_descriptor_matching_checkpoint_columns(
+    #[case] table: &'static str,
+    #[case] expected_dv_paths: &[&str],
+) {
+    // GIVEN: a golden table whose version-10 checkpoint holds three DV-bearing adds, with the JSON
+    // commits through version 10 deleted so that version can only be read from the checkpoint
+    const CHECKPOINT_VERSION: Version = 10;
+    let (table_root, _guard) = TableSource::GoldenArchive(table).open();
+    let log_dir = table_root.to_file_path().unwrap().join("_delta_log");
+    for version in 0..=CHECKPOINT_VERSION {
+        std::fs::remove_file(log_dir.join(format!("{version:020}.json"))).unwrap();
+    }
+    let checkpoint_adds = read_checkpoint_add_dvs(
+        &log_dir.join(format!("{CHECKPOINT_VERSION:020}.checkpoint.parquet")),
+    );
+    let engine = create_default_engine(&table_root).unwrap();
+
+    // WHEN: the checkpoint version's scan files are visited through the public accessor
+    let files = scan_files_via_accessor(engine.as_ref(), &table_root, Some(CHECKPOINT_VERSION));
+
+    // THEN: exactly the expected files carry a descriptor
+    let mut dv_paths: Vec<&str> = files
+        .iter()
+        .filter(|f| f.descriptor.is_some())
+        .map(|f| f.path.as_str())
+        .collect();
+    dv_paths.sort_unstable();
+    assert_eq!(dv_paths, expected_dv_paths);
+
+    // THEN: every file's descriptor (or its absence) equals the checkpoint's add.deletionVector
+    // columns for that path, field for field
+    let from_accessor: BTreeMap<String, Option<RawDv>> = files
+        .iter()
+        .map(|f| (f.path.clone(), f.descriptor.as_ref().map(RawDv::from)))
+        .collect();
+    assert_eq!(from_accessor, checkpoint_adds);
+
+    // THEN: each descriptor resolves to a DV file that deletes exactly `cardinality` rows
+    for descriptor in files.iter().filter_map(|f| f.descriptor.as_ref()) {
+        let dv_url = descriptor.absolute_path(&table_root).unwrap().unwrap();
         assert!(dv_url.to_file_path().unwrap().is_file(), "{dv_url}");
         let deleted = deleted_rows(engine.as_ref(), &table_root, descriptor);
         assert_eq!(deleted.len() as i64, descriptor.cardinality);
