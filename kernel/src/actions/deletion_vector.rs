@@ -1,12 +1,16 @@
 //! Delta deletion vector descriptors, encoding, and decoding.
 //!
 //! For caller-managed I/O, resolve the frame with [`DeletionVectorDescriptor::stored_range`],
-//! fetch the file header and that frame from the same object version, and pass both slices to
+//! get the header range with [`DeletionVectorDescriptor::stored_header_range`], and fetch both
+//! from the same object version. Pass both slices to
 //! [`decode_stored_deletion_vector`]. For inline descriptors use [`decode_inline_deletion_vector`].
 //! Both return sparse, file-relative row positions. Set [`DvDecodeLimits::max_position`] to the
 //! physical file row count, including when reading only a subset of its row groups.
 //! The `_with_check` variants accept a synchronous, fallible deadline or cancellation check.
-//! [`DeletionVectorDescriptor::inline_from_positions`] creates inline descriptors.
+//! Match [`DvDecodeError`] for resource limits, malformed input, unsupported formats, and
+//! interruption. [`DeletionVectorStorageType::try_from`] also reports an unsupported wire
+//! storage code through this type. [`DeletionVectorDescriptor::inline_from_positions`] creates
+//! inline descriptors.
 //!
 //! [`DeletionVectorDescriptor::read`] loads bytes through the engine and uses the same decoder.
 
@@ -18,8 +22,9 @@ use std::sync::Arc;
 
 use crc::{CRC_32_ISO_HDLC, Crc};
 pub use decode::{
-    DvDecodeLimits, decode_inline_deletion_vector, decode_inline_deletion_vector_with_check,
-    decode_stored_deletion_vector, decode_stored_deletion_vector_with_check,
+    DvDecodeError, DvDecodeLimit, DvDecodeLimits, DvDecodeResult, decode_inline_deletion_vector,
+    decode_inline_deletion_vector_with_check, decode_stored_deletion_vector,
+    decode_stored_deletion_vector_with_check,
 };
 use delta_kernel::schema::derive_macro_utils::ToDataType;
 use delta_kernel_derive::{IntoStructData, ToSchema, internal_api};
@@ -65,17 +70,35 @@ pub enum DeletionVectorStorageType {
     PersistedUnencodedRelative,
 }
 
+/// Physical file format containing a stored deletion-vector frame.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DvFileFormat {
+    /// Delta DV file with a version byte.
+    Delta,
+    /// Iceberg Puffin file with the four-byte magic header.
+    Puffin,
+}
+
 impl FromStr for DeletionVectorStorageType {
     type Err = KernelError;
 
     fn from_str(s: &str) -> KernelResult<Self> {
+        Self::try_from(s).map_err(KernelError::internal_error)
+    }
+}
+
+/// Parse a wire storage type with a typed unsupported-format error.
+impl TryFrom<&str> for DeletionVectorStorageType {
+    type Error = DvDecodeError;
+
+    fn try_from(s: &str) -> DvDecodeResult<Self> {
         match s {
             "u" => Ok(Self::PersistedRelative),
             "i" => Ok(Self::Inline),
             "p" => Ok(Self::PersistedAbsolute),
             #[cfg(feature = "adaptive-metadata-in-dev")]
             "r" => Ok(Self::PersistedUnencodedRelative),
-            _ => Err(KernelError::internal_error(format!(
+            _ => Err(DvDecodeError::Unsupported(format!(
                 "Unsupported deletion vector format option: {s}"
             ))),
         }
@@ -535,9 +558,22 @@ impl DeletionVectorDescriptor {
         }
     }
 
+    /// Header bytes to fetch from the same object version as [`Self::stored_range`].
+    /// Inline descriptors return `None`. The descriptor does not identify the file format:
+    /// use `Delta` for a Delta DV file and `Puffin` for a known Iceberg Puffin file.
+    /// With the default Delta offset the header and frame are adjacent and can share one read.
+    pub fn stored_header_range(&self, format: DvFileFormat) -> Option<Range<u64>> {
+        (self.storage_type != DeletionVectorStorageType::Inline).then_some(
+            0..match format {
+                DvFileFormat::Delta => 1,
+                DvFileFormat::Puffin => PUFFIN_MAGIC.len() as u64,
+            },
+        )
+    }
+
     /// Resolves the half-open range containing the big-endian size, payload, and checksum.
     /// The frame starts at `offset` (default 1) and occupies `size_in_bytes + 8` bytes.
-    /// Also fetch `0..1` for the Delta file version (or `0..4` for known Puffin files).
+    /// Also fetch the header returned by [`Self::stored_header_range`].
     /// Charge both the header and the frame to [`DvDecodeLimits::max_bytes`]. Adjacent ranges
     /// can share a single fetch. Inline descriptors return `None`.
     ///
@@ -597,11 +633,11 @@ impl DeletionVectorDescriptor {
     pub fn read(&self, storage: Arc<dyn StorageHandler>, parent: &Url) -> Result<RoaringTreemap> {
         let limits = DvDecodeLimits::default();
         let Some((path, range)) = self.stored_range(parent)? else {
-            return decode::decode_inline(self, &limits, &mut || Ok(()), true);
+            return decode::decode_inline(self, &limits, &mut || Ok(()), true).map_err(Into::into);
         };
         let file = storage.read_small_file((path.clone(), None))?;
         let header = if file.starts_with(&PUFFIN_MAGIC) {
-            &file[..4]
+            &file[..PUFFIN_MAGIC.len()]
         } else {
             file.get(..1).unwrap_or_default()
         };
@@ -610,6 +646,7 @@ impl DeletionVectorDescriptor {
         let end = range.end.min(file.len() as u64);
         let frame = &file[range.start.min(end) as usize..end as usize];
         decode::decode_stored(header, frame, self, &limits, &mut || Ok(()), path.as_str())
+            .map_err(Into::into)
     }
 
     /// Materialize the row indexes of the deletion vector as a `Vec<u64>` in which each element

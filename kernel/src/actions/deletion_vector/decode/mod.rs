@@ -5,12 +5,55 @@ use super::{
     ROARING_BITMAP_PORTABLE_MAGIC, create_dv_crc32,
 };
 use crate::utils::require;
-use crate::{DeltaError, Error, KernelError, Result};
+use crate::{DeltaError, Error, KernelError};
+
+/// Resource bound that stopped a deletion-vector decode.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum DvDecodeLimit {
+    /// Stored header and frame bytes, or padded inline binary bytes.
+    Bytes,
+    /// Number of deleted rows.
+    Cardinality,
+    /// Exclusive file-relative row bound.
+    Position,
+}
+
+/// Classifies failures from the engine-free deletion-vector APIs.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum DvDecodeError {
+    /// A caller-supplied resource bound was exceeded.
+    #[error("DV {0:?} limit exceeded")]
+    LimitExceeded(DvDecodeLimit),
+    /// The descriptor or serialized bytes violate the format.
+    #[error(transparent)]
+    Corrupt(Error),
+    /// The storage type, file version, or serialization format is unsupported.
+    #[error("{0}")]
+    Unsupported(String),
+    /// The cooperative check stopped decoding. Carries the caller's original error.
+    #[error(transparent)]
+    Interrupted(Error),
+}
+
+/// Result of decoding caller-supplied deletion-vector bytes.
+pub type DvDecodeResult<T> = std::result::Result<T, DvDecodeError>;
+
+impl From<DvDecodeError> for Error {
+    fn from(error: DvDecodeError) -> Self {
+        match error {
+            DvDecodeError::Corrupt(source) | DvDecodeError::Interrupted(source) => source,
+            other => KernelError::deletion_vector(other).into(),
+        }
+    }
+}
 
 /// Input and output bounds for decoding one deletion vector. Defaults admit all protocol sizes.
 /// Inline decoding allocates the padded payload and a temporary Z85 chunk. Stored decoding
 /// borrows both input slices. Budget separately for the resulting sparse bitmap.
 #[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
 pub struct DvDecodeLimits {
     /// Maximum serialized bytes: file header plus frame for stored, padded binary size for inline.
     pub max_bytes: usize,
@@ -20,32 +63,43 @@ pub struct DvDecodeLimits {
     pub max_position: u64,
 }
 
+impl DvDecodeLimits {
+    /// Sets the serialized byte budget, deleted-row budget, and exclusive row-position bound.
+    pub const fn new(max_bytes: usize, max_cardinality: u64, max_position: u64) -> Self {
+        Self {
+            max_bytes,
+            max_cardinality,
+            max_position,
+        }
+    }
+}
+
 impl Default for DvDecodeLimits {
     fn default() -> Self {
-        Self {
-            max_bytes: usize::MAX,
-            max_cardinality: u64::MAX,
-            max_position: u64::MAX,
-        }
+        Self::new(usize::MAX, u64::MAX, u64::MAX)
     }
 }
 
 #[cfg(test)]
 mod tests;
 
-fn invalid(message: impl ToString) -> Error {
-    KernelError::deletion_vector(message).into()
+fn invalid(message: impl ToString) -> DvDecodeError {
+    DvDecodeError::Corrupt(KernelError::deletion_vector(message).into())
 }
 
 fn descriptor_bounds(
     d: &DeletionVectorDescriptor,
     limits: &DvDecodeLimits,
-) -> Result<(usize, u64)> {
+) -> DvDecodeResult<(usize, u64)> {
     let size = usize::try_from(d.size_in_bytes).map_err(|_| invalid("negative DV size"))?;
     let count = u64::try_from(d.cardinality).map_err(|_| invalid("negative DV cardinality"))?;
     require!(
-        count <= limits.max_cardinality && count <= limits.max_position,
-        invalid("DV cardinality exceeds limits")
+        count <= limits.max_cardinality,
+        DvDecodeError::LimitExceeded(DvDecodeLimit::Cardinality)
+    );
+    require!(
+        count <= limits.max_position,
+        DvDecodeError::LimitExceeded(DvDecodeLimit::Position)
     );
     Ok((size, count))
 }
@@ -54,7 +108,7 @@ fn descriptor_bounds(
 pub fn decode_inline_deletion_vector(
     descriptor: &DeletionVectorDescriptor,
     limits: &DvDecodeLimits,
-) -> Result<RoaringTreemap> {
+) -> DvDecodeResult<RoaringTreemap> {
     decode_inline_deletion_vector_with_check(descriptor, limits, &mut || Ok(()))
 }
 
@@ -62,17 +116,22 @@ pub fn decode_inline_deletion_vector(
 pub fn decode_inline_deletion_vector_with_check(
     descriptor: &DeletionVectorDescriptor,
     limits: &DvDecodeLimits,
-    check: &mut dyn FnMut() -> Result<()>,
-) -> Result<RoaringTreemap> {
-    decode_inline(descriptor, limits, check, false)
+    check: &mut dyn FnMut() -> crate::Result<()>,
+) -> DvDecodeResult<RoaringTreemap> {
+    decode_inline(
+        descriptor,
+        limits,
+        &mut || check().map_err(DvDecodeError::Interrupted),
+        false,
+    )
 }
 
 pub(super) fn decode_inline(
     descriptor: &DeletionVectorDescriptor,
     limits: &DvDecodeLimits,
-    check: &mut dyn FnMut() -> Result<()>,
+    check: &mut dyn FnMut() -> DvDecodeResult<()>,
     allow_legacy_tail: bool,
-) -> Result<RoaringTreemap> {
+) -> DvDecodeResult<RoaringTreemap> {
     check()?;
     require!(
         descriptor.storage_type == DeletionVectorStorageType::Inline && descriptor.offset.is_none(),
@@ -86,7 +145,7 @@ pub(super) fn decode_inline(
     let padded = size.next_multiple_of(4);
     require!(
         padded <= limits.max_bytes,
-        invalid("inline DV exceeds byte limit")
+        DvDecodeError::LimitExceeded(DvDecodeLimit::Bytes)
     );
     let text = descriptor.path_or_inline_dv.as_bytes();
     require!(
@@ -125,7 +184,7 @@ pub fn decode_stored_deletion_vector(
     frame: &[u8],
     descriptor: &DeletionVectorDescriptor,
     limits: &DvDecodeLimits,
-) -> Result<RoaringTreemap> {
+) -> DvDecodeResult<RoaringTreemap> {
     decode_stored_deletion_vector_with_check(header, frame, descriptor, limits, &mut || Ok(()))
 }
 
@@ -135,14 +194,14 @@ pub fn decode_stored_deletion_vector_with_check(
     frame: &[u8],
     descriptor: &DeletionVectorDescriptor,
     limits: &DvDecodeLimits,
-    check: &mut dyn FnMut() -> Result<()>,
-) -> Result<RoaringTreemap> {
+    check: &mut dyn FnMut() -> crate::Result<()>,
+) -> DvDecodeResult<RoaringTreemap> {
     decode_stored(
         header,
         frame,
         descriptor,
         limits,
-        check,
+        &mut || check().map_err(DvDecodeError::Interrupted),
         &descriptor.path_or_inline_dv,
     )
 }
@@ -152,9 +211,9 @@ pub(super) fn decode_stored(
     frame: &[u8],
     descriptor: &DeletionVectorDescriptor,
     limits: &DvDecodeLimits,
-    check: &mut dyn FnMut() -> Result<()>,
+    check: &mut dyn FnMut() -> DvDecodeResult<()>,
     path: &str,
-) -> Result<RoaringTreemap> {
+) -> DvDecodeResult<RoaringTreemap> {
     check()?;
     require!(
         descriptor.storage_type != DeletionVectorStorageType::Inline,
@@ -162,16 +221,21 @@ pub(super) fn decode_stored(
     );
     if header == PUFFIN_MAGIC {
         require!(
-            descriptor.offset.is_some_and(|n| n >= 4),
-            invalid("Puffin deletion vector requires an explicit offset >= 4")
+            descriptor
+                .offset
+                .is_some_and(|n| n >= PUFFIN_MAGIC.len() as i32),
+            invalid(format!(
+                "Puffin deletion vector requires an explicit offset >= {} for {path}",
+                PUFFIN_MAGIC.len()
+            ))
         );
     } else {
+        let [version] = header else {
+            return Err(invalid(format!("Invalid DV header for {path}")));
+        };
         require!(
-            header == [1],
-            invalid(format!(
-                "Invalid version {} for {path}",
-                header.first().copied().unwrap_or(0)
-            ))
+            *version == 1,
+            DvDecodeError::Unsupported(format!("Invalid version {version} for {path}"))
         );
         require!(
             descriptor.offset.unwrap_or(1) >= 1,
@@ -182,7 +246,7 @@ pub(super) fn decode_stored(
     let frame_budget = limits.max_bytes.saturating_sub(header.len());
     require!(
         size + 8 <= frame_budget && frame.len() <= frame_budget,
-        invalid("DV frame exceeds byte limit")
+        DvDecodeError::LimitExceeded(DvDecodeLimit::Bytes)
     );
     let (length, rest) = frame
         .split_first_chunk::<4>()
@@ -190,11 +254,11 @@ pub(super) fn decode_stored(
     let length = u32::from_be_bytes(*length);
     require!(
         length as usize == size,
-        Error::Delta(DeltaError::deletion_vector_size_mismatch(Some(Box::new(
-            KernelError::deletion_vector(format!(
+        DvDecodeError::Corrupt(Error::Delta(DeltaError::deletion_vector_size_mismatch(
+            Some(Box::new(KernelError::deletion_vector(format!(
                 "DV size mismatch for {path}. Log indicates {size}, file says: {length}"
-            ))
-        ))))
+            ))))
+        )))
     );
     require!(
         frame.len() == size + 8,
@@ -214,30 +278,30 @@ pub(super) fn decode_stored(
     let actual = u32::from_be_bytes(*crc);
     require!(
         expected == actual,
-        Error::Delta(DeltaError::deletion_vector_checksum_mismatch(Some(
-            Box::new(KernelError::deletion_vector(format!(
+        DvDecodeError::Corrupt(Error::Delta(DeltaError::deletion_vector_checksum_mismatch(
+            Some(Box::new(KernelError::deletion_vector(format!(
                 "CRC32 checksum mismatch for {path}. Got: {actual}, expected: {expected}"
-            )))
+            ))))
         )))
     );
     decode_bitmap(bitmap, count, limits.max_position, check)
 }
 
-fn portable_payload(payload: &[u8]) -> Result<&[u8]> {
+fn portable_payload(payload: &[u8]) -> DvDecodeResult<&[u8]> {
     let (magic, bitmap) = payload
         .split_first_chunk::<4>()
         .ok_or_else(|| invalid("missing DV magic"))?;
     match u32::from_le_bytes(*magic) {
         ROARING_BITMAP_PORTABLE_MAGIC => Ok(bitmap),
-        ROARING_BITMAP_NATIVE_MAGIC => Err(invalid(
-            "Native serialization is not supported for deletion vectors",
+        ROARING_BITMAP_NATIVE_MAGIC => Err(DvDecodeError::Unsupported(
+            "Native serialization is not supported for deletion vectors".into(),
         )),
         magic => Err(invalid(format!("Invalid magic {magic}"))),
     }
 }
 
 // All lengths here are bounded by the available slice before allocating or iterating.
-fn take<'a>(input: &mut &'a [u8], n: usize) -> Result<&'a [u8]> {
+fn take<'a>(input: &mut &'a [u8], n: usize) -> DvDecodeResult<&'a [u8]> {
     let (head, tail) = input
         .split_at_checked(n)
         .ok_or_else(|| invalid("truncated portable DV bitmap"))?;
@@ -245,7 +309,7 @@ fn take<'a>(input: &mut &'a [u8], n: usize) -> Result<&'a [u8]> {
     Ok(head)
 }
 
-fn word<const N: usize>(input: &mut &[u8]) -> Result<[u8; N]> {
+fn word<const N: usize>(input: &mut &[u8]) -> DvDecodeResult<[u8; N]> {
     let (head, tail) = input
         .split_first_chunk()
         .ok_or_else(|| invalid("truncated portable DV bitmap"))?;
@@ -257,8 +321,8 @@ fn decode_bitmap(
     mut data: &[u8],
     mut remaining: u64,
     max_position: u64,
-    check: &mut dyn FnMut() -> Result<()>,
-) -> Result<RoaringTreemap> {
+    check: &mut dyn FnMut() -> DvDecodeResult<()>,
+) -> DvDecodeResult<RoaringTreemap> {
     let count = u64::from_le_bytes(word(&mut data)?);
     require!(
         count <= data.len() as u64 / 12,
@@ -292,8 +356,8 @@ fn decode_bucket(
     high: u32,
     remaining: &mut u64,
     max_position: u64,
-    check: &mut dyn FnMut() -> Result<()>,
-) -> Result<RoaringBitmap> {
+    check: &mut dyn FnMut() -> DvDecodeResult<()>,
+) -> DvDecodeResult<RoaringBitmap> {
     let start = input.len();
     let cookie = u32::from_le_bytes(word(input)?);
     let (count, runs) = if cookie == 12346 {
@@ -340,10 +404,10 @@ fn decode_bucket(
         }
         let base = u32::from(key) << 16;
         let limit = max_position.saturating_sub((u64::from(high) << 32) | u64::from(base));
-        let in_bounds = |low: u16| -> Result<()> {
+        let in_bounds = |low: u16| -> DvDecodeResult<()> {
             require!(
                 u64::from(low) < limit,
-                invalid("DV row index exceeds position limit")
+                DvDecodeError::LimitExceeded(DvDecodeLimit::Position)
             );
             Ok(())
         };

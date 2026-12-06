@@ -96,7 +96,7 @@ optional = true
 
 # The bare Worker target has no OS entropy source for the kernel's rand/UUID calls.
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
-getrandom = { version = "0.3", features = ["wasm_js"] }
+getrandom = { version = "0.3.4", features = ["wasm_js"] }
 uuid = { version = "1.18.0", features = ["js"] }
 
 [features]
