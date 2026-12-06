@@ -4,7 +4,11 @@
 //! adds kernel `internal-api`, the feature set of Axon's scan coordinator planning types; without
 //! it, kernel builds with no features, as for Axon's scan leaf. It calls the APIs those components
 //! rely on, so `cargo check --target wasm32-unknown-unknown` fails if any of them stops building
-//! for that target. `AXON.md` at the repository root documents the commands.
+//! for that target. The `arrow-leaf` feature adds kernel's Arrow-only pieces in [`arrow_leaf`],
+//! which `tests/arrow_leaf.rs` also runs. `AXON.md` at the repository root documents the commands.
+
+#[cfg(feature = "arrow-leaf")]
+pub mod arrow_leaf;
 
 use delta_kernel::actions::deletion_vector::{DeletionVectorDescriptor, DeletionVectorStorageType};
 use delta_kernel::expressions::{ColumnName, Expression, Scalar};
