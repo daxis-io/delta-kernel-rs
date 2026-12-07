@@ -498,8 +498,12 @@ fn _count_cols(dt: &ArrowDataType) -> usize {
     match dt {
         ArrowDataType::Struct(fields) => fields.iter().map(|f| count_cols(f)).sum(),
         ArrowDataType::Union(fields, _) => fields.iter().map(|(_, f)| count_cols(f)).sum(),
+        // AXON(arrow-only): list views hold their element's leaves like lists; upstream counted
+        // them as one leaf.
         ArrowDataType::List(field)
         | ArrowDataType::LargeList(field)
+        | ArrowDataType::ListView(field)
+        | ArrowDataType::LargeListView(field)
         | ArrowDataType::FixedSizeList(field, _)
         | ArrowDataType::Map(field, _) => count_cols(field),
         ArrowDataType::Dictionary(_, value_field) => _count_cols(value_field.as_ref()),
@@ -538,16 +542,20 @@ fn validate_parquet_variant(field: &ArrowField) -> KernelResult<()> {
 }
 
 /// helper function, does the same as `get_requested_indices` but at an offset. used to recurse into
-/// structs, lists, and maps. `parquet_offset` is how many parquet fields exist before processing
-/// this potentially nested schema. returns the number of parquet fields in `fields` (regardless of
-/// if they are selected or not) and reordering information for the requested fields.
+/// structs, lists, and maps. `first_leaf` is the Parquet leaf index of the first leaf in `fields`.
+/// returns the number of Parquet leaves in `fields` (regardless of if they are selected or not) and
+/// reordering information for the requested fields.
+///
+/// AXON(arrow-only): leaf indices are counted per field with [`count_cols`], so a leafless field
+/// (such as an empty struct) does not shift the indices after it. Upstream derived them from field
+/// positions and counted every field as at least one leaf.
 ///
 /// `matching` resolves the fields of `requested_schema` against `fields`. A `wrapper_level` is the
 /// synthetic single-field schema built for a list element or map key/value, which always matches
 /// by name; struct fields nested below it use `matching` again.
 #[cfg(any(feature = "default-engine-base", feature = "parquet-read-plan"))]
 fn get_indices(
-    start_parquet_offset: usize,
+    first_leaf: usize,
     requested_schema: &Schema,
     fields: &ArrowFields,
     mask_indices: &mut Vec<usize>,
@@ -560,7 +568,7 @@ fn get_indices(
     // be appended after all input-consuming entries (Identity/Nested/Cast) because
     // `reorder_struct_array` uses vec position as the index into the parquet reader output.
     let mut deferred_missing = Vec::new();
-    let mut parquet_offset = start_parquet_offset;
+    let mut next_leaf = first_leaf;
     // for each field, get its position in the parquet (via enumerate), a reference to the arrow
     // field, and info about where it appears in the requested_schema, or None if the field is not
     // requested
@@ -572,8 +580,11 @@ fn get_indices(
         kernel_field_info,
     } in matched_parquet_fields
     {
+        let field_first_leaf = next_leaf;
+        next_leaf += count_cols(field);
         trace!(
-            "Getting indices for field {} with offset {parquet_offset}, with index {parquet_index}",
+            "Getting indices for field {} with first leaf {field_first_leaf}, with index \
+             {parquet_index}",
             field.name()
         );
         if let Some(KernelFieldInfo {
@@ -589,40 +600,35 @@ fn get_indices(
             if requested_type == &DataType::unshredded_variant() {
                 validate_parquet_variant(field)?;
             }
+            // AXON(arrow-only): VARIANT, FILE and user-defined values have a fixed physical layout
+            // whose members carry no requested field IDs, so ID matching reads everything inside
+            // them by name.
+            let nested_matching = match (requested_field.data_type(), matching) {
+                (DataType::Variant(_) | DataType::File(_), ParquetFieldMatching::Id) => {
+                    ParquetFieldMatching::Name
+                }
+                #[cfg(feature = "udt-in-dev")]
+                (DataType::UserDefined(_), ParquetFieldMatching::Id) => ParquetFieldMatching::Name,
+                _ => matching,
+            };
             match field.data_type() {
                 ArrowDataType::Struct(fields) => {
                     if let DataType::Struct(requested_schema)
                     | DataType::Variant(requested_schema)
                     | DataType::File(requested_schema) = requested_type
                     {
-                        // AXON(arrow-only): VARIANT and FILE members have a fixed physical layout
-                        // and carry no requested field IDs, so ID matching reads them by name.
-                        let member_matching = match (requested_type, matching) {
-                            (
-                                DataType::Variant(_) | DataType::File(_),
-                                ParquetFieldMatching::Id,
-                            ) => ParquetFieldMatching::Name,
-                            _ => matching,
-                        };
-                        let first_leaf = parquet_index + parquet_offset;
                         let mask_before = mask_indices.len();
-                        let (parquet_advance, children) = get_indices(
-                            first_leaf,
+                        let (_, children) = get_indices(
+                            field_first_leaf,
                             requested_schema.as_ref(),
                             fields,
                             mask_indices,
-                            member_matching,
+                            nested_matching,
                             false,
                         )?;
-                        // advance the number of parquet fields, but subtract 1 because the
-                        // struct will be counted by the `enumerate` call but doesn't count as
-                        // an actual index. Use saturating_sub to handle empty structs (0 fields).
-                        parquet_offset += parquet_advance.saturating_sub(1);
                         // If no leaf columns were selected (mask unchanged), the parquet
                         // reader will omit this struct entirely. We cannot create a Nested
                         // entry because it would index into a column that doesn't exist.
-                        // The recursive call is still needed for the correct
-                        // `parquet_advance` value.
                         found_fields.insert(requested_field.name());
                         if mask_indices.len() > mask_before {
                             reorder_indices.push(ReorderIndex::nested(index, children));
@@ -630,12 +636,13 @@ fn get_indices(
                             && count_cols(field) > 0
                         {
                             // AXON(arrow-only): the struct is in the file but none of its
-                            // requested children are. Read one of its leaves anyway, so the struct
-                            // keeps the file's validity (and enclosing lists their lengths and
-                            // validity) while every requested child is filled with nulls. The
+                            // requested children are. Read a placeholder from it anyway, so the
+                            // struct keeps the file's validity (and enclosing lists their lengths
+                            // and validity) while every requested child is filled with nulls. The
                             // default engine's `IdOrName` keeps upstream's behavior of treating the
                             // whole struct as missing.
-                            mask_indices.push(first_leaf);
+                            mask_indices
+                                .extend(placeholder_leaves(field.data_type(), field_first_leaf));
                             reorder_indices.push(ReorderIndex::nested(index, children));
                         } else {
                             // The recursive call resolved all children (as nullable/missing
@@ -667,16 +674,14 @@ fn get_indices(
                             )),
                         };
                         let mask_before = mask_indices.len();
-                        let (parquet_advance, mut children) = get_indices(
-                            parquet_index + parquet_offset,
+                        let (_, mut children) = get_indices(
+                            field_first_leaf,
                             &requested_schema,
                             &[list_field.clone()].into(),
                             mask_indices,
-                            matching,
+                            nested_matching,
                             true,
                         )?;
-                        // see comment above in struct match arm
-                        parquet_offset += parquet_advance - 1;
                         found_fields.insert(requested_field.name());
                         if mask_indices.len() <= mask_before {
                             // No leaves selected inside this list. Defer a Missing entry.
@@ -743,19 +748,14 @@ fn get_indices(
                             }
                             let inner_schema = map_type.as_struct_schema(key_name, val_name);
                             let mask_before = mask_indices.len();
-                            let (parquet_advance, mut children) = get_indices(
-                                parquet_index + parquet_offset,
+                            let (_, mut children) = get_indices(
+                                field_first_leaf,
                                 &inner_schema,
                                 inner_fields,
                                 mask_indices,
-                                matching,
+                                nested_matching,
                                 true,
                             )?;
-
-                            // advance the number of parquet fields, but subtract 1 because the
-                            // map will be counted by the `enumerate` call but doesn't count as
-                            // an actual index.
-                            parquet_offset += parquet_advance - 1;
                             found_fields.insert(requested_field.name());
                             if mask_indices.len() <= mask_before {
                                 // No leaves selected inside this map. Defer a Missing entry.
@@ -812,16 +812,12 @@ fn get_indices(
                         }
                     }
                     found_fields.insert(requested_field.name());
-                    mask_indices.push(parquet_offset + parquet_index);
+                    mask_indices.push(field_first_leaf);
                 }
             }
         } else {
-            // We're NOT selecting this field, but we still need to track how many leaf columns we
-            // skipped over
+            // We're NOT selecting this field; `next_leaf` already skips its leaves.
             trace!("Skipping over un-selected field: {}", field.name());
-            // offset by number of inner fields. subtract one, because the enumerate still
-            // counts this logical "parent" field
-            parquet_offset += count_cols(field).saturating_sub(1);
         }
     }
 
@@ -870,10 +866,65 @@ fn get_indices(
             }
         }
     }
-    Ok((
-        parquet_offset + fields.len() - start_parquet_offset,
-        reorder_indices,
-    ))
+    Ok((next_leaf - first_leaf, reorder_indices))
+}
+
+/// The leaves (numbered from `first_leaf`) to read from a struct of type `data_type` that is in the
+/// file but none of whose requested children are. One leaf suffices to decode the struct's
+/// validity. It is the first leaf outside any map, or else every leaf of the first map, because the
+/// Parquet reader cannot decode part of a map's key/value group.
+#[cfg(any(feature = "default-engine-base", feature = "parquet-read-plan"))]
+fn placeholder_leaves(data_type: &ArrowDataType, first_leaf: usize) -> Vec<usize> {
+    fn first_outside_maps(data_type: &ArrowDataType, next_leaf: &mut usize) -> Option<usize> {
+        match data_type {
+            ArrowDataType::Struct(fields) => fields
+                .iter()
+                .find_map(|field| first_outside_maps(field.data_type(), next_leaf)),
+            ArrowDataType::List(field)
+            | ArrowDataType::LargeList(field)
+            | ArrowDataType::ListView(field)
+            | ArrowDataType::LargeListView(field)
+            | ArrowDataType::FixedSizeList(field, _) => {
+                first_outside_maps(field.data_type(), next_leaf)
+            }
+            ArrowDataType::Map(..) => {
+                *next_leaf += _count_cols(data_type);
+                None
+            }
+            _ => {
+                let leaf = *next_leaf;
+                *next_leaf += _count_cols(data_type);
+                Some(leaf)
+            }
+        }
+    }
+    fn first_map(data_type: &ArrowDataType, next_leaf: &mut usize) -> Option<Range<usize>> {
+        match data_type {
+            ArrowDataType::Struct(fields) => fields
+                .iter()
+                .find_map(|field| first_map(field.data_type(), next_leaf)),
+            ArrowDataType::List(field)
+            | ArrowDataType::LargeList(field)
+            | ArrowDataType::ListView(field)
+            | ArrowDataType::LargeListView(field)
+            | ArrowDataType::FixedSizeList(field, _) => first_map(field.data_type(), next_leaf),
+            ArrowDataType::Map(..) => {
+                let start = *next_leaf;
+                *next_leaf += _count_cols(data_type);
+                Some(start..*next_leaf)
+            }
+            _ => {
+                *next_leaf += _count_cols(data_type);
+                None
+            }
+        }
+    }
+    if let Some(leaf) = first_outside_maps(data_type, &mut first_leaf.clone()) {
+        return vec![leaf];
+    }
+    first_map(data_type, &mut first_leaf.clone())
+        .map(Iterator::collect)
+        .unwrap_or_default()
 }
 
 /// Matches each parquet Field in `fields` with a kernel `KernelFieldInfo` representing a
@@ -1047,8 +1098,8 @@ fn match_parquet_fields_strict<'k, 'p>(
 }
 
 /// Fails unless every requested non-metadata struct field, at any depth, carries a
-/// `parquet.field.id` that no other requested field carries. VARIANT and FILE members are exempt:
-/// they are read by name.
+/// `parquet.field.id` that no other requested field carries. The members of VARIANT, FILE and
+/// user-defined values are exempt: they are read by name.
 #[cfg(any(feature = "default-engine-base", feature = "parquet-read-plan"))]
 fn validate_requested_field_ids(schema: &StructType) -> KernelResult<()> {
     fn visit_struct(schema: &StructType, seen: &mut HashSet<i64>) -> KernelResult<()> {
@@ -1070,18 +1121,19 @@ fn validate_requested_field_ids(schema: &StructType) -> KernelResult<()> {
                     "Requested schema has more than one field with Parquet field ID {id}"
                 )));
             }
-            visit_type(field.data_type().physical_type(), seen)?;
+            visit_type(field.data_type(), seen)?;
         }
         Ok(())
     }
     fn visit_type(data_type: &DataType, seen: &mut HashSet<i64>) -> KernelResult<()> {
         match data_type {
             DataType::Struct(schema) => visit_struct(schema, seen),
-            DataType::Array(array) => visit_type(array.element_type.physical_type(), seen),
+            DataType::Array(array) => visit_type(&array.element_type, seen),
             DataType::Map(map) => {
-                visit_type(map.key_type.physical_type(), seen)?;
-                visit_type(map.value_type.physical_type(), seen)
+                visit_type(&map.key_type, seen)?;
+                visit_type(&map.value_type, seen)
             }
+            // Primitives, and VARIANT, FILE and user-defined values, whose members carry no IDs.
             _ => Ok(()),
         }
     }
@@ -1169,8 +1221,27 @@ pub(crate) fn parquet_read_plan_with_matching(
         validate_requested_field_ids(requested_schema)?;
         validate_file_field_ids(file_arrow_schema.fields())?;
     }
+    // AXON(arrow-only): leaf indices come from the Arrow schema; check they describe the Parquet
+    // schema's leaves before building a mask from them, which would otherwise panic.
+    let arrow_leaves: usize = file_arrow_schema
+        .fields()
+        .iter()
+        .map(|field| count_cols(field))
+        .sum();
+    let parquet_leaves = file_parquet_schema.num_columns();
+    if arrow_leaves != parquet_leaves {
+        return Err(KernelError::generic(format!(
+            "The file's Arrow schema has {arrow_leaves} leaf columns, but its Parquet schema has \
+             {parquet_leaves}"
+        )));
+    }
     let (indices, reorder) =
         get_requested_indices_with(requested_schema, file_arrow_schema, matching)?;
+    if let Some(leaf) = indices.iter().find(|&&leaf| leaf >= parquet_leaves) {
+        return Err(KernelError::internal_error(format!(
+            "Read plan selected leaf {leaf}, but the file has {parquet_leaves} leaves"
+        )));
+    }
     let mask = generate_mask(file_parquet_schema, &indices);
     Ok((reorder, mask))
 }
