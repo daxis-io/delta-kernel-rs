@@ -7,9 +7,14 @@
 # Usage: .github/scripts/axon-feature-parity.sh [--self-test] [upstream-ref]
 # The ref defaults to the v0.31.0 tag commit and must be present in the local repository.
 #
-# --self-test is a negative control: it compares only the FFI all-features set after injecting
-# `arrow-only` into the fork's resolved kernel features, so it must report a mismatch and exit
-# non-zero. An exit status of zero means the check cannot see a leaked kernel feature.
+# --self-test is a negative control: it runs only the production "ffi all-features" row below,
+# after injecting `arrow-only` into the fork's resolved kernel features. It must report the
+# mismatch and exit 1. Exit 0 means the check cannot see a leaked kernel feature, for example
+# because that row is marked as building kernel with every feature; exit 3 means the row is
+# missing.
+#
+# Exit status: 0 parity holds, 1 a mismatch was found, 3 the self-test row is missing; any other
+# status is a setup failure.
 set -euo pipefail
 
 self_test=false
@@ -86,7 +91,18 @@ inject_new_kernel_feature() {
 }
 
 if "$self_test"; then
-  feature_sets=("ffi all-features (self-test)|no|-p delta_kernel_ffi --all-features")
+  self_test_row="ffi all-features"
+  selected=()
+  for entry in "${feature_sets[@]}"; do
+    if [[ "${entry%%|*}" == "$self_test_row" ]]; then
+      selected+=("$entry")
+    fi
+  done
+  if [[ "${#selected[@]}" -ne 1 ]]; then
+    echo "self-test: expected one production row named '$self_test_row'" >&2
+    exit 3
+  fi
+  feature_sets=("${selected[@]}")
 fi
 
 failed=0

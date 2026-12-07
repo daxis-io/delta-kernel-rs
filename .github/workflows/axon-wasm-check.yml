@@ -111,10 +111,13 @@ jobs:
           toolchain: stable
       - name: compare resolved features of upstream CI feature sets
         run: .github/scripts/axon-feature-parity.sh
-      # Negative control: the self-test injects a fork-only kernel feature and must be caught.
+      # Negative control: the self-test injects a fork-only kernel feature into the production FFI
+      # row and must report it (exit 1). Any other status fails the job.
       - name: check that the parity check detects a leaked kernel feature
         run: |
-          if .github/scripts/axon-feature-parity.sh --self-test; then
-            echo "The parity self-test did not detect the injected kernel feature" >&2
+          status=0
+          .github/scripts/axon-feature-parity.sh --self-test || status=$?
+          if [ "$status" -ne 1 ]; then
+            echo "The parity self-test exited $status instead of reporting the injected feature" >&2
             exit 1
           fi
