@@ -1,23 +1,24 @@
-//! FFI hooks that enable constructing a CommitClient.
+//! FFI hooks that enable constructing a UpdateTableClient.
 
 use std::sync::Arc;
 
 use delta_kernel::committer::Committer;
-use delta_kernel::engine::default::executor::tokio::{
+use delta_kernel::{KernelResult, KernelResultIterator};
+use delta_kernel_default_engine::DefaultEngine;
+use delta_kernel_default_engine::executor::tokio::{
     TokioBackgroundExecutor, TokioMultiThreadExecutor,
 };
-use delta_kernel::engine::default::DefaultEngine;
-use delta_kernel::DeltaResult;
 use delta_kernel_ffi::handle::Handle;
-use delta_kernel_ffi::{kernel_string_slice, KernelStringSlice, OptionalValue, TryFromStringSlice};
+use delta_kernel_ffi::{KernelStringSlice, OptionalValue, TryFromStringSlice, kernel_string_slice};
 use delta_kernel_ffi_macros::handle_descriptor;
 use delta_kernel_unity_catalog::UCCommitter;
-use tracing::debug;
+use tracing::trace;
 use unity_catalog_delta_client_api::{
-    CommitClient, CommitRequest as ClientCommitRequest, Result as ApiResult,
+    Result as ApiResult, TableIdentifier, UpdateTableClient,
+    UpdateTableRequest as ClientUpdateTableRequest,
 };
 
-use crate::error::{AllocateErrorFn, ExternResult, IntoExternResult as _};
+use crate::error::{ErrorAllocators, ExternResult, IntoExternResult as _};
 use crate::transaction::MutableCommitter;
 use crate::{ExclusiveRustString, NullableCvoid};
 
@@ -36,7 +37,6 @@ pub struct Commit {
 #[repr(C)]
 pub struct CommitRequest {
     pub table_id: KernelStringSlice,
-    pub table_uri: KernelStringSlice,
     pub commit_info: OptionalValue<Commit>,
     pub latest_backfilled_version: OptionalValue<i64>,
     /// json serialized version of the metadata
@@ -46,7 +46,7 @@ pub struct CommitRequest {
 }
 
 /// The callback that will be called when the client wants to commit. Return `None` on success, or
-/// `Some("error description")` if an error occured.
+/// `Some(error)` if an error occurred.
 // Note, it doesn't make sense to return an ExternResult here because that can't hold the string
 // error msg
 pub type CCommit = extern "C" fn(
@@ -64,11 +64,27 @@ pub struct FfiUCCommitClient {
 unsafe impl Send for FfiUCCommitClient {}
 unsafe impl Sync for FfiUCCommitClient {}
 
-impl CommitClient for FfiUCCommitClient {
+impl UpdateTableClient for FfiUCCommitClient {
     /// Commit a new version to the table.
-    async fn commit(&self, request: ClientCommitRequest) -> ApiResult<()> {
-        let table_id = request.table_id;
-        let table_uri = request.table_uri;
+    ///
+    /// `target` is unused: the FFI CommitRequest is addressed by table UUID (from the request's
+    /// AssertTableUuid requirement), not the three-part identifier.
+    async fn update_table(
+        &self,
+        _target: &TableIdentifier,
+        request: ClientUpdateTableRequest,
+    ) -> ApiResult<()> {
+        let table_id = request
+            .table_uuid()
+            .ok_or_else(|| {
+                unity_catalog_delta_client_api::Error::UnsupportedOperation(
+                    "FFI UC commit client requires an assert-table-uuid requirement".to_string(),
+                )
+            })?
+            .to_string();
+
+        let latest_backfilled_version = request.latest_backfilled_version();
+        let add_commit = request.staged_commit().cloned();
 
         // there is a subtle issue here where we need to ensure that the string we use to refer to
         // the commit_info.file_name stays in scope until _after_ the callback returns, so that the
@@ -76,20 +92,19 @@ impl CommitClient for FfiUCCommitClient {
         // request.commit_info.map to build an Option<Commit>. Rather we just use a closure to hold
         // the common code and call it from a scope where the string remains valid until after the
         // closure finishes
-
         let send_request = |commit_info| -> ApiResult<()> {
             let c_commit_request = CommitRequest {
                 table_id: kernel_string_slice!(table_id),
-                table_uri: kernel_string_slice!(table_uri),
                 commit_info,
-                latest_backfilled_version: request.latest_backfilled_version.into(),
+                latest_backfilled_version: latest_backfilled_version.into(),
                 metadata: None.into(),
                 protocol: None.into(),
             };
 
             match (self.commit_callback)(self.context, c_commit_request) {
                 OptionalValue::Some(e) => {
-                    let boxed_str = unsafe { e.into_inner() }; // get the string back into Box<String>
+                    let boxed_str = unsafe { e.into_inner() }; // get the string back into
+                    // Box<String>
                     let s: String = *boxed_str; // move back onto the stack
                     Err(unity_catalog_delta_client_api::Error::Generic(s))
                 }
@@ -97,7 +112,7 @@ impl CommitClient for FfiUCCommitClient {
             }
         };
 
-        if let Some(client_commit_info) = request.commit_info {
+        if let Some(client_commit_info) = add_commit {
             let file_name = client_commit_info.file_name;
             let commit_info = Some(Commit {
                 version: client_commit_info.version,
@@ -126,7 +141,7 @@ pub struct SharedFfiUCCommitClient;
 /// # Safety
 ///
 ///  Caller is responsible for passing a valid pointer for the callback and a valid context pointer
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn get_uc_commit_client(
     context: NullableCvoid,
     commit_callback: CCommit,
@@ -141,27 +156,25 @@ pub unsafe extern "C" fn get_uc_commit_client(
 /// # Safety
 ///
 /// Caller is responsible for passing a valid handle.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn free_uc_commit_client(commit_client: Handle<SharedFfiUCCommitClient>) {
-    debug!("released uc commit client");
-    commit_client.drop_handle();
+    trace!("released uc commit client");
+    unsafe { commit_client.drop_handle() }
 }
 
 // we need our own struct here because we want to override the calls to enter the tokio runtime
 // before calling into the standard committer
-struct FfiUCCommitter<C: CommitClient> {
+struct FfiUCCommitter<C: UpdateTableClient> {
     inner: UCCommitter<C>,
 }
 
-impl<C: CommitClient + 'static> Committer for FfiUCCommitter<C> {
+impl<C: UpdateTableClient + 'static> Committer for FfiUCCommitter<C> {
     fn commit(
         &self,
         engine: &dyn delta_kernel::Engine,
-        actions: Box<
-            dyn Iterator<Item = DeltaResult<delta_kernel::FilteredEngineData>> + Send + '_,
-        >,
+        actions: Box<dyn KernelResultIterator<delta_kernel::FilteredEngineData> + '_>,
         commit_metadata: delta_kernel::committer::CommitMetadata,
-    ) -> DeltaResult<delta_kernel::committer::CommitResponse> {
+    ) -> KernelResult<delta_kernel::committer::CommitResponse> {
         // We hold this guard until the end of the function so we stay in the tokio context until
         // we're done
         let _guard = engine
@@ -175,7 +188,7 @@ impl<C: CommitClient + 'static> Committer for FfiUCCommitter<C> {
                     .map(|e| e.enter())
             })
             .ok_or_else(|| {
-                delta_kernel::Error::generic(
+                delta_kernel::KernelError::generic(
                     "FFIUCCommitter can only be used with the default engine",
                 )
             })?;
@@ -190,7 +203,7 @@ impl<C: CommitClient + 'static> Committer for FfiUCCommitter<C> {
         &self,
         engine: &dyn delta_kernel::Engine,
         publish_metadata: delta_kernel::committer::PublishMetadata,
-    ) -> DeltaResult<()> {
+    ) -> KernelResult<()> {
         self.inner.publish(engine, publish_metadata)
     }
 }
@@ -199,41 +212,61 @@ impl<C: CommitClient + 'static> Committer for FfiUCCommitter<C> {
 ///
 /// # Safety
 ///
+/// `error_allocators` must point to an initialized [`ErrorAllocators`] for this call. Its context
+/// and callbacks must remain valid for every use and support concurrent calls if shared across
+/// threads.
+///
 ///  Caller is responsible for passing a valid pointer to a SharedFfiUCCommitClient, obtained via
-///  calling [`get_uc_commit_client`], a valid KernelStringSlice as the table_id, and a valid error
-///  function pointer.
-#[no_mangle]
+///  calling [`get_uc_commit_client`], valid KernelStringSlices for `table_id`, `catalog`,
+///  `schema`, and `table_name`.
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn get_uc_committer(
     commit_client: Handle<SharedFfiUCCommitClient>,
     table_id: KernelStringSlice,
-    error_fn: AllocateErrorFn,
+    catalog: KernelStringSlice,
+    schema: KernelStringSlice,
+    table_name: KernelStringSlice,
+    error_allocators: *const ErrorAllocators,
 ) -> ExternResult<Handle<MutableCommitter>> {
-    get_uc_committer_impl(commit_client, table_id).into_extern_result(&error_fn)
+    let result = get_uc_committer_impl(commit_client, table_id, catalog, schema, table_name);
+    unsafe { result.into_extern_result(&*error_allocators) }
 }
 
 fn get_uc_committer_impl(
     commit_client: Handle<SharedFfiUCCommitClient>,
     table_id: KernelStringSlice,
-) -> DeltaResult<Handle<MutableCommitter>> {
+    catalog: KernelStringSlice,
+    schema: KernelStringSlice,
+    table_name: KernelStringSlice,
+) -> KernelResult<Handle<MutableCommitter>> {
     let client: Arc<FfiUCCommitClient> = unsafe { commit_client.clone_as_arc() };
     let table_id_str: String = unsafe { TryFromStringSlice::try_from_slice(&table_id) }?;
+    let catalog_str: String = unsafe { TryFromStringSlice::try_from_slice(&catalog) }?;
+    let schema_str: String = unsafe { TryFromStringSlice::try_from_slice(&schema) }?;
+    let table_name_str: String = unsafe { TryFromStringSlice::try_from_slice(&table_name) }?;
     let committer: Box<dyn Committer> = Box::new(FfiUCCommitter {
-        inner: UCCommitter::new(client, table_id_str),
+        inner: UCCommitter::new(
+            client,
+            table_id_str,
+            TableIdentifier::new(catalog_str, schema_str, table_name_str),
+        ),
     });
     Ok(committer.into())
 }
 
-/// Free a committer obtained via get_uc_committer. Warning! Normally the value returned here will
-/// be consumed when creating a transaction via [`crate::transaction::transaction_with_committer`]
-/// and will NOT need to be freed.
+/// Free a committer obtained via [`get_uc_committer`] that was not passed to a consuming API.
+///
+/// `update_table_txn_builder_build_with_committer`,
+/// `create_table_txn_builder_build_with_committer`, and `snapshot_publish_with_committer`
+/// consume the handle. Do not free it afterward.
 ///
 /// # Safety
 ///
 /// Caller is responsible for passing a valid handle obtained via `get_uc_committer`
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn free_uc_committer(commit_client: Handle<MutableCommitter>) {
-    debug!("released uc committer");
-    commit_client.drop_handle();
+    trace!("released uc committer");
+    unsafe { commit_client.drop_handle() }
 }
 
 #[cfg(test)]
@@ -242,15 +275,18 @@ pub(crate) mod tests {
     use std::ptr::NonNull;
     use std::sync::Arc;
 
-    use unity_catalog_delta_client_api::{Commit as ClientCommit, Error as ApiError};
+    use unity_catalog_delta_client_api::{
+        Commit as ClientCommit, DeltaTableRequirement as ApiRequirement,
+        DeltaTableUpdate as ApiUpdate, Error as ApiError,
+    };
 
     use super::*;
-    use crate::ffi_test_utils::{allocate_err, ok_or_panic};
-    use crate::{allocate_kernel_string, kernel_string_slice, OptionalValue};
+    use crate::ffi_test_utils::{TEST_ERROR_ALLOCATORS, ok_or_panic};
+    use crate::{OptionalValue, allocate_kernel_string, kernel_string_slice};
 
     pub(crate) struct TestContext {
         pub(crate) commit_called: bool,
-        pub(crate) last_commit_request: Option<(String, String)>,
+        pub(crate) last_commit_table_id: Option<String>,
         pub(crate) last_staged_filename: Option<String>,
         pub(crate) should_fail_commit: bool,
     }
@@ -258,7 +294,7 @@ pub(crate) mod tests {
     pub(crate) fn get_test_context(should_fail_commit: bool) -> NullableCvoid {
         let context = Box::new(TestContext {
             commit_called: false,
-            last_commit_request: None,
+            last_commit_table_id: None,
             last_staged_filename: None,
             should_fail_commit,
         });
@@ -276,7 +312,7 @@ pub(crate) mod tests {
         context.map(|ptr| unsafe { &mut *(ptr.as_ptr() as *mut TestContext) })
     }
 
-    #[no_mangle]
+    #[unsafe(no_mangle)]
     extern "C" fn test_commit_callback(
         context: NullableCvoid,
         request: CommitRequest,
@@ -286,7 +322,6 @@ pub(crate) mod tests {
         context.commit_called = true;
 
         let table_id = unsafe { String::try_from_slice(&request.table_id).unwrap() };
-        let table_uri = unsafe { String::try_from_slice(&request.table_uri).unwrap() };
 
         if let OptionalValue::Some(commit_info) = request.commit_info {
             let file_name = unsafe {
@@ -294,13 +329,13 @@ pub(crate) mod tests {
             };
             context.last_staged_filename = Some(file_name);
         }
-        context.last_commit_request = Some((table_id.clone(), table_uri.clone()));
+        context.last_commit_table_id = Some(table_id.clone());
         if context.should_fail_commit {
             let error_msg = "Test commit failure";
             let error_str = unsafe {
                 ok_or_panic(allocate_kernel_string(
                     kernel_string_slice!(error_msg),
-                    allocate_err,
+                    &TEST_ERROR_ALLOCATORS,
                 ))
             };
             OptionalValue::Some(error_str)
@@ -325,31 +360,32 @@ pub(crate) mod tests {
 
         let client_arc: Arc<FfiUCCommitClient> = unsafe { client.clone_as_arc() };
 
-        let request = ClientCommitRequest {
-            table_id: "test_table_id".to_string(),
-            table_uri: "s3://bucket/path".to_string(),
-            commit_info: Some(ClientCommit {
-                version: 10,
-                timestamp: 2000000000,
-                file_name: "_staged_commits/00000000000000000010.uuid.json".to_string(),
-                file_size: 1024,
-                file_modification_timestamp: 2000000100,
-            }),
-            latest_backfilled_version: None,
-            metadata: None,
-            protocol: None,
-        };
+        let request = ClientUpdateTableRequest::new(
+            vec![ApiRequirement::AssertTableUuid {
+                uuid: "test_table_id".to_string(),
+            }],
+            vec![ApiUpdate::AddCommit {
+                commit: ClientCommit {
+                    version: 10,
+                    timestamp: 2000000000,
+                    file_name: "_staged_commits/00000000000000000010.uuid.json".to_string(),
+                    file_size: 1024,
+                    file_modification_timestamp: 2000000100,
+                },
+            }],
+        )
+        .unwrap();
 
-        let result: ApiResult<()> = client_arc.commit(request).await;
+        let target = TableIdentifier::new("test_catalog", "test_schema", "test_table");
+        let result: ApiResult<()> = client_arc.update_table(&target, request).await;
 
         assert!(result.is_ok());
 
         let context = recover_test_context(context).unwrap();
 
         assert!(context.commit_called);
-        let (table_id, table_uri) = context.last_commit_request.unwrap();
+        let table_id = context.last_commit_table_id.unwrap();
         assert_eq!(table_id, "test_table_id");
-        assert_eq!(table_uri, "s3://bucket/path");
         assert_eq!(
             context.last_staged_filename.unwrap(),
             "_staged_commits/00000000000000000010.uuid.json"
@@ -366,22 +402,24 @@ pub(crate) mod tests {
 
         let client_arc: Arc<FfiUCCommitClient> = unsafe { client.clone_as_arc() };
 
-        let request = ClientCommitRequest {
-            table_id: "test_table_id".to_string(),
-            table_uri: "s3://bucket/path".to_string(),
-            commit_info: Some(ClientCommit {
-                version: 10,
-                timestamp: 2000000000,
-                file_name: "00000000000000000010.uuid.json".to_string(),
-                file_size: 1024,
-                file_modification_timestamp: 2000000100,
-            }),
-            latest_backfilled_version: None,
-            metadata: None,
-            protocol: None,
-        };
+        let request = ClientUpdateTableRequest::new(
+            vec![ApiRequirement::AssertTableUuid {
+                uuid: "test_table_id".to_string(),
+            }],
+            vec![ApiUpdate::AddCommit {
+                commit: ClientCommit {
+                    version: 10,
+                    timestamp: 2000000000,
+                    file_name: "00000000000000000010.uuid.json".to_string(),
+                    file_size: 1024,
+                    file_modification_timestamp: 2000000100,
+                },
+            }],
+        )
+        .unwrap();
 
-        let result: ApiResult<()> = client_arc.commit(request).await;
+        let target = TableIdentifier::new("test_catalog", "test_schema", "test_table");
+        let result: ApiResult<()> = client_arc.update_table(&target, request).await;
 
         assert!(result.is_err());
 
@@ -403,11 +441,17 @@ pub(crate) mod tests {
         let client = unsafe { get_uc_commit_client(None, test_commit_callback) };
 
         let table_id = "test_table_id";
+        let catalog = "test_catalog";
+        let schema = "test_schema";
+        let table_name = "test_table";
         let committer = unsafe {
             ok_or_panic(get_uc_committer(
                 client.shallow_copy(),
                 kernel_string_slice!(table_id),
-                allocate_err,
+                kernel_string_slice!(catalog),
+                kernel_string_slice!(schema),
+                kernel_string_slice!(table_name),
+                &TEST_ERROR_ALLOCATORS,
             ))
         };
 

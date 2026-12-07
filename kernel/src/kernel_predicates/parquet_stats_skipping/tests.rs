@@ -1,7 +1,9 @@
+use derive_more::Constructor;
+
 use super::*;
-use crate::expressions::{column_expr, Expression as Expr, Predicate as Pred};
-use crate::kernel_predicates::KernelPredicateEvaluator as _;
 use crate::DataType;
+use crate::expressions::{Expression as Expr, Predicate as Pred, col, expr};
+use crate::kernel_predicates::KernelPredicateEvaluator as _;
 
 const TRUE: Option<bool> = Some(true);
 const FALSE: Option<bool> = Some(false);
@@ -38,6 +40,14 @@ impl ParquetStatsProvider for UnimplementedTestFilter {
     fn get_parquet_rowcount_stat(&self) -> Option<i64> {
         unimplemented!()
     }
+}
+
+#[test]
+fn test_cast_stays_unknown_for_parquet_stats() {
+    let filter = UnimplementedTestFilter;
+    let pred = Pred::eq(Expr::cast(col!("x"), DataType::DATE), Scalar::Date(19_723));
+
+    expect_eq!(filter.eval(&pred), NULL, "{pred:#?}");
 }
 
 /// Tests apply_junction and apply_scalar
@@ -94,7 +104,7 @@ fn test_junctions() {
             .iter()
             .map(|val| match val {
                 Some(v) => Pred::literal(*v),
-                None => Pred::null_literal(),
+                None => Pred::NULL,
             })
             .collect();
 
@@ -121,14 +131,12 @@ fn test_junctions() {
     }
 }
 
+#[derive(Constructor)]
 struct MinMaxTestFilter {
     min: Option<Scalar>,
     max: Option<Scalar>,
 }
 impl MinMaxTestFilter {
-    fn new(min: Option<Scalar>, max: Option<Scalar>) -> Self {
-        Self { min, max }
-    }
     fn get_stat_value(stat: &Option<Scalar>, data_type: &DataType) -> Option<Scalar> {
         stat.as_ref()
             .filter(|v| v.data_type() == *data_type)
@@ -161,12 +169,12 @@ fn test_eval_binary_comparisons() {
     const NULL_VAL: Scalar = Scalar::Null(DataType::INTEGER);
 
     let predicates = [
-        Pred::lt(column_expr!("x"), Expr::literal(10)),
-        Pred::le(column_expr!("x"), Expr::literal(10)),
-        Pred::eq(column_expr!("x"), Expr::literal(10)),
-        Pred::ne(column_expr!("x"), Expr::literal(10)),
-        Pred::gt(column_expr!("x"), Expr::literal(10)),
-        Pred::ge(column_expr!("x"), Expr::literal(10)),
+        Pred::from_expr(expr!(col("x") < 10)),
+        Pred::from_expr(expr!(col("x") <= 10)),
+        Pred::from_expr(expr!(col("x") == 10)),
+        Pred::from_expr(expr!(col("x") != 10)),
+        Pred::from_expr(expr!(col("x") > 10)),
+        Pred::from_expr(expr!(col("x") >= 10)),
     ];
 
     let do_test = |min: Scalar, max: Scalar, expected: &[Option<bool>]| {
@@ -196,17 +204,10 @@ fn test_eval_binary_comparisons() {
     do_test(FIVE, FIFTEEN, &[TRUE, TRUE, TRUE, TRUE, TRUE, TRUE]);
 }
 
+#[derive(Constructor)]
 struct NullCountTestFilter {
     nullcount: Option<i64>,
     rowcount: i64,
-}
-impl NullCountTestFilter {
-    fn new(nullcount: Option<i64>, rowcount: i64) -> Self {
-        Self {
-            nullcount,
-            rowcount,
-        }
-    }
 }
 impl ParquetStatsProvider for NullCountTestFilter {
     fn get_parquet_min_stat(&self, _col: &ColumnName, _data_type: &DataType) -> Option<Scalar> {
@@ -229,8 +230,8 @@ impl ParquetStatsProvider for NullCountTestFilter {
 #[test]
 fn test_eval_is_null() {
     let expressions = [
-        Pred::is_null(column_expr!("x")),
-        Pred::is_not_null(column_expr!("x")),
+        Pred::from_expr(expr!(is_null(col("x")))),
+        Pred::from_expr(expr!(is_not_null(col("x")))),
     ];
 
     let do_test = |nullcount: i64, expected: &[Option<bool>]| {

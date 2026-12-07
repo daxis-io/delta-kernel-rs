@@ -3,39 +3,109 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+#[cfg(feature = "declarative-plans")]
+use std::sync::Mutex;
+#[cfg(any(feature = "adaptive-metadata-in-dev", feature = "declarative-plans"))]
+use std::sync::OnceLock;
+use std::time::Instant;
 
 use delta_kernel_derive::internal_api;
-use tracing::{debug, info, instrument, warn};
+use tracing::{debug, error, info, instrument, trace, warn};
 use url::Url;
 
+#[cfg(feature = "declarative-plans")]
+use crate::FileMeta;
 use crate::action_reconciliation::calculate_transaction_expiration_timestamp;
-use crate::actions::set_transaction::{is_set_txn_expired, SetTransactionScanner};
-use crate::actions::{DomainMetadata, INTERNAL_DOMAIN_PREFIX};
+#[cfg(feature = "declarative-plans")]
+use crate::action_reconciliation::checkpoint_info::CheckpointResolveResult;
+#[cfg(feature = "declarative-plans")]
+use crate::action_reconciliation::plan::action_set::ActionSet;
+#[cfg(feature = "declarative-plans")]
+use crate::action_reconciliation::plan::{MetadataPlanner, VERSION};
+use crate::actions::set_transaction::SetTransactionScanner;
+#[cfg(feature = "adaptive-metadata-in-dev")]
+use crate::actions::visitors::SetTransactionMap;
+#[cfg(feature = "declarative-plans")]
+use crate::actions::{ADD_NAME, REMOVE_NAME};
+#[cfg(feature = "adaptive-metadata-in-dev")]
+use crate::actions::{CheckpointAction, LastManifestCommit};
+use crate::actions::{DomainMetadata, INTERNAL_DOMAIN_PREFIX, LOG_DOMAIN_METADATA_SCHEMA};
+#[cfg(feature = "declarative-plans")]
+use crate::checkpoint::CheckpointInfo;
 use crate::checkpoint::{
-    CheckpointSpec, CheckpointWriter, V2CheckpointConfig, DEFAULT_FILE_ACTIONS_PER_SIDECAR_HINT,
+    CheckpointSpec, CheckpointWriter, DEFAULT_FILE_ACTIONS_PER_SIDECAR_HINT,
+    SelectedCheckpointType, V2CheckpointConfig, ensure_standalone_checkpoint_supported,
 };
-use crate::clustering::{parse_clustering_columns, CLUSTERING_DOMAIN_NAME};
+use crate::clustering::{CLUSTERING_DOMAIN_NAME, ClusteringColumnInfo, parse_clustering_columns};
 use crate::committer::{Committer, PublishMetadata};
-#[cfg(any(test, feature = "test-utils"))]
-use crate::crc::Crc;
-use crate::crc::{try_write_crc_file, CrcDelta, FileStats, LazyCrc};
+use crate::crc::{
+    Crc, CrcDelta, DomainMetadataState, FileSizeHistogram, FileStats, SetTransactionState,
+    try_write_crc_file,
+};
 use crate::expressions::ColumnName;
-use crate::log_segment::{DomainMetadataMap, LogSegment};
-use crate::log_segment_files::LogSegmentFiles;
-use crate::metrics::MetricId;
+#[cfg(feature = "declarative-plans")]
+use crate::expressions::lit;
+use crate::incremental_scan::IncrementalScanBuilder;
+use crate::log_replay::ActionsBatch;
+#[cfg(feature = "adaptive-metadata-in-dev")]
+use crate::log_segment::LastManifestCommitResolution;
+use crate::log_segment::{
+    DomainMetadataMap, LogSegment, PmResolution, scan_domain_metadata_actions,
+};
+use crate::metrics::events::{
+    CHECKSUM_WRITE_SPAN, DOMAIN_METADATA_LOADED_SPAN, SET_TRANSACTION_LOADED_SPAN,
+};
+#[cfg(feature = "declarative-plans")]
+use crate::metrics::{CheckpointMetrics, CheckpointSource};
+use crate::metrics::{
+    CheckpointWriteMode, CheckpointWriteOutcome, ChecksumWriteOutcome, ChecksumWriteResolutionMode,
+    MetricId, SnapshotLoadMetricContext, emit_protocol_metadata_load,
+    emit_protocol_metadata_load_failure,
+};
 use crate::path::ParsedLogPath;
+#[cfg(feature = "declarative-plans")]
+use crate::plans::{PlanBuilder, PlanExecutorExt};
+use crate::row_tracking::{ROW_TRACKING_DOMAIN_NAME, parse_row_tracking_high_water_mark};
 use crate::scan::ScanBuilder;
-use crate::schema::SchemaRef;
+#[cfg(feature = "declarative-plans")]
+use crate::scan::StatsOptions;
+use crate::schema::{GeneratedColumn, SchemaRef};
 use crate::table_configuration::{InCommitTimestampEnablement, TableConfiguration};
-use crate::table_features::{physical_to_logical_column_name, ColumnMappingMode, TableFeature};
+use crate::table_features::{Operation, TableFeature, physical_to_logical_column_name_and_type};
+#[cfg(feature = "check-constraints-in-dev")]
+use crate::table_properties::CheckConstraint;
 use crate::table_properties::TableProperties;
-use crate::transaction::builder::alter_table::AlterTableTransactionBuilder;
-use crate::transaction::Transaction;
+use crate::transaction::{UpdateTableOperation, UpdateTableTransactionBuilder};
 use crate::utils::require;
-use crate::{DeltaResult, Engine, Error, LogCompactionWriter, Version};
+use crate::{
+    DeltaError, Engine, Error, KernelError, KernelResult, KernelResultIterator,
+    LogCompactionWriter, Result, Version,
+};
 
+#[cfg(all(test, feature = "adaptive-metadata-in-dev"))]
+mod adaptive_metadata_tests;
 mod builder;
-pub use builder::SnapshotBuilder;
+#[cfg(test)]
+mod cancellation_tests;
+#[cfg(test)]
+mod crc_write_tests;
+mod hint;
+mod incremental;
+mod reader;
+mod snapshot_crc;
+#[cfg(test)]
+mod tracing_tests;
+#[doc(hidden)]
+pub use builder::{FromSnapshot, FromTableRoot};
+pub use builder::{IncrementalReplay, IncrementalSnapshotBuilder, SnapshotBuilder};
+#[allow(unused_imports)]
+#[internal_api]
+pub(crate) use hint::{PublicationWatermark, SnapshotHint, SnapshotHintFreshness};
+pub use reader::SnapshotReader;
+use snapshot_crc::SnapshotCrc;
+
+pub use crate::error::SnapshotHintError;
+pub use crate::log_segment::LogSegmentStats;
 
 /// A shared, thread-safe reference to a [`Snapshot`].
 pub type SnapshotRef = Arc<Snapshot>;
@@ -64,14 +134,51 @@ pub enum CheckpointWriteResult {
 /// throughout time, `Snapshot`s represent a view of a table at a specific point in time; they
 /// have a defined schema (which may change over time for any given table), specific version, and
 /// frozen log segment.
+///
+/// See the [snapshot management guide] for construction and refresh workflows.
+///
+/// [snapshot management guide]: https://docs.delta.io/kernel/rust/reading/time_travel.html
 pub struct Snapshot {
     span: tracing::Span,
     log_segment: LogSegment,
     table_configuration: TableConfiguration,
-    lazy_crc: Arc<LazyCrc>,
+    /// The newest CRC resolved at construction, kept so later queries and CRC writes reuse it
+    /// instead of re-reading from disk. Queried via [`Snapshot::crc_at_version`] (authoritative,
+    /// zero-I/O) or [`Snapshot::base_crc`] (possibly stale). See [`SnapshotCrc`].
+    crc: SnapshotCrc,
+    /// Best-effort "confirmed latest at build time" flag. See [`Snapshot::built_as_latest`].
+    built_as_latest: bool,
+    /// Whether the last applicable incremental build requested ignoring new checkpoints.
+    skipped_new_checkpoints: bool,
+    /// The selected checkpoint's type from a snapshot hint, the checkpoint writer, or the snapshot
+    /// an incremental update advanced. Used only when naming and protocol do not decide it, and
+    /// replaced by discovery once the checkpoint is read.
+    retained_checkpoint_type: Option<SelectedCheckpointType>,
+    /// Complete state for the frozen segment. Shared with scan plans; failed reads are not cached.
+    #[cfg(feature = "declarative-plans")]
+    checkpoint_info: OnceLock<Option<Arc<CheckpointInfo>>>,
+    #[cfg(feature = "declarative-plans")]
+    checkpoint_info_init: Mutex<()>,
+    /// This snapshot's latest AMT `checkpoint` action (see
+    /// [`Snapshot::latest_checkpoint_action`]), filled at build time when P&M replay or the
+    /// committing transaction captured it, else on the first successful lookup (a failed
+    /// lookup is not cached and is retried). `None` means the table has no checkpoint action
+    /// at this version (a classic non-AMT table, or an AMT table that has none yet).
+    ///
+    /// Safe to memoize: the snapshot's `log_segment` is frozen and Delta log files are immutable,
+    /// so the resolved action cannot change for this snapshot. A checkpoint written later belongs
+    /// to a new snapshot's segment, not this one. Behind an [`Arc`] so repeated calls clone
+    /// only the pointer, not the action's inline transaction and domain-metadata vectors.
+    #[cfg(feature = "adaptive-metadata-in-dev")]
+    checkpoint_action: OnceLock<Option<Arc<CheckpointAction>>>,
+    /// This snapshot's `lastManifestCommit`, resolved during build or on first access
+    /// (see [`LastManifestCommitResolution`]). Safe to cache like [`Self::checkpoint_action`].
+    #[cfg(feature = "adaptive-metadata-in-dev")]
+    last_manifest_commit: OnceLock<Option<LastManifestCommit>>,
 }
 
 impl PartialEq for Snapshot {
+    // Content equality excludes build metadata that does not change the table state.
     fn eq(&self, other: &Self) -> bool {
         self.log_segment == other.log_segment
             && self.table_configuration == other.table_configuration
@@ -82,7 +189,7 @@ impl Eq for Snapshot {}
 
 impl Drop for Snapshot {
     fn drop(&mut self) {
-        debug!("Dropping snapshot");
+        trace!("Dropping snapshot");
     }
 }
 
@@ -93,11 +200,33 @@ impl std::fmt::Debug for Snapshot {
             .field("version", &self.version())
             .field("metadata", &self.table_configuration().metadata())
             .field("log_segment", &self.log_segment)
+            .field("skipped_new_checkpoints", &self.skipped_new_checkpoints)
             .finish()
     }
 }
 
+/// Build a [`KernelError::ChecksumWriteUnsupported`] for a resolution root that could not yield a
+/// writable CRC. `reason` completes the sentence "Cannot resolve a CRC to write: ...".
+fn unresolved_crc(reason: &str) -> KernelError {
+    KernelError::ChecksumWriteUnsupported(format!("Cannot resolve a CRC to write: {reason}"))
+}
+
+/// Table configuration, validated [`SnapshotCrc`], and (under AMT) checkpoint-action resolution
+/// produced by the P&M resolution step, ready to build a [`Snapshot`].
+struct PreparedSnapshot {
+    table_configuration: TableConfiguration,
+    crc: SnapshotCrc,
+    #[cfg(feature = "adaptive-metadata-in-dev")]
+    captured_checkpoint_action: Option<Arc<CheckpointAction>>,
+    #[cfg(feature = "adaptive-metadata-in-dev")]
+    last_manifest_commit: LastManifestCommitResolution,
+}
+
 impl Snapshot {
+    // ============================================================================
+    // Construction entry points
+    // ============================================================================
+
     /// Create a new [`SnapshotBuilder`] to build a new [`Snapshot`] for a given table root. If you
     /// instead have an existing [`Snapshot`] you would like to do minimal work to update, consider
     /// using [`Snapshot::builder_from`] instead.
@@ -105,62 +234,110 @@ impl Snapshot {
         SnapshotBuilder::new_for(table_root)
     }
 
-    /// Create a new [`SnapshotBuilder`] to incrementally update a [`Snapshot`] to a more recent
-    /// version.
+    /// Create a new [`IncrementalSnapshotBuilder`] to incrementally update an existing [`Snapshot`]
+    /// to a more recent version.
     ///
-    /// `target_version` is the effective requested version: the time-travel version from
-    /// [`SnapshotBuilder::at_version`] when set, otherwise the `max_catalog_version` from
-    /// [`SnapshotBuilder::with_max_catalog_version`] for catalog-managed tables, otherwise
-    /// unset (defaults to latest).
-    ///
-    /// The log listing performed below is catalog-log-tail aware: any `log_tail` provided to
-    /// the builder is merged with filesystem listings.
-    ///
-    /// Given an existing snapshot and `target_version`, the update proceeds by case:
-    ///
-    /// - **A.** `target_version == existing_version`: return the existing snapshot unchanged.
-    /// - **B.** `target_version < existing_version`: error. The incremental path only moves
-    ///   forward.
-    /// - Otherwise, `target_version` is unset or `target_version > existing_version`. List the log
-    ///   from (existing checkpoint version + 1) onward (or from version 1 if there is no checkpoint
-    ///   yet), and then one of the following applies:
-    ///   - **C.** Listing is empty:
-    ///     - **C.1.** `target_version` is set: error (the target is newer than anything in the
-    ///       log).
-    ///     - **C.2.** `target_version` is unset: return the existing snapshot.
-    ///   - **D.** Listing contains a checkpoint: build a fresh snapshot from that checkpoint (and
-    ///     any commits after it), reusing the existing CRC if its version matches. TODO(#2351):
-    ///     when the new checkpoint is at or below `existing_version`, the existing snapshot already
-    ///     covers its P+M, so a full rebuild is wasted work. PR #2351 splits this into D.1
-    ///     (checkpoint > `existing_version`: rebuild) and D.2 (checkpoint <= `existing_version`:
-    ///     take the incremental path and advance the checkpoint base).
-    ///   - **E.** Listing contains commits but no new checkpoint and no version advance: return the
-    ///     existing snapshot.
-    ///   - **F.** Listing contains new commits (and no new checkpoint): run lightweight P+M replay
-    ///     on the new commits and merge them into the existing log segment.
-    ///
-    /// Each case is marked with `// Case X` in `Snapshot::try_new_from`. The engine is passed
-    /// to [`SnapshotBuilder::build`].
-    pub fn builder_from(existing_snapshot: SnapshotRef) -> SnapshotBuilder {
+    /// If a snapshot hint omitted original commits in favor of compaction commits, building from
+    /// that snapshot returns [`KernelError::OriginalCommitsUnavailable`] unless the same
+    /// version is explicitly requested. This also applies to a refresh without a target
+    /// version, even if the table has not changed. Load a fresh snapshot with
+    /// [`Self::builder_for`] to refresh it.
+    pub fn builder_from(existing_snapshot: SnapshotRef) -> IncrementalSnapshotBuilder {
         SnapshotBuilder::new_from(existing_snapshot)
     }
+
+    /// Creates a reader for metadata getters that may access storage.
+    ///
+    /// Getters run synchronously and may block on I/O. The reader uses the supplied engine's
+    /// normal behavior unless configured with a cancellation token; it does not inherit the
+    /// snapshot builder's token. Creating the reader does not issue I/O.
+    pub fn reader(&self) -> SnapshotReader<'_> {
+        SnapshotReader::new(self)
+    }
+
+    // ============================================================================
+    // Internal constructors
+    // ============================================================================
 
     /// Create a new [`Snapshot`] from a [`LogSegment`] and [`TableConfiguration`].
     #[internal_api]
     #[allow(unused)]
-    pub(crate) fn new(log_segment: LogSegment, table_configuration: TableConfiguration) -> Self {
+    pub(crate) fn new(
+        log_segment: LogSegment,
+        table_configuration: TableConfiguration,
+    ) -> Result<Self> {
         Self::new_with_crc(
             log_segment,
             table_configuration,
-            Arc::new(LazyCrc::new(None)),
+            None,  /* crc */
+            false, /* built_as_latest */
+            false, /* skipped_new_checkpoints */
         )
     }
 
-    /// Internal constructor that accepts an explicit [`LazyCrc`].
+    /// Internal constructor that accepts an explicit pre-resolved CRC.
+    ///
+    /// `built_as_latest` records whether the build confirmed this is the latest version
+    /// (best-effort). See [`Snapshot::built_as_latest`]. `skipped_new_checkpoints` records the last
+    /// applicable incremental build's checkpoint policy.
     pub(crate) fn new_with_crc(
         log_segment: LogSegment,
         table_configuration: TableConfiguration,
-        lazy_crc: Arc<LazyCrc>,
+        crc: Option<Arc<Crc>>,
+        built_as_latest: bool,
+        skipped_new_checkpoints: bool,
+    ) -> Result<Self> {
+        let crc = Self::validate_configuration_and_crc(&log_segment, &table_configuration, crc)?;
+        Ok(Self::new_with_validated_crc(
+            log_segment,
+            table_configuration,
+            crc,
+            built_as_latest,
+            skipped_new_checkpoints,
+            // No replay ran on this path, so the checkpoint action is resolved on demand, as is
+            // `lastManifestCommit` without a CRC at this version.
+            #[cfg(feature = "adaptive-metadata-in-dev")]
+            None,
+            #[cfg(feature = "adaptive-metadata-in-dev")]
+            LastManifestCommitResolution::Unresolved,
+        ))
+    }
+
+    fn validate_configuration_and_crc(
+        log_segment: &LogSegment,
+        table_configuration: &TableConfiguration,
+        crc: Option<Arc<Crc>>,
+    ) -> Result<SnapshotCrc> {
+        table_configuration.ensure_operation_supported(Operation::SnapshotLoad)?;
+        require!(
+            !table_configuration.is_feature_enabled(&TableFeature::AdaptiveMetadataPreview)
+                || log_segment.has_complete_original_commits(),
+            KernelError::unsupported("compaction-only hints for adaptive metadata tables").into()
+        );
+        Ok(SnapshotCrc::try_new(
+            crc,
+            table_configuration.version(),
+            log_segment.checkpoint_version,
+        )?)
+    }
+
+    /// `captured_checkpoint_action` is the latest checkpoint action when the build already has it
+    /// in hand; `None` means not captured, not known absent. A captured action is trusted as is,
+    /// without checking it against `lastManifestCommit`.
+    /// `last_manifest_commit` is how the build resolved `lastManifestCommit` without the CRC. A CRC
+    /// at the snapshot version takes precedence, since it records the value authoritatively,
+    /// including its absence.
+    fn new_with_validated_crc(
+        log_segment: LogSegment,
+        table_configuration: TableConfiguration,
+        crc: SnapshotCrc,
+        built_as_latest: bool,
+        skipped_new_checkpoints: bool,
+        #[cfg(feature = "adaptive-metadata-in-dev")] captured_checkpoint_action: Option<
+            Arc<CheckpointAction>,
+        >,
+        #[cfg(feature = "adaptive-metadata-in-dev")]
+        last_manifest_commit: LastManifestCommitResolution,
     ) -> Self {
         let span = tracing::info_span!(
             parent: tracing::Span::none(),
@@ -169,282 +346,328 @@ impl Snapshot {
             version = table_configuration.version(),
         );
         info!(parent: &span, "Created snapshot");
+        #[cfg(feature = "adaptive-metadata-in-dev")]
+        let last_manifest_commit = match (crc.at_version(), last_manifest_commit) {
+            (Some(crc), _) => OnceLock::from(crc.last_manifest_commit_opt.clone()),
+            (None, LastManifestCommitResolution::Resolved(resolved)) => OnceLock::from(resolved),
+            (None, LastManifestCommitResolution::Unresolved) => OnceLock::new(),
+        };
         Self {
             span,
             log_segment,
             table_configuration,
-            lazy_crc,
-        }
-    }
-
-    /// Create a new [`Snapshot`] instance from an existing [`Snapshot`]. This is useful when you
-    /// already have a [`Snapshot`] lying around and want to do the minimal work to 'update' the
-    /// snapshot to a later version.
-    #[instrument(err, fields(version, operation_id = %operation_id), skip(engine, target_version))]
-    fn try_new_from(
-        existing_snapshot: Arc<Snapshot>,
-        log_tail: Vec<ParsedLogPath>,
-        engine: &dyn Engine,
-        target_version: impl Into<Option<Version>>,
-        operation_id: MetricId,
-    ) -> DeltaResult<Arc<Self>> {
-        let existing_log_segment = &existing_snapshot.log_segment;
-        let existing_snapshot_version = existing_snapshot.version();
-        let requested_version = target_version.into();
-        if let Some(requested_version) = requested_version {
-            tracing::Span::current().record("version", requested_version);
-            // Case A: re-requesting the same version.
-            if requested_version == existing_snapshot_version {
-                return Ok(existing_snapshot.clone());
-            }
-            // Case B: incremental path only moves forward.
-            if requested_version < existing_snapshot_version {
-                return Err(Error::Generic(format!(
-                    "Requested snapshot version {requested_version} is older than snapshot \
-                    hint version {existing_snapshot_version}"
-                )));
-            }
-        } else {
-            tracing::Span::current().record("version", existing_snapshot_version);
-        }
-
-        let log_root = existing_log_segment.log_root.clone();
-        let storage = engine.storage_handler();
-
-        // Start listing just after the previous segment's checkpoint, if any.
-        let listing_start = existing_log_segment.checkpoint_version.unwrap_or(0) + 1;
-
-        // Check for new commits (and CRC)
-        let new_listed_files = LogSegmentFiles::list(
-            storage.as_ref(),
-            &log_root,
-            log_tail,
-            Some(listing_start),
-            requested_version,
-        )?;
-
-        // NB: we need to check both checkpoints and commits since we filter commits at and below
-        // the checkpoint version. Example: if we have a checkpoint + commit at version 1, the log
-        // listing above will only return the checkpoint and not the commit.
-        if new_listed_files.ascending_commit_files().is_empty()
-            && new_listed_files.checkpoint_parts().is_empty()
-        {
-            match requested_version {
-                // Case C.1: caller requested a specific version (necessarily >
-                // existing_snapshot_version since cases A and B were handled above), but
-                // no such commit exists in the log.
-                Some(requested_version) => {
-                    return Err(Error::Generic(format!(
-                        "Requested snapshot version {requested_version} is not available: \
-                         no new commits were found after existing snapshot version \
-                         {existing_snapshot_version}"
-                    )));
-                }
-                // Case C.2: no new commits and no explicit target; latest is existing.
-                None => {
-                    return Ok(existing_snapshot.clone());
-                }
-            }
-        }
-
-        // create a log segment just from existing_checkpoint.version -> new_version
-        // OR could be from 1 -> new_version
-        // Save the latest_commit before moving new_listed_files
-        let new_latest_commit_file = new_listed_files.latest_commit_file().clone();
-        // Note: new_log_segment won't have last_checkpoint_metadata since we're listing without a
-        // hint. If the new segment has a checkpoint, we will return it as is. Otherwise, we
-        // will preserve last_checkpoint_metadata when merging the new log segment with the
-        // old one.
-        let mut new_log_segment =
-            LogSegment::try_new(new_listed_files, log_root.clone(), requested_version, None)?;
-
-        let new_end_version = new_log_segment.end_version;
-        if new_end_version < existing_snapshot_version {
-            // we should never see a new log segment with a version < the existing snapshot
-            // version, that would mean a commit was incorrectly deleted from the log
-            return Err(Error::Generic(format!(
-                "Unexpected state: the newest version in the log {new_end_version} is \
-                 older than the existing snapshot version {existing_snapshot_version}"
-            )));
-        }
-        if new_log_segment.checkpoint_version.is_some() {
-            // Case D: listing contains a checkpoint; build a fresh snapshot from it.
-            // TODO(#2218): consider incremental P&M replay instead of full rebuild.
-            // `resolve_crc` reuses the existing `LazyCrc` when the resolved CRC version
-            // matches, avoiding redundant I/O.
-            let (_, lazy_crc) = Self::resolve_crc(
-                &new_log_segment,
-                existing_log_segment,
-                &existing_snapshot.lazy_crc,
-            );
-            let snapshot = Self::try_new_from_log_segment(
-                existing_snapshot.table_root().clone(),
-                new_log_segment,
-                engine,
-                operation_id,
-                Some(lazy_crc),
-            );
-            return Ok(Arc::new(snapshot?));
-        }
-
-        // Case E: no new checkpoint, version did not advance; return existing.
-        if new_end_version == existing_snapshot_version {
-            return Ok(existing_snapshot.clone());
-        }
-
-        // Case F: new commits, no new checkpoint; lightweight P+M replay + merge.
-        // First we remove the 'overlap' in commits, example:
-        //
-        //    existing logsegment checkpoint1-commit1-commit2-commit3
-        // 1. new logsegment                  commit1-commit2-commit3
-        // 2. new logsegment                  commit1-commit2-commit3-commit4
-        // 3. new logsegment                          checkpoint2+commit2-commit3-commit4
-        //
-        // retain does
-        // 1. new logsegment             [empty] -> caught above
-        // 2. new logsegment             [commit4]
-        // 3. new logsegment             [checkpoint2-commit3] -> caught above
-        new_log_segment
-            .listed
-            .ascending_commit_files
-            .retain(|log_path| existing_snapshot_version < log_path.version);
-        // Deduplicate compaction files the same way: the new listing re-lists from
-        // checkpoint_version, so it includes compaction files already in the existing segment.
-        // Note: This removes all _new_ compaction files that start at or before
-        // `existing_snapshot_version`, which may drop useful compaction files that span
-        // across the old/new boundary (e.g. a new compaction(1, 3) when
-        // existing_snapshot_version=2). This is conservative but safe.
-        new_log_segment
-            .listed
-            .ascending_compaction_files
-            .retain(|log_path| existing_snapshot_version < log_path.version);
-
-        // we have new commits and no new checkpoint: we replay new commits for P+M and then
-        // create a new snapshot by combining LogSegments and building a new TableConfiguration
-        let (crc_file, lazy_crc) = Self::resolve_crc(
-            &new_log_segment,
-            existing_log_segment,
-            &existing_snapshot.lazy_crc,
-        );
-
-        let (new_metadata, new_protocol) =
-            new_log_segment.read_protocol_metadata_opt(engine, &lazy_crc)?;
-        let table_configuration = TableConfiguration::try_new_from(
-            existing_snapshot.table_configuration(),
-            new_metadata,
-            new_protocol,
-            new_log_segment.end_version,
-        )?;
-
-        // NB: we must add the new log segment to the existing snapshot's log segment
-        let mut ascending_commit_files = existing_log_segment.listed.ascending_commit_files.clone();
-        ascending_commit_files.extend(new_log_segment.listed.ascending_commit_files);
-        let mut ascending_compaction_files = existing_log_segment
-            .listed
-            .ascending_compaction_files
-            .clone();
-        ascending_compaction_files.extend(new_log_segment.listed.ascending_compaction_files);
-
-        let combined_log_segment = LogSegment::try_new(
-            LogSegmentFiles {
-                ascending_commit_files,
-                ascending_compaction_files,
-                // We pass in just the existing checkpoint parts since by the time we reach
-                // this line, we know there are no checkpoints in the new log segment.
-                checkpoint_parts: existing_log_segment.listed.checkpoint_parts.clone(),
-                latest_crc_file: crc_file,
-                // In Case F there are new commits (new_end_version > existing_snapshot_version
-                // with no new checkpoint), so the new listing's `latest_commit_file` is always
-                // `Some(commit @ new_end_version)` and matches the combined snapshot version.
-                latest_commit_file: new_latest_commit_file,
-                max_published_version: new_log_segment
-                    .listed
-                    .max_published_version
-                    .max(existing_log_segment.listed.max_published_version),
+            crc,
+            built_as_latest,
+            skipped_new_checkpoints,
+            retained_checkpoint_type: None,
+            #[cfg(feature = "declarative-plans")]
+            checkpoint_info: OnceLock::new(),
+            #[cfg(feature = "declarative-plans")]
+            checkpoint_info_init: Mutex::new(()),
+            #[cfg(feature = "adaptive-metadata-in-dev")]
+            checkpoint_action: match captured_checkpoint_action {
+                Some(action) => OnceLock::from(Some(action)),
+                None => OnceLock::new(),
             },
-            log_root,
-            requested_version,
-            // Preserve `_last_checkpoint` hint from existing segment
-            existing_log_segment.last_checkpoint_hint_summary(),
-        )?;
-
-        tracing::Span::current().record("version", table_configuration.version());
-        Ok(Arc::new(Snapshot::new_with_crc(
-            combined_log_segment,
-            table_configuration,
-            lazy_crc,
-        )))
+            #[cfg(feature = "adaptive-metadata-in-dev")]
+            last_manifest_commit,
+        }
     }
 
-    /// Determine the CRC file and LazyCrc for an incremental snapshot update.
-    ///
-    /// Prefers the new segment's CRC file; falls back to the existing segment's CRC if and
-    /// only if its version is >= the new segment's checkpoint version. If the resolved CRC
-    /// version matches the existing snapshot's LazyCrc version, reuses it to avoid redundant
-    /// I/O (it may already be loaded in memory).
-    ///
-    /// The filter preserves the [`LogSegmentFiles`] invariant `crc.version >=
-    /// checkpoint.version`. Without it, a stale inherited CRC could silently produce wrong
-    /// P&M via [`LogSegment::read_protocol_metadata_opt`]'s Case 2(b) fallback (see test
-    /// `test_incremental_snapshot_drops_stale_crc_preserves_correct_metadata`).
-    fn resolve_crc(
-        new_log_segment: &LogSegment,
-        existing_log_segment: &LogSegment,
-        existing_lazy_crc: &Arc<LazyCrc>,
-    ) -> (Option<ParsedLogPath>, Arc<LazyCrc>) {
-        let new_crc_file = new_log_segment.listed.latest_crc_file.clone();
-        let crc_satisfies_new_ckpt = |crc: &ParsedLogPath| {
-            new_log_segment
-                .checkpoint_version
-                .is_none_or(|ckpt_v| crc.version >= ckpt_v)
-        };
-        let existing_crc_file = existing_log_segment
-            .listed
-            .latest_crc_file
-            .clone()
-            .filter(crc_satisfies_new_ckpt);
-        let crc_file = new_crc_file.or(existing_crc_file);
-        let crc_version = crc_file.as_ref().map(|f| f.version);
-        let lazy_crc = if crc_version == existing_lazy_crc.crc_version() {
-            existing_lazy_crc.clone()
-        } else {
-            Arc::new(LazyCrc::new(crc_file.clone()))
-        };
-        (crc_file, lazy_crc)
+    /// Returns only completed metadata, without waiting for or starting checkpoint discovery.
+    #[cfg(feature = "declarative-plans")]
+    pub(crate) fn cached_checkpoint_info(&self) -> Option<&Option<Arc<CheckpointInfo>>> {
+        self.checkpoint_info.get()
     }
 
-    /// Create a new [`Snapshot`] instance.
+    /// Resolve checkpoint state once, without caching failures or holding an engine reference.
+    #[cfg(feature = "declarative-plans")]
+    pub(crate) fn checkpoint_info(
+        &self,
+        engine: &dyn Engine,
+    ) -> KernelResult<Option<Arc<CheckpointInfo>>> {
+        self.checkpoint_info_with_metrics(engine)
+            .map(|resolved| resolved.result)
+            .transpose()
+    }
+
+    /// Resolve checkpoint state and retain metrics, including work performed before an error.
+    #[cfg(feature = "declarative-plans")]
+    pub(crate) fn checkpoint_info_with_metrics(
+        &self,
+        engine: &dyn Engine,
+    ) -> Option<CheckpointResolveResult> {
+        let start = Instant::now();
+        let mut resolved = self.checkpoint_info_inner(engine)?;
+        resolved.metrics.info = resolved.result.as_ref().ok().cloned();
+        resolved.metrics.duration_ns =
+            u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        Some(resolved)
+    }
+
+    #[cfg(feature = "declarative-plans")]
+    fn checkpoint_info_inner(&self, engine: &dyn Engine) -> Option<CheckpointResolveResult> {
+        let Some(version) = self.log_segment.checkpoint_version else {
+            let _ = self.checkpoint_info.set(None);
+            return None;
+        };
+        let mut metrics = CheckpointMetrics {
+            version,
+            ..Default::default()
+        };
+        if let Some(Some(cached)) = self.checkpoint_info.get() {
+            metrics.source = Some(CheckpointSource::SnapshotCache);
+            return Some(CheckpointResolveResult {
+                result: Ok(cached.clone()),
+                metrics,
+            });
+        }
+        // Fallible OnceLock initialization is unstable on our MSRV. Serialize discovery so
+        // concurrent callers share one result while errors leave initialization retryable.
+        let _guard = self
+            .checkpoint_info_init
+            .lock()
+            // A panicking initializer cannot publish partial state, so retry after poisoning.
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(Some(cached)) = self.checkpoint_info.get() {
+            metrics.source = Some(CheckpointSource::SnapshotCache);
+            return Some(CheckpointResolveResult {
+                result: Ok(cached.clone()),
+                metrics,
+            });
+        }
+        let resolved = match engine.require_plan_executor() {
+            Ok(executor) => CheckpointInfo::resolve(executor.as_ref(), self.log_segment())?,
+            Err(error) => CheckpointResolveResult {
+                result: Err(error),
+                metrics,
+            },
+        };
+        // Publish selected-checkpoint metadata only after every fallible operation succeeds.
+        if let Ok(info) = &resolved.result {
+            let _ = self.checkpoint_info.set(Some(info.clone()));
+        }
+        Some(resolved)
+    }
+
+    /// The latest AMT `checkpoint` action this snapshot covers, or `None` when the table has no
+    /// checkpoint action at this version (a classic non-AMT table, or an AMT table that has none
+    /// yet). Served from memory when the build captured it; otherwise read from the manifest
+    /// commit that [`Self::last_manifest_commit`] names, so the log is never scanned.
     ///
-    /// When `inherited_lazy_crc` is `Some`, reuses it (e.g. carried forward from a previous
-    /// snapshot whose CRC version matches `log_segment.listed.latest_crc_file`'s version);
-    /// otherwise creates a fresh [`LazyCrc`] from the log segment's CRC file.
-    #[instrument(err, fields(version, operation_id = %operation_id), skip(engine))]
+    /// # Errors
+    /// Returns an error if `lastManifestCommit` or the manifest commit cannot be read, or if the
+    /// pointer and the log disagree. On an AMT-enabled snapshot, the pointer comes only from the
+    /// CRC or the `commitInfo` at this version, so a snapshot with neither (a classic checkpoint
+    /// without its commit) yields [`KernelError::MissingVersion`].
+    #[cfg(feature = "adaptive-metadata-in-dev")]
+    pub(crate) fn latest_checkpoint_action(
+        &self,
+        engine: &dyn Engine,
+    ) -> KernelResult<Option<Arc<CheckpointAction>>> {
+        if !self.has_adaptive_metadata() {
+            return Ok(None);
+        }
+        if let Some(cached) = self.checkpoint_action.get() {
+            return Ok(cached.clone());
+        }
+        let found = match self.last_manifest_commit(engine)? {
+            Some(pointer) => Some(Arc::new(
+                self.log_segment
+                    .read_last_checkpoint_action_from_pointer(engine, &pointer)?,
+            )),
+            None => None,
+        };
+        // A concurrent caller may win the race to fill the cell; both read the same commit.
+        let _ = self.checkpoint_action.set(found.clone());
+        Ok(found)
+    }
+
+    /// Reads this snapshot's log with `schema`, newest first, for log replay. For a table with an
+    /// AMT `checkpoint` action (see [`Self::latest_checkpoint_action`]), that action stands in for
+    /// the checkpoint and the commits at or below its version.
+    pub(crate) fn read_log_actions(
+        &self,
+        engine: &dyn Engine,
+        schema: SchemaRef,
+    ) -> KernelResult<Box<dyn KernelResultIterator<ActionsBatch>>> {
+        #[cfg(feature = "adaptive-metadata-in-dev")]
+        if let Some(checkpoint) = self.latest_checkpoint_action(engine)? {
+            let result = self.log_segment.read_actions_with_checkpoint_action(
+                engine,
+                &checkpoint,
+                self.table_root(),
+                schema.clone(),
+                schema,
+                None,
+                None,
+            )?;
+            return Ok(result.actions);
+        }
+        Ok(Box::new(self.log_segment.read_actions(engine, schema)?))
+    }
+
+    /// Create a new [`Snapshot`] from a freshly-listed [`LogSegment`]. Takes Protocol and Metadata
+    /// from the latest on-disk CRC, advanced to the segment's end version when `incremental_replay`
+    /// permits, or used to root Protocol and Metadata log replay otherwise. Falls back to full log
+    /// replay when no CRC is present.
     fn try_new_from_log_segment(
         location: Url,
         log_segment: LogSegment,
         engine: &dyn Engine,
-        operation_id: MetricId,
-        inherited_lazy_crc: Option<Arc<LazyCrc>>,
-    ) -> DeltaResult<Self> {
-        // Reuse the inherited LazyCrc when provided (avoids redundant disk I/O if the CRC
-        // file is the same one the previous snapshot already loaded).
-        let lazy_crc = inherited_lazy_crc
-            .unwrap_or_else(|| Arc::new(LazyCrc::new(log_segment.listed.latest_crc_file.clone())));
+        metric_context: SnapshotLoadMetricContext,
+        incremental_replay: IncrementalReplay,
+        built_as_latest: bool,
+    ) -> Result<Self> {
+        let PreparedSnapshot {
+            table_configuration,
+            crc,
+            #[cfg(feature = "adaptive-metadata-in-dev")]
+            captured_checkpoint_action,
+            #[cfg(feature = "adaptive-metadata-in-dev")]
+            last_manifest_commit,
+        } = Self::prepare_new_from_log_segment(
+            &location,
+            &log_segment,
+            engine,
+            &metric_context,
+            incremental_replay,
+            built_as_latest,
+        )?;
 
-        // Read protocol and metadata (may use CRC if available)
-        let (metadata, protocol) =
-            log_segment.read_protocol_metadata(engine, &lazy_crc, operation_id)?;
-
-        let table_configuration =
-            TableConfiguration::try_new(metadata, protocol, location, log_segment.end_version)?;
-
-        tracing::Span::current().record("version", table_configuration.version());
-
-        Ok(Self::new_with_crc(
+        Ok(Self::new_with_validated_crc(
             log_segment,
             table_configuration,
-            lazy_crc,
+            crc,
+            built_as_latest,
+            false, /* skipped_new_checkpoints */
+            #[cfg(feature = "adaptive-metadata-in-dev")]
+            captured_checkpoint_action,
+            #[cfg(feature = "adaptive-metadata-in-dev")]
+            last_manifest_commit,
         ))
+    }
+
+    #[instrument(name = "try_new_from_log_segment", skip_all, fields(path = %location, enable_call_frame, version = log_segment.end_version, operation_id = %metric_context.operation_id, correlation_id = metric_context.correlation_id.as_deref().unwrap_or(""), incremental_replay = ?incremental_replay, built_as_latest = built_as_latest))]
+    fn prepare_new_from_log_segment(
+        location: &Url,
+        log_segment: &LogSegment,
+        engine: &dyn Engine,
+        metric_context: &SnapshotLoadMetricContext,
+        incremental_replay: IncrementalReplay,
+        built_as_latest: bool,
+    ) -> Result<PreparedSnapshot> {
+        Self::resolve_table_configuration_and_crc(
+            location,
+            log_segment,
+            engine,
+            metric_context,
+            incremental_replay,
+        )
+        .inspect_err(|error| {
+            error!(
+                %error,
+                ?location,
+                ?log_segment,
+                ?metric_context,
+                ?incremental_replay,
+                built_as_latest,
+                "failed to construct snapshot from log segment"
+            );
+        })
+    }
+
+    fn resolve_table_configuration_and_crc(
+        location: &Url,
+        log_segment: &LogSegment,
+        engine: &dyn Engine,
+        metric_context: &SnapshotLoadMetricContext,
+        incremental_replay: IncrementalReplay,
+    ) -> Result<PreparedSnapshot> {
+        let pm_start = std::time::Instant::now();
+
+        // Step 1: read the latest on-disk CRC and, if usable, advance it to the end version
+        //         (or use it as-is when already there) per `incremental_replay`.
+        let base_crc = log_segment
+            .read_latest_crc(engine, metric_context)
+            .inspect_err(|_| {
+                emit_protocol_metadata_load_failure(metric_context, pm_start.elapsed())
+            })?;
+        let crc_at_version = log_segment
+            .try_build_crc_within_budget(engine, base_crc.as_ref(), incremental_replay)
+            .inspect_err(|_| {
+                emit_protocol_metadata_load_failure(metric_context, pm_start.elapsed())
+            })?;
+
+        // Step 2: P&M from that CRC, else log replay rooted at the base CRC, checkpoint, or
+        //         first commit. The replay reports its own source (seeded vs full) and, under AMT,
+        //         how it resolved the latest checkpoint action.
+        let PmResolution {
+            metadata,
+            protocol,
+            source,
+            #[cfg(feature = "adaptive-metadata-in-dev")]
+            captured_checkpoint_action,
+            #[cfg(feature = "adaptive-metadata-in-dev")]
+            last_manifest_commit,
+        } = match &crc_at_version {
+            Some((crc, crc_source)) => PmResolution::from_crc(crc, *crc_source),
+            None => log_segment
+                .read_protocol_metadata_opt(engine, base_crc.as_ref())
+                .map_err(|error| {
+                    match (error.without_backtrace(), log_segment.checkpoint_version) {
+                        (KernelError::FileNotFound(_), Some(checkpoint)) => {
+                            Error::Delta(DeltaError::log_file_not_found(
+                                log_segment.end_version,
+                                checkpoint,
+                                &log_segment.log_root,
+                                Some(Box::new(error)),
+                            ))
+                        }
+                        _ => Error::Kernel(error),
+                    }
+                })
+                .inspect_err(|_| {
+                    emit_protocol_metadata_load_failure(metric_context, pm_start.elapsed())
+                })?,
+        };
+
+        // Fresh snapshot creation requires both Protocol and Metadata to be present.
+        let fail = |e| {
+            emit_protocol_metadata_load_failure(metric_context, pm_start.elapsed());
+            Err(Error::Kernel(e))
+        };
+        let (metadata, protocol) = match (metadata, protocol) {
+            (Some(metadata), Some(protocol)) => (metadata, protocol),
+            (None, Some(_)) => return fail(KernelError::MissingMetadata),
+            (Some(_), None) => return fail(KernelError::MissingProtocol),
+            (None, None) => return fail(KernelError::MissingMetadataAndProtocol),
+        };
+        emit_protocol_metadata_load(metric_context, source, pm_start.elapsed());
+        debug!(
+            ?source,
+            base_crc_version = ?base_crc.as_ref().map(|crc| crc.version),
+            crc_at_target = crc_at_version.is_some(),
+            "Resolved snapshot protocol and metadata"
+        );
+
+        let table_configuration = TableConfiguration::try_new(
+            metadata,
+            protocol,
+            location.clone(),
+            log_segment.end_version,
+        )?;
+
+        let crc = crc_at_version.map(|(crc, _)| crc).or(base_crc);
+        let crc = Self::validate_configuration_and_crc(log_segment, &table_configuration, crc)?;
+        Ok(PreparedSnapshot {
+            table_configuration,
+            crc,
+            #[cfg(feature = "adaptive-metadata-in-dev")]
+            captured_checkpoint_action,
+            #[cfg(feature = "adaptive-metadata-in-dev")]
+            last_manifest_commit,
+        })
     }
 
     /// Creates a new [`Snapshot`] representing the table state immediately after a commit.
@@ -453,32 +676,37 @@ impl Snapshot {
     /// producing a post-commit snapshot without a full log replay from storage.
     ///
     /// The `crc_delta` captures the CRC-relevant changes from the committed transaction
-    /// (file stats, domain metadata, ICT, etc.). If this snapshot had a loaded CRC at its
-    /// version, the delta is applied to produce a precomputed in-memory CRC for the new
-    /// version -- this avoids re-reading metadata from storage. If no CRC was available, the
-    /// existing lazy CRC is carried forward unchanged. CREATE TABLE handles CRC construction
-    /// separately in `Transaction::into_committed`.
+    /// (file stats, domain metadata, ICT, etc.). If this snapshot had a CRC at its version,
+    /// the delta is applied to produce a precomputed in-memory CRC for the new version,
+    /// avoiding re-reading metadata from storage. A stale base is carried forward unchanged;
+    /// no CRC stays no CRC. CREATE TABLE handles CRC construction separately in
+    /// `Transaction::into_committed`.
+    ///
+    /// `checkpoint_action` is the `checkpoint` action the commit wrote, if any; it becomes the
+    /// post-commit snapshot's latest checkpoint action. Without one, the latest action is unchanged
+    /// and this snapshot's resolved action, if any, carries forward.
     pub(crate) fn new_post_commit(
         &self,
         commit: ParsedLogPath,
         crc_delta: CrcDelta,
-    ) -> DeltaResult<Self> {
+        #[cfg(feature = "adaptive-metadata-in-dev")] checkpoint_action: Option<CheckpointAction>,
+    ) -> Result<Self> {
         require!(
             commit.is_commit(),
-            Error::internal_error(format!(
+            Error::Kernel(KernelError::internal_error(format!(
                 "Cannot create post-commit Snapshot. Log file is not a commit file. \
                 Path: {}, Type: {:?}.",
                 commit.location.location, commit.file_type
-            ))
+            )))
         );
         let read_version = self.version();
         let new_version = commit.version;
         require!(
             new_version == read_version.wrapping_add(1),
-            Error::internal_error(format!(
+            Error::Kernel(KernelError::internal_error(format!(
                 "Cannot create post-commit Snapshot. Log file version ({new_version}) does not \
                 equal Snapshot version ({read_version}) + 1."
-            ))
+            )))
         );
 
         let new_table_configuration = TableConfiguration::new_post_commit(
@@ -490,212 +718,149 @@ impl Snapshot {
 
         let new_log_segment = self.log_segment.new_with_commit_appended(commit)?;
 
-        let new_lazy_crc = self.compute_post_commit_crc(new_version, crc_delta);
+        // The transaction wrote this value into the new commit's commitInfo.
+        #[cfg(feature = "adaptive-metadata-in-dev")]
+        let last_manifest_commit =
+            LastManifestCommitResolution::Resolved(crc_delta.last_manifest_commit.clone());
 
-        Ok(Snapshot::new_with_crc(
+        // `crc_delta` covers what the transaction committed, so it advances an at-version CRC;
+        // a stale base is carried forward unadvanced.
+        let new_crc = match self.crc_at_version() {
+            Some(base) => Some(Arc::new(
+                base.as_ref().clone().apply(crc_delta, new_version),
+            )),
+            None => self.base_crc().cloned(),
+        };
+
+        let new_crc = Self::validate_configuration_and_crc(
+            &new_log_segment,
+            &new_table_configuration,
+            new_crc,
+        )?;
+        debug!(
+            parent: &self.span,
+            from_version = read_version,
+            to_version = new_version,
+            crc_version = ?new_crc.base().map(|crc| crc.version),
+            "Constructed post-commit snapshot state"
+        );
+        // A successful commit means the post-commit snapshot is the latest version.
+        Ok(Self::new_with_validated_crc(
             new_log_segment,
             new_table_configuration,
-            new_lazy_crc,
+            new_crc,
+            true, /* built_as_latest */
+            self.skipped_new_checkpoints,
+            #[cfg(feature = "adaptive-metadata-in-dev")]
+            checkpoint_action
+                .map(Arc::new)
+                .or_else(|| self.checkpoint_action.get().cloned().flatten()),
+            #[cfg(feature = "adaptive-metadata-in-dev")]
+            last_manifest_commit,
         ))
     }
 
-    /// Compute the lazy CRC for a post-commit snapshot by applying a [`CrcDelta`].
-    ///
-    /// Applies the `crc_delta` to the current CRC if loaded, otherwise carries forward the
-    /// existing lazy CRC. Not used by CREATE TABLE, which builds its CRC from scratch via
-    /// `CrcDelta::into_crc_for_version_zero` in `Transaction::into_committed`.
-    fn compute_post_commit_crc(&self, new_version: Version, crc_delta: CrcDelta) -> Arc<LazyCrc> {
-        let crc = self
-            .lazy_crc
-            .get_if_loaded_at_version(self.version())
-            .map(|base| {
-                let mut crc = base.as_ref().clone();
-                crc.apply(crc_delta);
-                crc
-            });
+    // ============================================================================
+    // Field accessors and state queries
+    // ============================================================================
 
-        match crc {
-            Some(c) => Arc::new(LazyCrc::new_precomputed(c, new_version)),
-            None => self.lazy_crc.clone(),
-        }
-    }
-
-    /// Creates a [`CheckpointWriter`] for generating a checkpoint from this snapshot.
+    /// Returns statistics for this snapshot's original commit files without I/O.
     ///
-    /// See the [`crate::checkpoint`] module documentation for more details on checkpoint types
-    /// and the overall checkpoint process.
-    pub fn create_checkpoint_writer(self: Arc<Self>) -> DeltaResult<CheckpointWriter> {
-        CheckpointWriter::try_new(self)
-    }
-
-    /// Performs a complete checkpoint of this snapshot using the provided engine.
-    ///
-    /// If a checkpoint already exists at this version, returns
-    /// [`CheckpointWriteResult::AlreadyExists`] with the original snapshot unchanged.
-    /// Otherwise, writes a checkpoint parquet file and the `_last_checkpoint` file and returns
-    /// [`CheckpointWriteResult::Written`] with an updated [`SnapshotRef`] whose log segment
-    /// reflects the new checkpoint. Commits and compaction files subsumed by the checkpoint are
-    /// dropped from the returned snapshot.
-    ///
-    /// # Parameters
-    /// - `engine`: Engine for data processing and I/O
-    /// - `spec`: Checkpoint format specification. `None` uses the default checkpoint settings
-    ///   (auto-detecting V1/V2 from table features). For V2 checkpoints, the default is to not
-    ///   write sidecar files.
+    /// Returns zero counts and bytes when a checkpoint covers the entire snapshot.
     ///
     /// # Errors
-    /// - If `CheckpointSpec::V2` is used but the table does not support the `v2Checkpoint` feature.
-    /// - If `CheckpointSpec::V1` is used but the table supports `v2Checkpoint` feature. Note: the
-    ///   Delta protocol permits writing V1 checkpoints to such tables; this is a kernel limitation.
-    /// - If `file_actions_per_sidecar_hint` is `Some(0)`.
-    /// - If the checkpoint write fails (e.g. I/O, parquet write). A `FileAlreadyExists` error is
-    ///   not propagated; it returns [`CheckpointWriteResult::AlreadyExists`] instead. Note: this
-    ///   also fires on the (unlikely) case of a sidecar UUID filename collision, where
-    ///   it should ideally surface as an error. Tracked in
-    ///   <https://github.com/delta-io/delta-kernel-rs/issues/2503>.
     ///
-    /// Note:
-    ///     - It is still possible that an existing checkpoint gets overwritten if that checkpoint
-    ///       was written by a concurrent writer.
-    ///     - This function uses [`crate::ParquetHandler::write_parquet_file`] and
-    ///       [`crate::StorageHandler::head`], which may not be implemented by all engines. If you
-    ///       are using the default engine, make sure to build it with the multi-threaded executor
-    ///       if you want to use this method.
-    ///
-    /// [`CheckpointSpec`]: crate::checkpoint::CheckpointSpec
-    ///
-    /// Note: There is currently no public api for callers to determine whether a table supports V2
-    /// checkpoints directly. Tracked in <https://github.com/delta-io/delta-kernel-rs/issues/2450>.
-    #[instrument(parent = &self.span, name = "snap.checkpoint", skip_all, err)]
-    pub fn checkpoint(
-        self: &SnapshotRef,
-        engine: &dyn Engine,
-        spec: Option<&CheckpointSpec>,
-    ) -> DeltaResult<(CheckpointWriteResult, SnapshotRef)> {
-        if self.log_segment.checkpoint_version == Some(self.log_segment.end_version) {
-            info!(
-                "Checkpoint already exists for snapshot version {}",
-                self.version()
-            );
-            return Ok((CheckpointWriteResult::AlreadyExists, Arc::clone(self)));
-        }
-        info!(
-            "Writing checkpoint for snapshot version {} with spec {:?}",
-            self.version(),
-            spec
-        );
-
-        let v2_supported = self
-            .table_configuration()
-            .is_feature_supported(&TableFeature::V2Checkpoint);
-        match spec {
-            Some(CheckpointSpec::V2(cfg)) => {
-                if !v2_supported {
-                    return Err(Error::checkpoint_write(
-                        "CheckpointSpec::V2 requires the v2Checkpoint table feature to be supported",
-                    ));
-                }
-                if let V2CheckpointConfig::WithSidecar {
-                    file_actions_per_sidecar_hint: Some(0),
-                } = cfg
-                {
-                    return Err(Error::checkpoint_write(
-                        "file_actions_per_sidecar_hint must be greater than 0",
-                    ));
-                }
-            }
-            Some(CheckpointSpec::V1) if v2_supported => {
-                // TODO: remove this once we support writing V1 checkpoints even if table supports
-                // v2Checkpoint See <https://github.com/delta-io/delta-kernel-rs/issues/2454>.
-                return Err(Error::unsupported(
-                    "Kernel does not support writing V1 checkpoints when the table supports v2Checkpoint",
-                ));
-            }
-            _ => {}
-        }
-
-        let writer = Arc::clone(self).create_checkpoint_writer()?;
-
-        let write_result = match spec {
-            Some(CheckpointSpec::V2(V2CheckpointConfig::WithSidecar {
-                file_actions_per_sidecar_hint,
-            })) => {
-                let hint =
-                    file_actions_per_sidecar_hint.unwrap_or(DEFAULT_FILE_ACTIONS_PER_SIDECAR_HINT);
-                writer.write_v2_checkpoint_with_sidecars(engine, hint)
-            }
-            _ => writer.write_checkpoint_without_sidecars(engine),
-        };
-
-        let info = match write_result {
-            Ok(info) => info,
-            Err(Error::FileAlreadyExists(_)) => {
-                // NOTE: Per write_parquet_file's documentation, it should silently overwrite
-                // existing files, so we log a warning but still return the correct result.
-                warn!(
-                    "ParquetHandler::write_parquet_file unexpectedly failed on \
-                    FileAlreadyExists for version {}",
-                    self.version()
-                );
-                return Ok((CheckpointWriteResult::AlreadyExists, Arc::clone(self)));
-            }
-            Err(e) => return Err(e),
-        };
-
-        writer.finalize(engine, &info.last_checkpoint_stats)?;
-
-        let checkpoint_log_path = ParsedLogPath::try_from(info.file_meta)?.ok_or_else(|| {
-            Error::internal_error("Checkpoint path could not be parsed as a log path")
-        })?;
-        let checkpoint_version = checkpoint_log_path.version;
-        let new_log_segment = self
-            .log_segment
-            .try_new_with_checkpoint(checkpoint_log_path)?;
-        // Drop a cached CRC that predates the checkpoint version.
-        let lazy_crc = if self
-            .lazy_crc
-            .crc_version()
-            .is_some_and(|v| v < checkpoint_version)
-        {
-            Arc::new(LazyCrc::new(None))
-        } else {
-            self.lazy_crc.clone()
-        };
-        Ok((
-            CheckpointWriteResult::Written,
-            Arc::new(Snapshot::new_with_crc(
-                new_log_segment,
-                self.table_configuration().clone(),
-                lazy_crc,
-            )),
-        ))
+    /// Returns an error if the total commit file size exceeds [`u64::MAX`].
+    /// Returns [`KernelError::OriginalCommitsUnavailable`] if the hint omits original commits
+    /// covered by compaction commits.
+    pub fn log_segment_stats(&self) -> KernelResult<LogSegmentStats> {
+        self.log_segment.stats()
     }
 
-    /// Creates a [`LogCompactionWriter`] for generating a log compaction file.
+    /// Returns the selected checkpoint's type when it is known without I/O: from completed
+    /// discovery, the Delta protocol's naming and feature rules, or the retained type.
+    pub(crate) fn known_checkpoint_type(&self) -> Option<SelectedCheckpointType> {
+        let root = self.log_segment.listed.checkpoint_parts.first()?;
+        #[cfg(feature = "declarative-plans")]
+        if let Some(Some(info)) = self.cached_checkpoint_info() {
+            return Some(info.checkpoint_type());
+        }
+        // TODO(#4057): the retained type is not checked against the checkpoint until it is read.
+        SelectedCheckpointType::from_naming_and_protocol(root, self.table_configuration.protocol())
+            .or(self.retained_checkpoint_type)
+    }
+
+    /// The selected checkpoint's type if `checkpoint_parts` selects this snapshot's checkpoint
+    /// files, so a snapshot derived from this one can keep it.
+    pub(crate) fn checkpoint_type_for_parts(
+        &self,
+        checkpoint_parts: &[ParsedLogPath],
+    ) -> Option<SelectedCheckpointType> {
+        let ours = &self.log_segment.listed.checkpoint_parts;
+        let same_files = checkpoint_parts
+            .iter()
+            .map(|part| &part.location)
+            .eq(ours.iter().map(|part| &part.location));
+        same_files.then(|| self.known_checkpoint_type()).flatten()
+    }
+
+    /// Captures retained snapshot state as an owned hint without engine I/O.
     ///
-    /// Log compaction aggregates commit files in a version range into a single compacted file,
-    /// improving performance by reducing the number of files to process during log replay.
+    /// The hint preserves whether this snapshot was built as latest, not whether it is still
+    /// latest. Missing checkpoint hints and CRCs at this snapshot's version remain absent.
+    /// Rebuild it with [`SnapshotBuilder::with_snapshot_hint`] for the same table root.
     ///
-    /// # Parameters
-    /// - `start_version`: The first version to include in the compaction (inclusive)
-    /// - `end_version`: The last version to include in the compaction (inclusive)
-    ///
-    /// # Returns
-    /// A [`LogCompactionWriter`] that can be used to generate the compaction file.
-    ///
-    /// NOTE: This method is currently a no-op because log compaction is disabled (#2337)
-    pub fn log_compaction_writer(
-        self: Arc<Self>,
-        start_version: Version,
-        end_version: Version,
-    ) -> DeltaResult<LogCompactionWriter> {
-        LogCompactionWriter::try_new(self, start_version, end_version)
+    /// Original commit and compaction paths are retained together.
+    #[internal_api]
+    #[cfg_attr(not(feature = "internal-api"), allow(dead_code))]
+    pub(crate) fn to_snapshot_hint(&self) -> KernelResult<SnapshotHint> {
+        SnapshotHint::from_snapshot(self)
     }
 
     /// Log segment this snapshot uses
     #[internal_api]
     pub(crate) fn log_segment(&self) -> &LogSegment {
         &self.log_segment
+    }
+
+    /// Whether the last applicable incremental build requested ignoring new checkpoints.
+    ///
+    /// This records the build policy, not whether its listing actually found a checkpoint.
+    pub(crate) fn skipped_new_checkpoints(&self) -> bool {
+        self.skipped_new_checkpoints
+    }
+
+    /// The CRC iff it sits exactly at this snapshot's version. When `Some`, queries backed by the
+    /// CRC hit cache at zero I/O. Returns `None` when no CRC was resolved or the resolved CRC is
+    /// stale.
+    #[internal_api]
+    pub(crate) fn crc_at_version(&self) -> Option<&Arc<Crc>> {
+        self.crc.at_version()
+    }
+
+    /// The held CRC regardless of version, for reuse that does not require an at-version CRC
+    /// (e.g. checksum writes). Prefer [`Self::crc_at_version`] for authoritative queries.
+    /// Replaying `allFiles` from this CRC requires applying commits newer than its version.
+    pub(crate) fn base_crc(&self) -> Option<&Arc<Crc>> {
+        self.crc.base()
+    }
+
+    /// The stale CRC a tail-only replay can start from: [`Self::base_crc`], unless an AMT
+    /// `checkpoint` action is newer. That action stands in for the commits at or below its
+    /// version, which may no longer be listed, so replay must read it instead.
+    fn tail_replay_base_crc(&self, engine: &dyn Engine) -> KernelResult<Option<&Arc<Crc>>> {
+        let Some(base) = self.base_crc() else {
+            return Ok(None);
+        };
+        #[cfg(feature = "adaptive-metadata-in-dev")]
+        if let Some(checkpoint) = self.latest_checkpoint_action(engine)?
+            && !Version::try_from(checkpoint.version()).is_ok_and(|v| v <= base.version)
+        {
+            return Ok(None);
+        }
+        #[cfg(not(feature = "adaptive-metadata-in-dev"))]
+        let _ = engine;
+        Ok(Some(base))
     }
 
     pub fn table_root(&self) -> &Url {
@@ -707,6 +872,21 @@ impl Snapshot {
         self.table_configuration().version()
     }
 
+    /// Whether this snapshot was at the latest table version when it was built.
+    ///
+    /// This is best-effort: `true` for an ordinary latest-version build, the catalog's ratified
+    /// latest version, a post-commit snapshot, or a snapshot hint marked `Latest` by its connector.
+    /// Kernel does not independently verify hint freshness. This is not a liveness guarantee:
+    /// another writer may commit a newer version afterward, so a `true` snapshot can already be
+    /// stale. Rebuilding this version from this snapshot or its hint with a newer catalog bound
+    /// clears the returned snapshot's flag. This snapshot remains unchanged.
+    ///
+    /// Version-preserving derivations ([`Self::checkpoint`], [`Self::write_checksum`],
+    /// [`Self::publish`]) do not change this flag: they carry it over from the source snapshot.
+    pub fn is_built_as_latest(&self) -> bool {
+        self.built_as_latest
+    }
+
     /// Table [`Schema`] at this `Snapshot`s version.
     ///
     /// [`Schema`]: crate::schema::Schema
@@ -714,9 +894,85 @@ impl Snapshot {
         self.table_configuration.logical_schema()
     }
 
+    /// Estimated owned heap size in bytes for this snapshot. Best-effort estimate
+    /// for capacity tracking, not authoritative.
+    ///
+    /// Counts only the dominant per-snapshot heap contributors, normally > 70% of the snapshot's
+    /// owned heap size:
+    /// - For every listed log path (commit, compaction, checkpoint, latest CRC, latest commit): the
+    ///   filename / extension / Url string heap.
+    /// - Vec buffer capacity (`capacity * size_of::<ParsedLogPath>()`) for the three Vec fields on
+    ///   `LogSegmentFiles`.
+    /// - Cached checkpoint sidecar descriptors and their Url strings, after resolution.
+    /// - The log root Url string.
+    /// - The raw `schemaString` JSON on table metadata.
+    ///
+    /// The raw `schemaString` JSON is counted for each snapshot even when shared, so summing
+    /// estimates across snapshots may count the same buffer more than once. Other Arc-shared
+    /// variables (e.g. logical/physical schemas, `crc`) are not counted, as they are not owned by
+    /// a single snapshot.
+    ///
+    /// Other variables' contributions to heap size are relatively small, so they are not counted
+    /// here.
+    ///
+    /// Runs in O(n) over listed log files and cached sidecars.
+    ///
+    /// TODO(#2757): Optimize the estimation accuracy.
+    pub fn estimated_owned_heap_size_bytes(&self) -> usize {
+        let size = self.log_segment.listed.estimated_heap_size_bytes()
+            + self.log_segment.log_root.as_str().len()
+            + self
+                .table_configuration()
+                .metadata()
+                .schema_string()
+                .capacity();
+        #[cfg(feature = "declarative-plans")]
+        let size = size
+            + self
+                .checkpoint_info
+                .get()
+                .and_then(Option::as_ref)
+                .map(|info| info.sidecars.as_ref())
+                .map_or(0, |sidecars| {
+                    std::mem::size_of_val(sidecars)
+                        + sidecars
+                            .iter()
+                            .map(|file| file.location.as_str().len())
+                            .sum::<usize>()
+                });
+        size
+    }
+
     /// Get the [`TableProperties`] for this [`Snapshot`].
     pub fn table_properties(&self) -> &TableProperties {
         self.table_configuration().table_properties()
+    }
+
+    /// The table's CHECK constraints at this snapshot's version, sorted by name and then SQL.
+    /// Empty when the table declares none.
+    ///
+    /// A connector writing to the table discovers them from
+    /// [`Transaction::check_constraints`](crate::transaction::Transaction::check_constraints)
+    /// instead.
+    #[cfg(feature = "check-constraints-in-dev")]
+    pub fn check_constraints(&self) -> &[CheckConstraint] {
+        &self.table_properties().check_constraints
+    }
+
+    /// The table's [`GeneratedColumn`]s at this snapshot's version, in schema order. Empty when
+    /// the table has none, or when its protocol doesn't support the `generatedColumns` writer
+    /// feature.
+    ///
+    /// A connector writing to the table discovers them from
+    /// [`Transaction::generated_columns`](crate::transaction::Transaction::generated_columns)
+    /// instead.
+    ///
+    /// # Errors
+    ///
+    /// Returns a schema error if a generated column's `delta.generationExpression` metadata is not
+    /// a string.
+    pub fn generated_columns(&self) -> KernelResult<Vec<GeneratedColumn>> {
+        self.table_configuration().generated_columns()
     }
 
     /// Returns the protocol-derived table properties as a map of key-value pairs.
@@ -773,98 +1029,157 @@ impl Snapshot {
         &self.table_configuration
     }
 
-    /// Create a [`ScanBuilder`] for an `SnapshotRef`.
-    pub fn scan_builder(self: Arc<Self>) -> ScanBuilder {
-        ScanBuilder::new(self)
-    }
-
-    /// Create a [`Transaction`] for this `SnapshotRef`. With the specified [`Committer`].
-    ///
-    /// Note: For tables with clustering enabled, this performs log replay to read clustering
-    /// columns from domain metadata, which may have a performance cost.
-    pub fn transaction(
-        self: Arc<Self>,
-        committer: Box<dyn Committer>,
-        engine: &dyn Engine,
-    ) -> DeltaResult<Transaction> {
-        Transaction::try_new_existing_table(self, committer, engine)
-    }
-
-    /// Creates a builder for altering this table's metadata. Currently supports schema change
-    /// operations.
-    ///
-    /// The returned builder allows chaining operations before building an
-    /// [`AlterTableTransaction`] that can be committed.
-    ///
-    /// [`AlterTableTransaction`]: crate::transaction::AlterTableTransaction
-    pub fn alter_table(self: Arc<Self>) -> AlterTableTransactionBuilder {
-        AlterTableTransactionBuilder::new(self)
-    }
-
     /// Fetch the latest version of the provided `application_id` for this snapshot. Filters the
     /// txn based on the delta.setTransactionRetentionDuration property and lastUpdated.
     ///
-    /// Uses the CRC fast path when available, otherwise falls back to log replay.
-    // TODO: add a get_app_id_versions to fetch all at once using SetTransactionScanner::get_all
-    #[instrument(parent = &self.span, name = "snap.get_app_id_version", skip_all, err)]
-    pub fn get_app_id_version(
+    /// Serves from an at-version CRC when it has the app_id (or authoritatively lacks it); else
+    /// roots a tail-only scan in a stale but `Complete` CRC, skipping the checkpoint; else full log
+    /// replay.
+    ///
+    /// Reports metrics: `SetTransactionLoadSuccess` or `SetTransactionLoadFailure`.
+    #[instrument(
+        parent = &self.span,
+        name = SET_TRANSACTION_LOADED_SPAN,
+        skip_all,
+        err,
+        fields(report, operation_id = %MetricId::new(), from_cache, found)
+    )]
+    fn get_app_id_version(
         &self,
         application_id: &str,
         engine: &dyn Engine,
-    ) -> DeltaResult<Option<i64>> {
+    ) -> KernelResult<Option<i64>> {
+        fn record_metric(from_cache: bool, found: bool) {
+            let span = tracing::Span::current();
+            span.record("from_cache", from_cache);
+            span.record("found", found);
+        }
+
         let expiration_timestamp =
             calculate_transaction_expiration_timestamp(self.table_properties())?;
 
-        // Fast path: serve from CRC if it tracks set transactions at this version.
-        if let Some(crc) = self
-            .lazy_crc
-            .get_or_load_if_at_version(engine, self.version())
-        {
-            if let Some(txn_map) = &crc.set_transactions {
-                return Ok(txn_map
-                    .get(application_id)
-                    .filter(|txn| !is_set_txn_expired(expiration_timestamp, txn.last_updated))
-                    .map(|txn| txn.version));
+        // Fast path: serve from CRC if available at this version.
+        if let Some(crc) = self.crc_at_version() {
+            match &crc.set_transaction_state {
+                SetTransactionState::Complete(map) => {
+                    // Complete is authoritative: a miss means the app_id has no transaction.
+                    let version = map
+                        .get(application_id)
+                        .and_then(|txn| txn.non_expired_version(expiration_timestamp));
+                    record_metric(true, version.is_some());
+                    return Ok(version);
+                }
+                SetTransactionState::Partial(map) => {
+                    // Hit is authoritative; miss falls through to log replay below.
+                    if let Some(txn) = map.get(application_id) {
+                        let version = txn.non_expired_version(expiration_timestamp);
+                        record_metric(true, version.is_some());
+                        return Ok(version);
+                    }
+                }
             }
         }
 
-        // Fallback: full log replay.
-        let txn = SetTransactionScanner::get_one(
-            self.log_segment(),
-            application_id,
-            engine,
-            expiration_timestamp,
-        )?;
-        Ok(txn.map(|t| t.version))
+        // A stale but authoritative (`Complete`) CRC roots a tail-only scan over the commits after
+        // it, skipping the checkpoint. A stale `Partial` CRC (one whose file lacked the
+        // `setTransactions` field) has no authoritative transaction set, so it cannot root the
+        // scan and falls through to the full replay below.
+        if let Some(base) = self.tail_replay_base_crc(engine)?
+            && self
+                .log_segment()
+                .has_original_commits(Some(base.version), self.version())
+            && let SetTransactionState::Complete(base_active) = &base.set_transaction_state
+        {
+            debug!(
+                base_crc_version = base.version,
+                "Resolving application transaction from CRC and tail commits"
+            );
+            let txn = SetTransactionScanner::get_one_rooted_in_crc(
+                self.log_segment(),
+                application_id,
+                base_active,
+                base.version,
+                engine,
+            )?;
+            let version = txn.and_then(|txn| txn.non_expired_version(expiration_timestamp));
+            // TODO: report a distinct metric source here. A rooted tail scan is neither a
+            //       cache hit nor a full replay, yet `from_cache = false` buckets it with
+            //       full replay, hiding the checkpoint-skipping win. A 3-variant source enum
+            //       (cache / crc-rooted / full-replay) would let metrics measure it.
+            record_metric(false, version.is_some());
+            return Ok(version);
+        }
+
+        // Fallback: full log replay. Scan for the newest txn and apply expiration to it, like the
+        // CRC paths above.
+        debug!("Resolving application transaction by full log replay: no authoritative CRC answer");
+        let txn = SetTransactionScanner::get_one(self, application_id, engine)?;
+        let version = txn.and_then(|txn| txn.non_expired_version(expiration_timestamp));
+        record_metric(false, version.is_some());
+        Ok(version)
+    }
+
+    /// Fetch the latest transaction version for every application id in this snapshot.
+    #[cfg(feature = "adaptive-metadata-in-dev")]
+    pub(crate) fn get_app_id_versions(
+        &self,
+        engine: &dyn Engine,
+    ) -> KernelResult<SetTransactionMap> {
+        if let Some(crc) = self.crc_at_version()
+            && let SetTransactionState::Complete(map) = &crc.set_transaction_state
+        {
+            return Ok(map.clone());
+        }
+        SetTransactionScanner::get_all(self, engine)
     }
 
     /// Fetch the domainMetadata for a specific domain in this snapshot. This returns the latest
     /// configuration for the domain, or None if the domain does not exist.
     ///
     /// Note that this method performs log replay (fetches and processes metadata from storage).
-    pub fn get_domain_metadata(
+    fn get_domain_metadata(
         &self,
         domain: &str,
         engine: &dyn Engine,
-    ) -> DeltaResult<Option<String>> {
+        correlation_id: Option<&str>,
+    ) -> KernelResult<Option<String>> {
         if domain.starts_with(INTERNAL_DOMAIN_PREFIX) {
-            return Err(Error::generic(
+            return Err(KernelError::generic(
                 "User DomainMetadata are not allowed to use system-controlled 'delta.*' domain",
             ));
         }
 
-        self.get_domain_metadata_internal(domain, engine)
+        self.get_domain_metadata_internal(domain, engine, correlation_id)
     }
 
-    /// Get the logical clustering columns for this snapshot, if clustering is enabled.
+    /// Get the row-tracking high-water mark for this snapshot.
     ///
-    /// Returns `Ok(Some(columns))` if the ClusteredTable feature is enabled and clustering
-    /// columns are defined, `Ok(None)` if clustering is not enabled, or an error if the
-    /// clustering metadata is malformed.
+    /// Returns `None` when the snapshot has no active `delta.rowTracking` domain metadata.
+    /// `Some(`[`crate::ROW_TRACKING_INITIAL_HIGH_WATER_MARK`]`)` means row tracking is active but
+    /// no row IDs have been assigned yet.
     ///
-    /// The columns are returned as logical [`ColumnName`]s. When column mapping is enabled,
-    /// this converts the physical names stored in domain metadata back to logical names using
-    /// the table schema.
+    /// Reads domain metadata, potentially replaying the log, and returns an error if the metadata
+    /// cannot be read or its JSON configuration is malformed.
+    fn get_row_tracking_high_water_mark(
+        &self,
+        engine: &dyn Engine,
+        correlation_id: Option<&str>,
+    ) -> KernelResult<Option<i64>> {
+        self.get_domain_metadata_internal(ROW_TRACKING_DOMAIN_NAME, engine, correlation_id)?
+            .map(|config| parse_row_tracking_high_water_mark(&config))
+            .transpose()
+    }
+
+    /// Get per-clustering-column descriptors for this snapshot, if clustering is enabled.
+    ///
+    /// Returns `Ok(Some(infos))` when the ClusteredTable feature is enabled and the
+    /// `delta.clustering` domain has a current entry (`infos` may be empty if the entry lists
+    /// none), `Ok(None)` when the feature is absent or the domain has no current entry, or an
+    /// error if the clustering metadata is malformed. Descriptors are returned in the order the
+    /// columns appear in the domain.
+    ///
+    /// Each `ClusteringColumnInfo` carries the physical reference (as stored in the domain), the
+    /// logical reference resolved against the table schema, and the column's data type.
     ///
     /// Note that this method performs log replay (fetches and processes metadata from storage).
     ///
@@ -872,47 +1187,67 @@ impl Snapshot {
     ///
     /// Returns an error if the clustering domain metadata is malformed, or if a physical
     /// column name cannot be resolved to a logical name in the schema.
-    ///
-    /// [`ColumnName`]: crate::expressions::ColumnName
-    #[allow(unused)]
-    #[internal_api]
-    pub(crate) fn get_logical_clustering_columns(
+    #[cfg_attr(not(feature = "internal-api"), allow(dead_code))]
+    fn get_clustering_column_infos(
         &self,
         engine: &dyn Engine,
-    ) -> DeltaResult<Option<Vec<ColumnName>>> {
-        let physical_columns = match self.get_physical_clustering_columns(engine)? {
-            Some(cols) => cols,
-            None => return Ok(None),
+        correlation_id: Option<&str>,
+    ) -> KernelResult<Option<Vec<ClusteringColumnInfo>>> {
+        let Some(physical_columns) =
+            self.get_physical_clustering_columns(engine, correlation_id)?
+        else {
+            return Ok(None);
         };
         let column_mapping_mode = self.table_configuration.column_mapping_mode();
-        if column_mapping_mode == ColumnMappingMode::None {
-            // No column mapping: physical = logical
-            return Ok(Some(physical_columns));
-        }
-        // Convert physical column names to logical names by walking the schema
         let logical_schema = self.table_configuration.logical_schema();
-        let logical_columns = physical_columns
-            .iter()
+        let infos = physical_columns
+            .into_iter()
             .map(|physical_col| {
-                physical_to_logical_column_name(&logical_schema, physical_col, column_mapping_mode)
+                let (logical_col, data_type) = physical_to_logical_column_name_and_type(
+                    &logical_schema,
+                    &physical_col,
+                    column_mapping_mode,
+                )?;
+                Ok(ClusteringColumnInfo {
+                    physical_column: physical_col,
+                    logical_column: logical_col,
+                    data_type,
+                })
             })
-            .collect::<DeltaResult<Vec<_>>>()?;
-        Ok(Some(logical_columns))
+            .collect::<KernelResult<Vec<_>>>()?;
+        Ok(Some(infos))
     }
 
     /// Get the clustering columns for this snapshot, if the table has clustering enabled.
     ///
-    /// Returns `Ok(Some(columns))` if the ClusteredTable feature is enabled and clustering
-    /// columns are defined, `Ok(None)` if clustering is not enabled, or an error if the
-    /// clustering metadata is malformed.
+    /// Returns `Ok(Some(columns))` when the ClusteredTable feature is enabled and the
+    /// `delta.clustering` domain has a current entry (`columns` may be empty if the entry lists
+    /// none), `Ok(None)` when the feature is absent or the domain has no current entry, or an
+    /// error if the clustering metadata is malformed.
     ///
     /// The columns are returned as physical column names, respecting the column mapping mode.
     /// Note that this method performs log replay (fetches and processes metadata from storage).
-    #[internal_api]
-    pub(crate) fn get_physical_clustering_columns(
+    fn get_physical_clustering_columns(
         &self,
         engine: &dyn Engine,
-    ) -> DeltaResult<Option<Vec<ColumnName>>> {
+        correlation_id: Option<&str>,
+    ) -> KernelResult<Option<Vec<ColumnName>>> {
+        match self.get_clustering_domain_metadata(engine, correlation_id)? {
+            Some(config) => Ok(Some(parse_clustering_columns(&config)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Read the raw JSON configuration of the `delta.clustering` domain.
+    ///
+    /// Returns `Ok(None)` when the `ClusteredTable` feature is absent on the protocol, or when
+    /// the domain has no current entry. The JSON has the shape
+    /// `{"clusteringColumns":[["col1"],["addr","city"], ...]}` with physical column names.
+    fn get_clustering_domain_metadata(
+        &self,
+        engine: &dyn Engine,
+        correlation_id: Option<&str>,
+    ) -> KernelResult<Option<String>> {
         if !self
             .table_configuration
             .protocol()
@@ -920,221 +1255,111 @@ impl Snapshot {
         {
             return Ok(None);
         }
-        match self.get_domain_metadata_internal(CLUSTERING_DOMAIN_NAME, engine)? {
-            Some(config) => Ok(Some(parse_clustering_columns(&config)?)),
-            None => Ok(None),
-        }
+        self.get_domain_metadata_internal(CLUSTERING_DOMAIN_NAME, engine, correlation_id)
     }
 
-    /// Load domain metadata from this snapshot. If `domains` is `Some`, only load the specified
-    /// domains (with early termination). If `None`, load all domains.
+    /// Load domain metadata: if Complete in the CRC, answer from the cache; else if every
+    /// requested domain is in a Partial cache, also answer from the cache; else if a stale Complete
+    /// CRC no older than an AMT checkpoint action is held, scan only the commits after it and
+    /// reconcile against its map; else full log replay. `domains == None` means load all.
     ///
-    /// This is the single entry point for all domain metadata reads on a snapshot. All public
-    /// and internal domain metadata APIs delegate to this method.
-    #[internal_api]
-    pub(crate) fn get_domain_metadatas_internal(
+    /// Reports metrics: `DomainMetadataLoadSuccess` or `DomainMetadataLoadFailure`.
+    #[instrument(
+        parent = &self.span,
+        name = DOMAIN_METADATA_LOADED_SPAN,
+        skip_all,
+        err,
+        fields(report, operation_id = %MetricId::new(), correlation_id = correlation_id.unwrap_or(""), from_cache, num_domains_returned)
+    )]
+    fn get_domain_metadatas_internal(
         &self,
         engine: &dyn Engine,
         domains: Option<&HashSet<&str>>,
-    ) -> DeltaResult<DomainMetadataMap> {
+        correlation_id: Option<&str>,
+    ) -> KernelResult<DomainMetadataMap> {
+        fn record_metric(from_cache: bool, num_domains_returned: usize) {
+            let span = tracing::Span::current();
+            span.record("from_cache", from_cache);
+            span.record("num_domains_returned", num_domains_returned as u64);
+        }
+
         // Fast path: serve from CRC if it tracks domain metadata at this version.
-        if let Some(crc) = self
-            .lazy_crc
-            .get_or_load_if_at_version(engine, self.version())
+        if let Some(crc) = self.crc_at_version() {
+            match &crc.domain_metadata_state {
+                DomainMetadataState::Complete(map) => {
+                    let hits: DomainMetadataMap = match domains {
+                        None => map.clone(),
+                        // Look up each filter key. A miss means the domain does not exist
+                        // at this version (Complete is authoritative for misses), so skip
+                        // it and return whatever hits we found.
+                        Some(filter) => filter
+                            .iter()
+                            .filter_map(|&k| map.get(k).map(|v| (k.to_string(), v.clone())))
+                            .collect(),
+                    };
+                    record_metric(true, hits.len());
+                    return Ok(hits);
+                }
+                DomainMetadataState::Partial(map) => {
+                    if let Some(filter) = domains {
+                        // Look up each filter key. A miss means we do not know whether the
+                        // domain exists, so abandon the cache and fall through to log
+                        // replay. `collect::<Option<_>>` short-circuits on the first None.
+                        // TODO(#2572): track tombstoned domains in `Partial` so removals
+                        //              observed during apply can return authoritative
+                        //              `None` instead of falling through.
+                        let hits: Option<DomainMetadataMap> = filter
+                            .iter()
+                            .map(|&k| map.get(k).map(|v| (k.to_string(), v.clone())))
+                            .collect();
+                        if let Some(hits) = hits {
+                            record_metric(true, hits.len());
+                            return Ok(hits);
+                        }
+                    }
+                }
+            }
+        }
+        // A stale but authoritative (`Complete`) CRC roots a tail-only scan over the commits after
+        // it, skipping the checkpoint. A stale `Partial` CRC (one whose file lacked the
+        // `domainMetadata` field) has no authoritative active-domain set, so it cannot root the
+        // scan and falls through to the full replay below.
+        if let Some(base) = self.tail_replay_base_crc(engine)?
+            && self
+                .log_segment()
+                .has_original_commits(Some(base.version), self.version())
+            && let DomainMetadataState::Complete(base_active) = &base.domain_metadata_state
         {
-            if let Some(dm_map) = &crc.domain_metadata {
-                return Ok(match domains {
-                    None => dm_map.clone(),
-                    Some(filter) => dm_map
-                        .iter()
-                        .filter(|(k, _)| filter.contains(k.as_str()))
-                        .map(|(k, v)| (k.clone(), v.clone()))
-                        .collect(),
-                });
-            }
-        }
-        // Fallback: full log replay.
-        self.log_segment().scan_domain_metadatas(domains, engine)
-    }
-
-    /// Returns file-level statistics, or `None` if no CRC with valid stats exists at this
-    /// snapshot's version. Attempts to load the CRC from storage if not already cached.
-    pub fn get_or_load_file_stats(&self, engine: &dyn Engine) -> Option<FileStats> {
-        let crc = self
-            .lazy_crc
-            .get_or_load_if_at_version(engine, self.version())?;
-        crc.file_stats()
-    }
-
-    /// Returns file-level statistics if the CRC is already loaded at this snapshot's version.
-    /// This method performs no I/O; it returns `None` if the CRC has not already been loaded.
-    pub fn get_file_stats_if_loaded(&self) -> Option<FileStats> {
-        let crc = self.lazy_crc.get_if_loaded_at_version(self.version())?;
-        crc.file_stats()
-    }
-
-    /// Returns the CRC if one has been loaded at this snapshot's version (no I/O).
-    ///
-    /// This is a test-only helper for integration tests to inspect the CRC state.
-    #[cfg(any(test, feature = "test-utils"))]
-    pub fn get_current_crc_if_loaded_for_testing(&self) -> Option<&Crc> {
-        if self.lazy_crc.crc_version() != Some(self.version()) {
-            return None;
-        }
-        self.lazy_crc.cached.get()?.get().map(|arc| arc.as_ref())
-    }
-
-    /// Returns the CRC version tracked by this snapshot's LazyCrc, if any.
-    ///
-    /// This is a test-only helper for integration tests to inspect the CRC version.
-    #[cfg(any(test, feature = "test-utils"))]
-    pub fn crc_version_for_testing(&self) -> Option<Version> {
-        self.lazy_crc.crc_version()
-    }
-
-    /// Writes a version checksum (CRC) file for this snapshot. Writers should call this after
-    /// every commit because checksums enable faster snapshot loading and table state validation.
-    ///
-    /// Currently only supports writing from a post-commit snapshot that has pre-computed CRC
-    /// information in memory (i.e. the snapshot returned by
-    /// [`CommittedTransaction::post_commit_snapshot`]).
-    ///
-    /// Returns a tuple of [`ChecksumWriteResult`] and a [`SnapshotRef`]. On
-    /// [`ChecksumWriteResult::Written`], the returned snapshot has the CRC file recorded in
-    /// its log segment. On [`ChecksumWriteResult::AlreadyExists`], the original snapshot is
-    /// returned unchanged.
-    ///
-    /// # Errors
-    ///
-    /// - [`Error::ChecksumWriteUnsupported`] if no in-memory CRC is available at this snapshot's
-    ///   version (e.g. a snapshot loaded from disk that has no CRC file), or if the CRC's file
-    ///   stats are not valid. File stats can be invalid for two reasons: (a) a non-incremental
-    ///   operation like ANALYZE STATS was encountered, which is recoverable with a full state
-    ///   reconstruction in the future; (b) a file action had a missing size (e.g. `remove.size` is
-    ///   null), which is permanently unrecoverable.
-    /// - I/O errors from the engine's storage handler if the write fails.
-    ///
-    /// [`CommittedTransaction::post_commit_snapshot`]: crate::transaction::CommittedTransaction::post_commit_snapshot
-    #[instrument(parent = &self.span, name = "snap.write_checksum", skip_all, err)]
-    pub fn write_checksum(
-        self: &SnapshotRef,
-        engine: &dyn Engine,
-    ) -> DeltaResult<(ChecksumWriteResult, SnapshotRef)> {
-        let has_crc_on_disk = self
-            .log_segment
-            .listed
-            .latest_crc_file
-            .as_ref()
-            .is_some_and(|f| f.version == self.version());
-
-        if has_crc_on_disk {
-            info!(
-                "CRC file already exists on disk at version {}",
-                self.version()
+            debug!(
+                base_crc_version = base.version,
+                "Resolving domain metadata from CRC and tail commits"
             );
-            return Ok((ChecksumWriteResult::AlreadyExists, Arc::clone(self)));
+            let rooted = self.log_segment().scan_domain_metadatas_rooted_in_crc(
+                base.version,
+                base_active,
+                domains,
+                engine,
+            )?;
+            // TODO: report a distinct metric source here. A rooted tail scan is neither a
+            //       cache hit nor a full replay, yet `from_cache = false` buckets it with
+            //       full replay, hiding the checkpoint-skipping win. A 3-variant source enum
+            //       (cache / crc-rooted / full-replay) would let metrics measure it.
+            record_metric(false, rooted.len());
+            return Ok(rooted);
         }
 
-        let crc = self
-            .lazy_crc
-            .get_if_loaded_at_version(self.version())
-            .ok_or_else(|| {
-                Error::ChecksumWriteUnsupported(
-                    "No in-memory CRC available at this snapshot version.".to_string(),
-                )
-            })?;
-
-        let crc_path = ParsedLogPath::new_crc(self.table_root(), self.version())?;
-
-        // Note: try_write_crc_file validates file stats validity before writing.
-        match try_write_crc_file(engine, &crc_path.location, crc) {
-            Ok(()) => {
-                info!("Wrote CRC file at {}", crc_path.location);
-                let new_log_segment = self.log_segment.try_new_with_crc_file(crc_path)?;
-                let new_snapshot = Arc::new(Snapshot::new_with_crc(
-                    new_log_segment,
-                    self.table_configuration().clone(),
-                    self.lazy_crc.clone(),
-                ));
-                Ok((ChecksumWriteResult::Written, new_snapshot))
-            }
-            Err(Error::FileAlreadyExists(_)) => {
-                info!(
-                    "Another writer beat us to writing CRC file at {}",
-                    crc_path.location
-                );
-                Ok((ChecksumWriteResult::AlreadyExists, Arc::clone(self)))
-            }
-            Err(e) => Err(e),
-        }
-    }
-
-    /// Publishes all catalog commits at this table version. Applicable only to catalog-managed
-    /// tables. This method is a no-op for filesystem-managed tables or if there are no catalog
-    /// commits to publish.
-    ///
-    /// Publishing copies ratified catalog commits to the Delta log as published Delta files,
-    /// reducing catalog storage requirements and enabling some table maintenance operations,
-    /// like checkpointing.
-    ///
-    /// # Parameters
-    ///
-    /// - `engine`: The engine to use for publishing commits
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the publish operation fails, or if there are catalog commits that need
-    /// publishing but the table or committer don't support publishing.
-    ///
-    /// # See Also
-    ///
-    /// - [`Committer::publish`]
-    #[instrument(parent = &self.span, name = "snap.publish", skip_all, err)]
-    pub fn publish(
-        self: &SnapshotRef,
-        engine: &dyn Engine,
-        committer: &dyn Committer,
-    ) -> DeltaResult<SnapshotRef> {
-        let unpublished_catalog_commits = self.log_segment().get_unpublished_catalog_commits()?;
-
-        if unpublished_catalog_commits.is_empty() {
-            return Ok(Arc::clone(self));
-        }
-
-        require!(
-            unpublished_catalog_commits
-                .windows(2)
-                .all(|commits| commits[0].version() + 1 == commits[1].version()),
-            Error::generic(format!(
-                "Expected ordered and contiguous unpublished catalog commits. \
-                 Got: {unpublished_catalog_commits:?}"
-            ))
-        );
-
-        require!(
-            self.table_configuration().is_catalog_managed(),
-            Error::generic(
-                "There are catalog commits that need publishing, but the table is not catalog-managed.",
-            )
-        );
-
-        require!(
-            committer.is_catalog_committer(),
-            Error::generic(
-                "There are catalog commits that need publishing, but the committer is not a catalog committer.",
-            )
-        );
-
-        let publish_metadata =
-            PublishMetadata::try_new(self.version(), unpublished_catalog_commits)?;
-
-        committer.publish(engine, publish_metadata)?;
-
-        Ok(Arc::new(Snapshot::new_with_crc(
-            self.log_segment().new_as_published()?,
-            self.table_configuration().clone(),
-            self.lazy_crc.clone(),
-        )))
+        // Fallback: scan the log_segment from scratch.
+        // TODO: a Partial cache already covers the commits read during snapshot load. A
+        //       miss search could skip that range and only scan the older commits, then
+        //       union those results with the Partial cache's entries to produce the final
+        //       answer.
+        debug!("Resolving domain metadata by full log replay: no authoritative CRC answer");
+        let replayed = scan_domain_metadata_actions(
+            self.read_log_actions(engine, LOG_DOMAIN_METADATA_SCHEMA.clone())?,
+            domains,
+        )?;
+        record_metric(false, replayed.len());
+        Ok(replayed)
     }
 
     /// Fetch both user-controlled and system-controlled domain metadata for a specific domain
@@ -1144,13 +1369,17 @@ impl Snapshot {
     /// (or was removed). Unlike [`Snapshot::get_domain_metadata`], this does not reject `delta.*`
     /// domains.
     #[allow(unused)]
-    #[internal_api]
-    pub(crate) fn get_domain_metadata_internal(
+    fn get_domain_metadata_internal(
         &self,
         domain: &str,
         engine: &dyn Engine,
-    ) -> DeltaResult<Option<String>> {
-        let mut map = self.get_domain_metadatas_internal(engine, Some(&HashSet::from([domain])))?;
+        correlation_id: Option<&str>,
+    ) -> KernelResult<Option<String>> {
+        let mut map = self.get_domain_metadatas_internal(
+            engine,
+            Some(&HashSet::from([domain])),
+            correlation_id,
+        )?;
         Ok(map.remove(domain).map(|dm| dm.configuration().to_owned()))
     }
 
@@ -1158,16 +1387,24 @@ impl Snapshot {
     ///
     /// Internal (`delta.*`) domains are filtered out.
     #[allow(unused)]
-    #[internal_api]
-    pub(crate) fn get_all_domain_metadata(
+    fn get_all_domain_metadata(
         &self,
         engine: &dyn Engine,
-    ) -> DeltaResult<Vec<DomainMetadata>> {
-        let all_metadata = self.get_domain_metadatas_internal(engine, None)?;
+        correlation_id: Option<&str>,
+    ) -> KernelResult<Vec<DomainMetadata>> {
+        let all_metadata = self.get_domain_metadatas_internal(engine, None, correlation_id)?;
         Ok(all_metadata
             .into_values()
             .filter(|domain| !domain.is_internal())
             .collect())
+    }
+
+    /// Returns file-level statistics, or `None` if this snapshot has no CRC at its version (none
+    /// resolved, or the resolved CRC is stale), or its CRC does not have `Complete` file stats.
+    /// Performs no I/O.
+    pub fn get_file_stats_if_present(&self) -> Option<FileStats> {
+        self.crc_at_version()
+            .and_then(|crc| crc.file_stats().cloned())
     }
 
     /// Get the In-Commit Timestamp (ICT) for this snapshot.
@@ -1180,8 +1417,7 @@ impl Snapshot {
     /// - `Ok(None)` - ICT is not enabled
     /// - `Err(...)` - ICT is enabled but cannot be read, or enablement version is invalid
     #[instrument(parent = &self.span, name = "snap.get_ict", skip_all, err)]
-    #[internal_api]
-    pub(crate) fn get_in_commit_timestamp(&self, engine: &dyn Engine) -> DeltaResult<Option<i64>> {
+    fn get_in_commit_timestamp(&self, engine: &dyn Engine) -> KernelResult<Option<i64>> {
         // Get ICT enablement info and check if we should read ICT for this version
         let enablement = self
             .table_configuration()
@@ -1197,25 +1433,21 @@ impl Snapshot {
         if let InCommitTimestampEnablement::Enabled {
             enablement: Some((enablement_version, _)),
         } = enablement
+            && self.version() < enablement_version
         {
-            if self.version() < enablement_version {
-                return Err(Error::generic(format!(
-                    "Invalid state: snapshot at version {} has ICT enablement version {} in the future",
-                    self.version(),
-                    enablement_version
-                )));
-            }
+            return Err(KernelError::generic(format!(
+                "Invalid state: snapshot at version {} has ICT enablement version {} in the future",
+                self.version(),
+                enablement_version
+            )));
         }
 
-        // Fast path: try reading ICT from CRC file (if it is at this snapshot version)
-        if let Some(crc) = self
-            .lazy_crc
-            .get_or_load_if_at_version(engine, self.version())
-        {
+        // Fast path: serve ICT from CRC if available at this version.
+        if let Some(crc) = self.crc_at_version() {
             match crc.in_commit_timestamp_opt {
                 Some(ict) => return Ok(Some(ict)),
                 None => {
-                    return Err(Error::generic(format!(
+                    return Err(KernelError::generic(format!(
                         "In-Commit Timestamp not found in CRC file at version {}",
                         self.version()
                     )));
@@ -1223,14 +1455,60 @@ impl Snapshot {
             }
         }
 
-        // Fallback: read the ICT from latest_commit_file
-        match &self.log_segment.listed.latest_commit_file {
-            Some(commit_file_meta) => {
-                let ict = commit_file_meta.read_in_commit_timestamp(engine)?;
-                Ok(Some(ict))
-            }
-            None => Err(Error::generic("Last commit file not found in log segment")),
+        // Fallback: read the ICT from the latest original commit.
+        self.latest_commit_file()?
+            .read_in_commit_timestamp(engine)
+            .map(Some)
+    }
+
+    /// The `lastManifestCommit` (adaptiveMetadata) as of this snapshot's version: the latest
+    /// manifest commit at or before it.
+    ///
+    /// Returns `Ok(None)` when the `adaptiveMetadata-preview` feature is not enabled or no
+    /// manifest commit exists yet.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`KernelError::MissingVersion`] when this version's commit file must be read but is
+    /// not in the log segment, or an error if the file cannot be read.
+    #[cfg(feature = "adaptive-metadata-in-dev")]
+    #[instrument(parent = &self.span, name = "snap.last_manifest_commit", skip_all, err)]
+    pub(crate) fn last_manifest_commit(
+        &self,
+        engine: &dyn Engine,
+    ) -> KernelResult<Option<LastManifestCommit>> {
+        if !self.has_adaptive_metadata() {
+            return Ok(None);
         }
+        if let Some(resolved) = self.last_manifest_commit.get() {
+            return Ok(resolved.clone());
+        }
+        Ok(self.read_ict_and_last_manifest_commit(engine)?.1)
+    }
+
+    /// Whether the snapshot's table has adaptive metadata enabled.
+    pub(crate) fn has_adaptive_metadata(&self) -> bool {
+        self.table_configuration()
+            .is_feature_enabled(&TableFeature::AdaptiveMetadataPreview)
+    }
+
+    /// Reads the In-Commit Timestamp and `lastManifestCommit` from this version's commit file,
+    /// caching the `lastManifestCommit`.
+    #[cfg(feature = "adaptive-metadata-in-dev")]
+    fn read_ict_and_last_manifest_commit(
+        &self,
+        engine: &dyn Engine,
+    ) -> KernelResult<(i64, Option<LastManifestCommit>)> {
+        let (in_commit_timestamp, last_manifest_commit) =
+            match &self.log_segment.listed.latest_commit_file {
+                Some(commit_file_meta) => {
+                    commit_file_meta.read_ict_and_last_manifest_commit(engine)?
+                }
+                None => return Err(KernelError::MissingVersion(self.version())),
+            };
+        // A concurrent caller may win the race to fill the cell; both read the same file.
+        let _ = self.last_manifest_commit.set(last_manifest_commit.clone());
+        Ok((in_commit_timestamp, last_manifest_commit))
     }
 
     /// Get the timestamp for this snapshot's version, in milliseconds since the Unix epoch.
@@ -1244,83 +1522,1243 @@ impl Snapshot {
     /// See also [`get_in_commit_timestamp`] for ICT-only semantics.
     ///
     /// [`get_in_commit_timestamp`]: Self::get_in_commit_timestamp
-    #[allow(unused)]
     #[instrument(parent = &self.span, name = "snap.get_ts", skip_all, err)]
-    pub fn get_timestamp(&self, engine: &dyn Engine) -> DeltaResult<i64> {
+    fn get_timestamp(&self, engine: &dyn Engine) -> KernelResult<i64> {
         match self
             .table_configuration()
             .in_commit_timestamp_enablement()?
         {
             InCommitTimestampEnablement::NotEnabled => {
-                match &self.log_segment.listed.latest_commit_file {
-                    Some(commit_file_meta) => {
-                        let ts = commit_file_meta.location.last_modified;
-                        Ok(ts)
-                    }
-                    None => Err(Error::generic(format!(
-                        "Last commit file not found in log segment for version {} \
-                         (ICT disabled): cannot read filesystem modification timestamp",
-                        self.version()
-                    ))),
-                }
+                Ok(self.latest_commit_file()?.location.last_modified)
             }
-            InCommitTimestampEnablement::Enabled { .. } => self
-                .get_in_commit_timestamp(engine)
-                .map_err(|e| {
-                    Error::generic(format!(
-                        "Unable to read in-commit timestamp for version {}: {e}",
-                        self.version()
-                    ))
-                })?
-                .ok_or_else(|| {
-                    Error::internal_error(format!(
+            InCommitTimestampEnablement::Enabled { .. } => {
+                self.get_in_commit_timestamp(engine)?.ok_or_else(|| {
+                    KernelError::internal_error(format!(
                         "Invalid state: version {}, ICT is enabled \
                         but get_in_commit_timestamp returned None",
                         self.version()
                     ))
-                }),
+                })
+            }
         }
     }
+
+    fn latest_commit_file(&self) -> KernelResult<&ParsedLogPath> {
+        self.log_segment
+            .listed
+            .latest_commit_file
+            .as_ref()
+            .ok_or_else(|| {
+                if !self.log_segment.has_complete_original_commits() {
+                    KernelError::OriginalCommitsUnavailable {
+                        start_version: self.version(),
+                        end_version: self.version(),
+                    }
+                } else {
+                    KernelError::MissingVersion(self.version())
+                }
+            })
+    }
+
+    // ============================================================================
+    // Downstream operation builders
+    // ============================================================================
+
+    /// Create a [`ScanBuilder`] for an `SnapshotRef`.
+    pub fn scan_builder(self: Arc<Self>) -> ScanBuilder {
+        ScanBuilder::new(self)
+    }
+
+    /// Create an [`IncrementalScanBuilder`] for the range `(base_version, self.version()]`.
+    ///
+    /// Use this to advance a cached file listing from `base_version` to this snapshot's
+    /// version without doing a full scan. See [`IncrementalScanBuilder`] for details.
+    pub fn incremental_scan_builder(
+        self: Arc<Self>,
+        base_version: Version,
+    ) -> IncrementalScanBuilder {
+        IncrementalScanBuilder::new(self, base_version)
+    }
+
+    /// Creates a builder with the given `operation`, connector `engine_info`, and `data_change`.
+    ///
+    /// Returns a builder supporting both data-changing transactions and schema changes.
+    /// Operation and engine info are recorded in `commitInfo`. All three inputs are immutable.
+    /// Set `data_change` to `true` when inserting or deleting rows or updating their values, even
+    /// if the row count stays the same. Use `false` for metadata-only changes, such as adding a
+    /// nullable column with `ALTER TABLE`, or compaction that rewrites files without changing any
+    /// records. Kernel preserves this value even when no files are staged; it does not compare
+    /// file contents to verify it. Invalid names and incompatible intent are rejected by
+    /// [`UpdateTableTransactionBuilder::build`].
+    ///
+    /// Operation, engine info, and data-change intent are required:
+    ///
+    /// ```compile_fail,E0061
+    /// # use delta_kernel::snapshot::SnapshotRef;
+    /// # use delta_kernel::transaction::UpdateTableOperation;
+    /// fn configure(snapshot: SnapshotRef) {
+    ///     let _ = snapshot.clone().update_table();
+    ///     let _ = snapshot.update_table(UpdateTableOperation::Write);
+    /// }
+    /// ```
+    ///
+    /// ```compile_fail,E0061
+    /// # use delta_kernel::snapshot::SnapshotRef;
+    /// # use delta_kernel::transaction::UpdateTableOperation;
+    /// fn configure(snapshot: SnapshotRef) {
+    ///     let _ = snapshot.update_table(UpdateTableOperation::Write, "my-app/1.0");
+    /// }
+    /// ```
+    ///
+    /// Intent cannot be replaced with a setter:
+    ///
+    /// ```compile_fail,E0599
+    /// # use delta_kernel::transaction::Transaction;
+    /// fn configure(transaction: Transaction) {
+    ///     let _ = transaction.with_engine_info("my-app/1.0");
+    /// }
+    /// ```
+    ///
+    /// ```compile_fail,E0599
+    /// # use delta_kernel::transaction::UpdateTableTransactionBuilder;
+    /// fn configure(builder: UpdateTableTransactionBuilder) {
+    ///     let _ = builder.with_engine_info("my-app/1.0");
+    /// }
+    /// ```
+    ///
+    /// ```compile_fail,E0599
+    /// # use delta_kernel::transaction::UpdateTableTransactionBuilder;
+    /// fn configure(builder: UpdateTableTransactionBuilder) {
+    ///     let _ = builder.with_data_change(true);
+    /// }
+    /// ```
+    ///
+    /// ```compile_fail,E0599
+    /// # use delta_kernel::transaction::Transaction;
+    /// fn configure(transaction: Transaction) {
+    ///     let _ = transaction.with_data_change(true);
+    /// }
+    /// ```
+    pub fn update_table(
+        self: Arc<Self>,
+        operation: UpdateTableOperation,
+        engine_info: impl Into<String>,
+        data_change: bool,
+    ) -> UpdateTableTransactionBuilder {
+        UpdateTableTransactionBuilder::new(self, operation, engine_info.into(), data_change)
+    }
+
+    /// Creates a [`CheckpointWriter`] for generating a checkpoint from this snapshot.
+    ///
+    /// See the [`crate::checkpoint`] module documentation for more details on checkpoint types
+    /// and the overall checkpoint process.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if Kernel does not support reading or writing the table, if Kernel does
+    /// not support standalone checkpoints for the table (adaptiveMetadata), or if the snapshot is
+    /// not published.
+    pub fn create_checkpoint_writer(
+        self: Arc<Self>,
+        engine: &dyn Engine,
+    ) -> Result<CheckpointWriter> {
+        CheckpointWriter::try_new(self, engine)
+    }
+
+    /// Creates a [`LogCompactionWriter`] for generating a log compaction file.
+    ///
+    /// Log compaction aggregates commit files in a version range into a single compacted file,
+    /// improving performance by reducing the number of files to process during log replay.
+    ///
+    /// # Parameters
+    /// - `start_version`: The first version to include in the compaction (inclusive)
+    /// - `end_version`: The last version to include in the compaction (inclusive)
+    ///
+    /// # Returns
+    /// A [`LogCompactionWriter`] that can be used to generate the compaction file.
+    ///
+    /// NOTE: This method is currently a no-op because log compaction is disabled (#2337)
+    pub fn log_compaction_writer(
+        self: Arc<Self>,
+        start_version: Version,
+        end_version: Version,
+    ) -> KernelResult<LogCompactionWriter> {
+        LogCompactionWriter::try_new(self, start_version, end_version)
+    }
+
+    /// Atomically writes a minor log compaction and returns its file metadata.
+    ///
+    /// Requires a plan executor and a fresh latest snapshot built with checkpoint discovery.
+    /// Compacts published commits with `start_version < end_version <= self.version()`,
+    /// after the snapshot's checkpoint. Staged commit paths are unsupported.
+    /// Reuses compactions fully contained in the interval. Retains winning removes, transactions,
+    /// and domain deletions from its inputs regardless of age; includes protocol and metadata only
+    /// when present.
+    /// File actions have `dataChange=true`.
+    ///
+    /// Errors on existing destinations. Gaps in listed commits return
+    /// `DELTA_VERSIONS_NOT_CONTIGUOUS`; missing selected input files return
+    /// `DELTA_TRUNCATED_TRANSACTION_LOG`. AMT and automatic compaction are unsupported.
+    #[cfg(feature = "declarative-plans")]
+    pub fn compact_log(
+        &self,
+        engine: &dyn Engine,
+        start_version: Version,
+        end_version: Version,
+    ) -> Result<FileMeta> {
+        let executor = engine.require_plan_executor()?;
+        self.table_configuration().ensure_read_write_supported()?;
+        if self
+            .table_configuration()
+            .is_feature_enabled(&TableFeature::AdaptiveMetadataPreview)
+        {
+            return Err(KernelError::unsupported(
+                "Declarative log compaction does not support adaptiveMetadata",
+            )
+            .into());
+        }
+        let segment = self.log_compaction_segment(start_version, end_version)?;
+        let actions = MetadataPlanner::new(&segment, ActionSet::ALL, true)
+            .with_stats(StatsOptions::json_only())
+            .replay()?
+            .project_patch(|patch| {
+                // Replay ignores dataChange in compacted state; use true for both file actions.
+                patch
+                    .replace_expr_at([ADD_NAME], "dataChange", lit(true))
+                    .replace_expr_at([REMOVE_NAME], "dataChange", lit(true))
+                    .drop(VERSION)
+            })?;
+        let path =
+            ParsedLogPath::new_log_compaction(self.table_root(), start_version, end_version)?;
+        let plan = PlanBuilder::write_json([actions], path.location, false, false)?
+            .project_file_meta()?
+            .build()?;
+        match executor.execute_plan_into::<FileMeta>(plan) {
+            Ok(file_meta) => Ok(file_meta),
+            Err(error) => match error.without_backtrace() {
+                KernelError::FileNotFound(path) => {
+                    let config = self.table_configuration().metadata().configuration();
+                    Err(Error::Delta(DeltaError::truncated_transaction_log(
+                        path.clone(),
+                        end_version,
+                        config.get("delta.logRetentionDuration").map(String::as_str),
+                        config
+                            .get("delta.checkpointRetentionDuration")
+                            .map(String::as_str),
+                        Some(Box::new(error)),
+                    )))
+                }
+                _ => Err(Error::Kernel(error)),
+            },
+        }
+    }
+
+    // ============================================================================
+    // Mutations
+    // ============================================================================
+
+    /// Writes a version checksum (CRC) file for this snapshot. Writers should call this after
+    /// every commit because checksums enable faster snapshot loading and table state validation.
+    ///
+    /// The CRC is resolved best-effort from the newest available root: an in-memory CRC at this
+    /// version, a stale on-disk CRC advanced to this version, a checkpoint advanced to this
+    /// version, or the full commit history.
+    ///
+    /// Returns a tuple of [`ChecksumWriteResult`] and a [`SnapshotRef`]. On
+    /// [`ChecksumWriteResult::Written`], the returned snapshot has the CRC file recorded in
+    /// its log segment. On [`ChecksumWriteResult::AlreadyExists`], the original snapshot is
+    /// returned unchanged.
+    ///
+    /// Reports one [`crate::metrics::MetricEvent::ChecksumWriteSuccess`] or
+    /// [`crate::metrics::MetricEvent::ChecksumWriteFailure`] event when the call returns.
+    ///
+    /// # Errors
+    ///
+    /// - If Kernel does not support reading or writing the table.
+    /// - [`KernelError::ChecksumWriteUnsupported`] if no CRC can be resolved for this version, if
+    ///   the resolved CRC's `file_stats_state` is `Indeterminate` (a non-incremental operation like
+    ///   Manual Update, or a counted file action with a missing size; recoverable with a full state
+    ///   reconstruction in the future), or if `delta.enableInCommitTimestamps` is `true` but
+    ///   `inCommitTimestampOpt` is absent.
+    /// - The underlying read error if in-commit timestamps are enabled but the timestamp cannot be
+    ///   read from the commit file.
+    /// - I/O errors from the engine's storage handler if the write fails.
+    #[instrument(parent = &self.span, name = CHECKSUM_WRITE_SPAN, skip_all, err,
+        fields(report, operation_id = %MetricId::new(), outcome, resolution_mode, bytes_written))]
+    pub fn write_checksum(
+        self: &SnapshotRef,
+        engine: &dyn Engine,
+    ) -> Result<(ChecksumWriteResult, SnapshotRef)> {
+        let has_crc_on_disk = self
+            .log_segment
+            .listed
+            .latest_crc_file
+            .as_ref()
+            .is_some_and(|f| f.version == self.version());
+
+        if has_crc_on_disk {
+            info!(
+                "CRC file already exists on disk at version {}",
+                self.version()
+            );
+            tracing::Span::current()
+                .record("outcome", ChecksumWriteOutcome::AlreadyExists.as_ref());
+            return Ok((ChecksumWriteResult::AlreadyExists, Arc::clone(self)));
+        }
+
+        self.table_configuration().ensure_read_write_supported()?;
+
+        let crc = self.resolve_crc_for_write(engine, &tracing::Span::current())?;
+
+        let crc_path = ParsedLogPath::new_crc(self.table_root(), self.version())?;
+
+        match try_write_crc_file(engine, &crc_path.location, &crc) {
+            Ok(bytes_written) => {
+                info!("Wrote CRC file at {}", crc_path.location);
+                let new_log_segment = self.log_segment.try_new_with_crc_file(crc_path)?;
+                let new_snapshot = Arc::new(Snapshot::new_with_crc(
+                    new_log_segment,
+                    self.table_configuration().clone(),
+                    Some(crc),
+                    self.built_as_latest,
+                    self.skipped_new_checkpoints,
+                )?);
+                tracing::Span::current().record("bytes_written", bytes_written);
+                Ok((ChecksumWriteResult::Written, new_snapshot))
+            }
+            Err(KernelError::FileAlreadyExists(_)) => {
+                info!(
+                    "Another writer beat us to writing CRC file at {}",
+                    crc_path.location
+                );
+                tracing::Span::current()
+                    .record("outcome", ChecksumWriteOutcome::AlreadyExists.as_ref());
+                Ok((ChecksumWriteResult::AlreadyExists, Arc::clone(self)))
+            }
+            Err(e) => Err(Error::Kernel(e)),
+        }
+    }
+
+    /// Resolve the CRC to write for this snapshot's version.
+    ///
+    /// Tries the newest available root, stopping at the first that applies:
+    /// 1. The in-memory CRC, used as-is. E.g. a snapshot at N that did incremental CRC replay from
+    ///    a CRC at N-5, or a post-commit snapshot at N+1 built from a CRC at N (on disk or
+    ///    computed).
+    /// 2. A stale on-disk CRC, advanced over the tail commits via reverse replay.
+    /// 3. A checkpoint, advanced over the tail commits via reverse replay.
+    /// 4. A full reverse replay of the commit history.
+    ///
+    /// Returns [`KernelError::ChecksumWriteUnsupported`] when a root is reached but cannot yield a
+    /// writable CRC (missing protocol or metadata, or a non-incremental tail that dooms file
+    /// stats), or when an adaptiveMetadata log with no checkpoint starts above version 0, so its
+    /// file stats live in a content tree.
+    ///
+    /// The `root` span field records the selected root. `write_span` records its resolution mode.
+    #[instrument(parent = &self.span, name = "snap.resolve_crc_for_write", skip_all, err, fields(root))]
+    fn resolve_crc_for_write(
+        &self,
+        engine: &dyn Engine,
+        write_span: &tracing::Span,
+    ) -> KernelResult<Arc<Crc>> {
+        let span = tracing::Span::current();
+        let record_root = |root: &str, mode: ChecksumWriteResolutionMode| {
+            span.record("root", root);
+            write_span.record("resolution_mode", mode.as_ref());
+            debug!(
+                root,
+                resolution_mode = mode.as_ref(),
+                "Selected checksum resolution strategy"
+            );
+        };
+        // Case 1: an in-memory CRC at this version is ready to write as-is.
+        if let Some(crc) = self.crc_at_version() {
+            record_root("in_memory", ChecksumWriteResolutionMode::Cached);
+            return Ok(crc.clone());
+        }
+
+        let end = self.version();
+        let log_segment = &self.log_segment;
+
+        // TODO(#2866): the replays below read only commits, so a CRC over an AMT checkpoint action
+        // misses any `txn` or `domainMetadata` entry (inline or in a sidecar) that only the action
+        // carries. The CRC must inline those entries or omit the fields.
+
+        // Case 2: a stale base CRC, older than this version. Advance the retained base over the
+        // tail commits (a held base is always at or above the checkpoint, so a tail exists).
+        if let Some(base) = self.base_crc() {
+            record_root("stale_crc", ChecksumWriteResolutionMode::Incremental);
+            let crc = log_segment.build_crc_from_base(engine, base)?;
+            return Ok(Arc::new(crc));
+        }
+
+        // Case 3: no CRC, but a checkpoint to root at.
+        if let Some(checkpoint_version) = log_segment.checkpoint_version {
+            record_root("checkpoint", ChecksumWriteResolutionMode::Full);
+            if checkpoint_version == end {
+                // A checkpoint carries no ICT or lastManifestCommit (it has no commitInfo). Since
+                // there's no tail delta to carry them either, read them from the commit at the
+                // checkpoint version. adaptiveMetadata requires ICT, so one read yields both.
+                let mut crc = log_segment
+                    .build_crc_from_checkpoint(engine)?
+                    .ok_or_else(|| unresolved_crc("checkpoint is missing protocol or metadata"))?;
+                #[cfg(feature = "adaptive-metadata-in-dev")]
+                if self
+                    .table_configuration()
+                    .is_feature_enabled(&TableFeature::AdaptiveMetadataPreview)
+                {
+                    let (in_commit_timestamp, last_manifest_commit) =
+                        self.read_ict_and_last_manifest_commit(engine)?;
+                    crc.in_commit_timestamp_opt = Some(in_commit_timestamp);
+                    crc.last_manifest_commit_opt = last_manifest_commit;
+                    return Ok(Arc::new(crc));
+                }
+                crc.in_commit_timestamp_opt = self.get_in_commit_timestamp(engine)?;
+                return Ok(Arc::new(crc));
+            }
+            // Replay the tail commits first: a non-incremental tail dooms file stats no matter
+            // what the checkpoint holds, so skip the larger checkpoint read in that case.
+            let delta = log_segment.build_crc_delta_from_base(
+                engine,
+                checkpoint_version,
+                Some(FileSizeHistogram::create_default()),
+            )?;
+            require!(
+                delta.is_incremental_safe,
+                unresolved_crc(&match &delta.unsupported_operation {
+                    Some(operation) => format!("unsupported operation {operation:?}"),
+                    None => "commits after the checkpoint are not incremental-safe".to_string(),
+                })
+            );
+            let base = log_segment
+                .build_crc_from_checkpoint(engine)?
+                .ok_or_else(|| unresolved_crc("checkpoint is missing protocol or metadata"))?;
+            // The tail delta carries v_end's ICT, which `apply` sets on the result.
+            return Ok(Arc::new(base.apply(delta, end)));
+        }
+
+        // An adaptiveMetadata log may be cleaned up below its content root, so a log with no
+        // checkpoint that starts above version 0 is rooted at a content tree rather than
+        // truncated. Its file stats live in that tree, which kernel does not read yet.
+        // TODO(#2866): remove once the base CRC can be built from the AMT checkpoint action and its
+        // content tree.
+        #[cfg(feature = "adaptive-metadata-in-dev")]
+        if let Some(first) = log_segment
+            .listed
+            .ascending_commit_files
+            .first()
+            .filter(|first| first.version > 0)
+            .filter(|_| {
+                self.table_configuration()
+                    .is_feature_enabled(&TableFeature::AdaptiveMetadataPreview)
+            })
+        {
+            span.record("root", "content_tree");
+            return Err(unresolved_crc(&format!(
+                "Compacted logs are not yet supported with AdaptiveMetadataPreview enabled. The log \
+                 starts at version {}.",
+                first.version
+            )));
+        }
+
+        // Case 4: neither CRC nor checkpoint, so reverse-replay the full commit history.
+        record_root("version_zero", ChecksumWriteResolutionMode::Full);
+        let crc = log_segment
+            .build_crc_from_version_zero(engine)?
+            .ok_or_else(|| unresolved_crc("commit history is missing protocol or metadata"))?;
+        Ok(Arc::new(crc))
+    }
+
+    /// Performs a complete checkpoint of this snapshot using the provided engine.
+    ///
+    /// If a checkpoint already exists at this version, returns
+    /// [`CheckpointWriteResult::AlreadyExists`] with the original snapshot unchanged.
+    /// Otherwise, writes a checkpoint parquet file and the `_last_checkpoint` file and returns
+    /// [`CheckpointWriteResult::Written`] with an updated [`SnapshotRef`] whose log segment
+    /// reflects the new checkpoint. Commits and compaction files subsumed by the checkpoint are
+    /// dropped from the returned snapshot.
+    ///
+    /// # Parameters
+    /// - `engine`: Engine for data processing and I/O
+    /// - `spec`: Checkpoint format specification. `None` uses the default checkpoint settings
+    ///   (auto-detecting V1/V2 from table features). For V2 checkpoints, the default is to not
+    ///   write sidecar files.
+    ///
+    /// # Errors
+    /// - If Kernel does not support reading or writing the table.
+    /// - If the table has adaptiveMetadata enabled: Kernel does not yet support standalone
+    ///   checkpoints for such tables.
+    /// - If `CheckpointSpec::V2` is used but the table does not support the `v2Checkpoint` feature.
+    /// - If `CheckpointSpec::V1` is used but the table supports `v2Checkpoint` feature. Note: the
+    ///   Delta protocol permits writing V1 checkpoints to such tables; this is a kernel limitation.
+    /// - If `file_actions_per_sidecar_hint` is `Some(0)`.
+    /// - If the checkpoint write fails (e.g. I/O, parquet write). A `FileAlreadyExists` error is
+    ///   not propagated; it returns [`CheckpointWriteResult::AlreadyExists`] instead. Note: this
+    ///   also fires on the (unlikely) case of a sidecar UUID filename collision, where
+    ///   it should ideally surface as an error. Tracked in
+    ///   <https://github.com/delta-io/delta-kernel-rs/issues/2503>.
+    ///
+    /// Note:
+    ///     - It is still possible that an existing checkpoint gets overwritten if that checkpoint
+    ///       was written by a concurrent writer.
+    ///     - This function uses [`crate::ParquetHandler::write_parquet_file`] and
+    ///       [`crate::StorageHandler::head`], which may not be implemented by all engines. If you
+    ///       are using the default engine, make sure to build it with the multi-threaded executor
+    ///       if you want to use this method.
+    ///
+    /// [`CheckpointSpec`]: crate::checkpoint::CheckpointSpec
+    ///
+    /// Note: There is currently no public api for callers to determine whether a table supports V2
+    /// checkpoints directly. Tracked in <https://github.com/delta-io/delta-kernel-rs/issues/2450>.
+    #[instrument(
+        parent = &self.span,
+        name = "snap.checkpoint",
+        skip_all,
+        fields(report, operation_id = %MetricId::new(), version = self.version(), outcome, mode,
+            duration_ns, size_in_bytes, num_add_files, num_remove_files, num_actions, num_sidecars,
+            log_tail_input_duration_ns, checkpoint_input_duration_ns, reconciliation_duration_ns,
+            stats_transform_duration_ns, output_preparation_duration_ns,
+            num_actions_from_log_tail, num_actions_from_checkpoint,
+            parquet_write_duration_ns, verification_duration_ns, bytes_written, num_sidecars_written),
+        err
+    )]
+    pub fn checkpoint(
+        self: &SnapshotRef,
+        engine: &dyn Engine,
+        spec: Option<&CheckpointSpec>,
+    ) -> Result<(CheckpointWriteResult, SnapshotRef)> {
+        let start = Instant::now();
+        let span = tracing::Span::current();
+        if self.log_segment.checkpoint_version == Some(self.log_segment.end_version) {
+            info!(
+                "Checkpoint already exists for snapshot version {}",
+                self.version()
+            );
+            span.record("outcome", CheckpointWriteOutcome::AlreadyExists.as_ref());
+            return Ok((CheckpointWriteResult::AlreadyExists, Arc::clone(self)));
+        }
+        info!(
+            "Writing checkpoint for snapshot version {} with spec {:?}",
+            self.version(),
+            spec
+        );
+
+        // Reject before validating `spec` so this error wins regardless of the requested format.
+        ensure_standalone_checkpoint_supported(self.table_configuration())?;
+
+        let v2_supported = self
+            .table_configuration()
+            .is_feature_supported(&TableFeature::V2Checkpoint);
+        match spec {
+            Some(CheckpointSpec::V2(cfg)) => {
+                if !v2_supported {
+                    return Err(Error::Kernel(KernelError::checkpoint_write(
+                        "CheckpointSpec::V2 requires the v2Checkpoint table feature to be supported",
+                    )));
+                }
+                if let V2CheckpointConfig::WithSidecar {
+                    file_actions_per_sidecar_hint: Some(0),
+                } = cfg
+                {
+                    return Err(Error::Kernel(KernelError::checkpoint_write(
+                        "file_actions_per_sidecar_hint must be greater than 0",
+                    )));
+                }
+            }
+            Some(CheckpointSpec::V1) if v2_supported => {
+                // TODO: remove this once we support writing V1 checkpoints even if table supports
+                // v2Checkpoint See <https://github.com/delta-io/delta-kernel-rs/issues/2454>.
+                return Err(Error::Kernel(KernelError::unsupported(
+                    "Kernel does not support writing V1 checkpoints when the table supports v2Checkpoint",
+                )));
+            }
+            _ => {}
+        }
+
+        let mode = match spec {
+            Some(CheckpointSpec::V2(V2CheckpointConfig::WithSidecar { .. })) => {
+                CheckpointWriteMode::V2WithSidecars
+            }
+            _ if v2_supported => CheckpointWriteMode::V2WithoutSidecars,
+            _ => CheckpointWriteMode::V1,
+        };
+        span.record("mode", mode.as_ref());
+
+        let metrics = crate::checkpoint::metrics::CheckpointMetrics::new(&span);
+        let _metrics_report = metrics.report_on_drop(span.clone());
+        let writer = Arc::clone(self).create_checkpoint_writer(engine)?;
+
+        let write_result = match spec {
+            Some(CheckpointSpec::V2(V2CheckpointConfig::WithSidecar {
+                file_actions_per_sidecar_hint,
+            })) => {
+                let hint =
+                    file_actions_per_sidecar_hint.unwrap_or(DEFAULT_FILE_ACTIONS_PER_SIDECAR_HINT);
+                writer.write_v2_checkpoint_with_sidecars(engine, hint, metrics.clone())
+            }
+            _ => writer.write_checkpoint_without_sidecars(engine, metrics.clone()),
+        };
+
+        let info = match write_result {
+            Ok(info) => info,
+            Err(KernelError::FileAlreadyExists(_)) => {
+                // NOTE: Per write_parquet_file's documentation, it should silently overwrite
+                // existing files, so we log a warning but still return the correct result.
+                warn!(
+                    "ParquetHandler::write_parquet_file unexpectedly failed on \
+                    FileAlreadyExists for version {}",
+                    self.version()
+                );
+                span.record("outcome", CheckpointWriteOutcome::AlreadyExists.as_ref());
+                return Ok((CheckpointWriteResult::AlreadyExists, Arc::clone(self)));
+            }
+            Err(e) => return Err(Error::Kernel(e)),
+        };
+
+        // Freeze duration before hint publication. ReportGeneratorLayer waits for the final API
+        // result, so hint and snapshot errors retain the checkpoint data duration.
+        span.record(
+            "duration_ns",
+            u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX),
+        );
+        // TODO(#3828): Report separate outcome and duration metrics for `_last_checkpoint`
+        // publication.
+        writer.finalize(engine, &info.last_checkpoint_stats)?;
+
+        let checkpoint_log_path = ParsedLogPath::new(info.file_meta).ok_or_else(|| {
+            KernelError::internal_error("Checkpoint path could not be parsed as a log path")
+        })?;
+        let checkpoint_type = match mode {
+            CheckpointWriteMode::NotAttempted => {
+                return Err(KernelError::internal_error(
+                    "a successful checkpoint write must select a checkpoint mode",
+                )
+                .into());
+            }
+            CheckpointWriteMode::V1 => SelectedCheckpointType::V1,
+            CheckpointWriteMode::V2WithoutSidecars | CheckpointWriteMode::V2WithSidecars => {
+                SelectedCheckpointType::V2
+            }
+        };
+        let new_log_segment = self
+            .log_segment
+            .try_new_with_checkpoint(checkpoint_log_path)?;
+        // Carry only an at-version CRC forward: the checkpoint drops the commits below it, so a
+        // stale base could no longer be advanced over them.
+        let mut new_snapshot = Snapshot::new_with_crc(
+            new_log_segment,
+            self.table_configuration().clone(),
+            self.crc_at_version().cloned(),
+            self.built_as_latest,
+            false, /* skipped_new_checkpoints */
+        )?;
+        new_snapshot.retained_checkpoint_type = Some(checkpoint_type);
+        let new_snapshot = Arc::new(new_snapshot);
+        span.record(
+            "size_in_bytes",
+            info.last_checkpoint_stats.size_in_bytes as u64,
+        );
+        span.record(
+            "num_add_files",
+            info.last_checkpoint_stats.num_of_add_files as u64,
+        );
+        span.record("num_remove_files", info.num_remove_files);
+        span.record("num_actions", info.last_checkpoint_stats.num_actions as u64);
+        span.record("num_sidecars", info.num_sidecars);
+        Ok((CheckpointWriteResult::Written, new_snapshot))
+    }
+
+    /// Publishes all catalog commits at this table version. Applicable only to catalog-managed
+    /// tables. This method is a no-op for filesystem-managed tables with no catalog commits to
+    /// publish.
+    ///
+    /// Publishing copies ratified catalog commits to the Delta log as published Delta files,
+    /// reducing catalog storage requirements and enabling some table maintenance operations,
+    /// like checkpointing.
+    ///
+    /// The returned snapshot uses published paths for commits known to be published, even when
+    /// no new commits need copying. Each replaced reference carries the published file's size and
+    /// modification time, read from storage.
+    ///
+    /// The input snapshot keeps its original paths. Use the returned snapshot for reads after
+    /// staged commit files are removed.
+    ///
+    /// # Parameters
+    ///
+    /// - `engine`: The engine to use for publishing commits
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if publication or reading the published files' metadata fails, or if there
+    /// are catalog commits that need publishing but the table or committer don't support
+    /// publishing. Publication may have succeeded even if a metadata read fails.
+    ///
+    /// # See Also
+    ///
+    /// - [`Committer::publish`]
+    #[instrument(parent = &self.span, name = "snap.publish", skip_all, err)]
+    pub fn publish(
+        self: &SnapshotRef,
+        engine: &dyn Engine,
+        committer: &dyn Committer,
+    ) -> Result<SnapshotRef> {
+        // TODO(#3929): Emit metrics for commits submitted, metadata lookups, duration, and outcome.
+        let unpublished_catalog_commits = self.log_segment().get_unpublished_catalog_commits()?;
+
+        let max_published_version = if unpublished_catalog_commits.is_empty() {
+            if !self.table_configuration().is_catalog_managed() {
+                return Ok(Arc::clone(self));
+            }
+            self.log_segment().listed.max_published_version
+        } else {
+            require!(
+                unpublished_catalog_commits
+                    .array_windows()
+                    .all(|[a, b]| a.version() + 1 == b.version()),
+                Error::Kernel(KernelError::generic(format!(
+                    "Expected ordered and contiguous unpublished catalog commits. \
+                 Got: {unpublished_catalog_commits:?}"
+                )))
+            );
+
+            require!(
+                self.table_configuration().is_catalog_managed(),
+                Error::Kernel(KernelError::generic(
+                    "There are catalog commits that need publishing, but the table is not catalog-managed.",
+                ))
+            );
+
+            require!(
+                committer.is_catalog_committer(),
+                Error::Kernel(KernelError::generic(
+                    "There are catalog commits that need publishing, but the committer is not a catalog committer.",
+                ))
+            );
+
+            let publish_metadata =
+                PublishMetadata::try_new(self.version(), unpublished_catalog_commits)?;
+
+            committer.publish(engine, publish_metadata)?;
+            Some(self.version())
+        };
+
+        let Some(log_segment) = self
+            .log_segment()
+            .new_as_published(engine, max_published_version)?
+        else {
+            return Ok(Arc::clone(self));
+        };
+
+        Ok(Arc::new(Snapshot::new_with_crc(
+            log_segment,
+            self.table_configuration().clone(),
+            self.base_crc().cloned(),
+            self.built_as_latest,
+            self.skipped_new_checkpoints,
+        )?))
+    }
+}
+
+// TODO: unify this and lots of stuff in LogSegment tests and test_utils.
+#[cfg(test)]
+async fn commit(
+    table_root: impl AsRef<str>,
+    store: &crate::object_store::memory::InMemory,
+    version: Version,
+    commit: Vec<serde_json::Value>,
+) {
+    let commit_data = commit
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<String>>()
+        .join("\n");
+    test_utils::add_commit(table_root, store, version, commit_data)
+        .await
+        .unwrap();
 }
 
 #[cfg(test)]
 mod tests {
+    use std::cell::{Cell, RefCell};
     use std::path::PathBuf;
     use std::sync::Arc;
 
+    use bytes::Bytes;
     use rstest::rstest;
     use serde_json::json;
-    use test_utils::table_builder::{FeatureSet, LogState, TestTableBuilder, VersionTarget};
+    use test_utils::table_builder::{
+        FeatureSet, LogState, TestTableBuilder, VersionTarget, checkpoint_json_stats, unpartitioned,
+    };
     use test_utils::{add_commit, delta_path_for_version};
 
-    use super::*;
+    use super::{commit, *};
     use crate::actions::{DomainMetadata, Protocol};
     use crate::arrow::array::StringArray;
     use crate::arrow::record_batch::RecordBatch;
-    use crate::committer::FileSystemCommitter;
+    use crate::committer::{CommitMetadata, CommitResponse, FileSystemCommitter};
+    use crate::engine::CountingEngine;
     use crate::engine::arrow_data::ArrowEngineData;
-    use crate::engine::default::executor::tokio::{
-        TokioBackgroundExecutor, TokioMultiThreadExecutor,
-    };
-    use crate::engine::default::filesystem::ObjectStoreStorageHandler;
-    use crate::engine::default::{DefaultEngine, DefaultEngineBuilder};
     use crate::engine::sync::SyncEngine;
     use crate::last_checkpoint_hint::LastCheckpointHint;
     use crate::log_segment::LogSegment;
     use crate::log_segment_files::LogSegmentFiles;
-    use crate::object_store::local::LocalFileSystem;
+    use crate::object_store::ObjectStoreExt as _;
     use crate::object_store::memory::InMemory;
     use crate::object_store::path::Path;
-    use crate::object_store::ObjectStoreExt as _;
     use crate::parquet::arrow::ArrowWriter;
     use crate::path::{LogPathFileType, ParsedLogPath};
-    use crate::schema::{DataType, StructField, StructType};
+    use crate::schema::{DataType, StructField, StructType, schema, schema_ref};
     use crate::table_features::{
         TABLE_FEATURES_MIN_READER_VERSION, TABLE_FEATURES_MIN_WRITER_VERSION,
     };
     use crate::table_properties::ENABLE_IN_COMMIT_TIMESTAMPS;
     use crate::transaction::create_table::create_table;
-    use crate::utils::test_utils::{assert_result_error_with_message, string_array_to_engine_data};
+    use crate::unit_test_utils::{
+        Action, MockProtocolBuilder, MockTableConfigurationBuilder,
+        assert_result_error_with_message, create_log_path, metadata_action, serialize_actions,
+        string_array_to_engine_data,
+    };
+    use crate::utils::FoldWithOption as _;
+    use crate::{FilteredEngineData, KernelError, Result};
+
+    /// Records publication requests and optionally fails once. Tests supply destination files.
+    #[derive(Default)]
+    struct RecordingPublishCommitter {
+        calls: RefCell<Vec<Vec<Version>>>,
+        fail_once: Cell<bool>,
+    }
+
+    impl Committer for RecordingPublishCommitter {
+        fn commit(
+            &self,
+            _: &dyn Engine,
+            _: Box<dyn KernelResultIterator<FilteredEngineData> + '_>,
+            _: CommitMetadata,
+        ) -> KernelResult<CommitResponse> {
+            panic!("publication must not commit a transaction")
+        }
+
+        fn is_catalog_committer(&self) -> bool {
+            true
+        }
+
+        fn publish(&self, _: &dyn Engine, metadata: PublishMetadata) -> KernelResult<()> {
+            self.calls.borrow_mut().push(
+                metadata
+                    .commits_to_publish()
+                    .iter()
+                    .map(|commit| commit.version())
+                    .collect(),
+            );
+            assert_eq!(metadata.publish_version(), 2);
+            if self.fail_once.replace(false) {
+                return Err(KernelError::generic("injected publication failure"));
+            }
+            Ok(())
+        }
+    }
+
+    /// Builds a version 2 snapshot with checkpoint 0 and staged commits 1 and 2, without I/O.
+    fn snapshot_with_staged_commits(
+        max_published_version: Option<Version>,
+        crc_version: Option<Version>,
+        observed_crc: bool,
+    ) -> SnapshotRef {
+        let table_root = Url::parse("memory:///publication/").unwrap();
+        let commits: Vec<_> = [1, 2]
+            .into_iter()
+            .map(|version| {
+                let mut commit = ParsedLogPath::create_parsed_staged_commit(&table_root, version);
+                commit.location.size = 100 + version;
+                commit.location.last_modified = 1000 + version as i64;
+                commit
+            })
+            .collect();
+        let checkpoint = create_log_path(
+            "memory:///publication/_delta_log/00000000000000000000.checkpoint.parquet",
+        );
+        let segment = LogSegment::try_new(
+            LogSegmentFiles {
+                latest_commit_file: commits.last().cloned(),
+                ascending_commit_files: commits,
+                checkpoint_parts: vec![checkpoint],
+                latest_crc_file: observed_crc
+                    .then(|| ParsedLogPath::create_parsed_crc(&table_root, 0)),
+                max_published_version,
+                ..Default::default()
+            },
+            table_root.join("_delta_log/").unwrap(),
+            Some(2),
+            Some(LastCheckpointHint {
+                version: 0,
+                size: 17,
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+        let configuration = MockTableConfigurationBuilder::new()
+            .with_table_root(&table_root)
+            .with_version(2)
+            .with_properties([(ENABLE_IN_COMMIT_TIMESTAMPS, "true")])
+            .with_protocol(
+                MockProtocolBuilder::new()
+                    .with_features([
+                        TableFeature::CatalogManaged,
+                        TableFeature::InCommitTimestamp,
+                    ])
+                    .build(),
+            )
+            .build();
+        let crc = crc_version.map(|version| {
+            Arc::new(Crc {
+                version,
+                metadata: configuration.metadata().clone(),
+                protocol: configuration.protocol().clone(),
+                ..Default::default()
+            })
+        });
+        Arc::new(Snapshot::new_with_crc(segment, configuration, crc, true, true).unwrap())
+    }
+
+    fn engine_with_published_commits() -> SyncEngine {
+        let engine = SyncEngine::in_memory();
+        let storage = engine.storage_handler();
+        for version in [1, 2] {
+            let location = Url::parse(&format!(
+                "memory:///publication/_delta_log/{version:020}.json"
+            ))
+            .unwrap();
+            storage
+                .put(&location, Bytes::from(vec![b' '; version]), false)
+                .unwrap();
+        }
+        engine
+    }
+
+    fn assert_published_references_match_storage(snapshot: &Snapshot, engine: &dyn Engine) {
+        let listed = &snapshot.log_segment().listed;
+        let storage = engine.storage_handler();
+        for file in listed
+            .ascending_commit_files
+            .iter()
+            .chain(listed.latest_commit_file.iter())
+        {
+            assert_eq!(file.file_type, LogPathFileType::Commit);
+            assert_eq!(
+                file.location,
+                storage.head(&file.location.location).unwrap()
+            );
+        }
+    }
+
+    #[rstest]
+    #[case::both_commits_need_publishing(None, vec![vec![1, 2]])]
+    #[case::commit_2_needs_publishing(Some(1), vec![vec![2]])]
+    #[case::all_commits_already_published(Some(2), vec![])]
+    fn test_publish_replaces_staged_paths_and_preserves_snapshot_metadata(
+        #[case] max_published_version: Option<Version>,
+        #[case] expected_calls: Vec<Vec<Version>>,
+        #[values(None, Some(0), Some(2))] crc_version: Option<Version>,
+        #[values(false, true)] observed_crc: bool,
+    ) {
+        // GIVEN: staged paths for commits 1 and 2, with publication recorded for neither,
+        // one, or both commits.
+        let source = snapshot_with_staged_commits(max_published_version, crc_version, observed_crc);
+        let engine = engine_with_published_commits();
+        let original_segment = source.log_segment().clone();
+        let committer = RecordingPublishCommitter::default();
+
+        // WHEN: publish the remaining commits and return a snapshot with published paths.
+        let published = source.publish(&engine, &committer).unwrap();
+
+        // THEN: request publication only for unpublished commits; keep version, metadata, and CRC.
+        assert_eq!(*committer.calls.borrow(), expected_calls);
+        assert_eq!(published.version(), source.version());
+        assert_eq!(
+            published.table_configuration(),
+            source.table_configuration()
+        );
+        assert_eq!(published.built_as_latest, source.built_as_latest);
+        assert_eq!(
+            published.skipped_new_checkpoints,
+            source.skipped_new_checkpoints
+        );
+        let actual = published.log_segment();
+        assert_eq!(actual.listed.max_published_version, Some(2));
+        assert_eq!(
+            actual.checkpoint_version,
+            original_segment.checkpoint_version
+        );
+        assert_eq!(
+            actual.listed.checkpoint_parts,
+            original_segment.listed.checkpoint_parts
+        );
+        assert_eq!(
+            actual.last_checkpoint_metadata,
+            original_segment.last_checkpoint_metadata
+        );
+        assert_eq!(
+            actual.listed.latest_crc_file,
+            original_segment.listed.latest_crc_file
+        );
+        assert_eq!(
+            actual
+                .listed
+                .ascending_commit_files
+                .iter()
+                .map(|file| file.version)
+                .collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+        assert_eq!(
+            actual.listed.latest_commit_file.as_ref(),
+            actual.listed.ascending_commit_files.last()
+        );
+        assert_published_references_match_storage(&published, &engine);
+        match (published.base_crc(), source.base_crc()) {
+            (Some(actual), Some(expected)) => assert!(Arc::ptr_eq(actual, expected)),
+            (None, None) => {}
+            _ => panic!("publication changed the retained CRC"),
+        }
+        assert_eq!(published.crc_at_version().is_some(), crc_version == Some(2));
+        assert_eq!(source.log_segment(), &original_segment);
+
+        // Publishing the returned snapshot again must neither copy files nor create a new snapshot.
+        let counting = CountingEngine::new_no_io(Arc::new(SyncEngine::new()));
+        let repeated = published.publish(&counting, &committer).unwrap();
+        assert!(Arc::ptr_eq(&published, &repeated));
+        assert_eq!(*committer.calls.borrow(), expected_calls);
+    }
+
+    /// At version 2, checkpoint 2 supplies all log actions, leaving `ascending_commit_files` empty.
+    /// `latest_commit_file` still names staged commit 2 because timestamp reads need `commitInfo`.
+    /// `publish()` must replace that path when version 2 is published, even with no commits to
+    /// copy.
+    #[rstest]
+    fn test_publish_with_checkpoint_at_snapshot_version(
+        #[values(None, Some(0), Some(1), Some(2))] published_through: Option<Version>,
+    ) {
+        // GIVEN: checkpoint 2 and a staged latest_commit_file, with no at-version CRC.
+        let source = snapshot_with_staged_commits(published_through, None, false);
+        let engine = engine_with_published_commits();
+        let segment = source
+            .log_segment()
+            .try_new_with_checkpoint(create_log_path(
+                "memory:///publication/_delta_log/00000000000000000002.checkpoint.parquet",
+            ))
+            .unwrap();
+        let source = Arc::new(
+            Snapshot::new_with_crc(
+                segment,
+                source.table_configuration().clone(),
+                None,
+                false,
+                false,
+            )
+            .unwrap(),
+        );
+        let original_segment = source.log_segment().clone();
+        let engine = CountingEngine::new(Arc::new(engine));
+
+        // WHEN: publish with nothing left in ascending_commit_files to copy.
+        let result = source
+            .publish(&engine, &FileSystemCommitter::new())
+            .unwrap();
+        if published_through != Some(2) {
+            engine.assert_no_io();
+        }
+
+        // THEN: replace latest_commit_file only if version 2 is known to be published.
+        assert!(
+            result
+                .log_segment()
+                .listed
+                .ascending_commit_files
+                .is_empty()
+        );
+        assert_eq!(
+            result.log_segment().listed.max_published_version,
+            published_through
+        );
+        let latest = result
+            .log_segment()
+            .listed
+            .latest_commit_file
+            .as_ref()
+            .unwrap();
+        if published_through == Some(2) {
+            assert_published_references_match_storage(&result, &engine);
+            result.log_segment().validate_published().unwrap();
+        } else {
+            assert_eq!(latest.file_type, LogPathFileType::StagedCommit);
+            assert!(result.log_segment().validate_published().is_err());
+            assert!(Arc::ptr_eq(&source, &result));
+        }
+        assert_eq!(source.log_segment(), &original_segment);
+    }
+
+    #[test]
+    fn test_publish_retry_after_committer_failure() {
+        // GIVEN: commit 1 is published, and the committer fails its first attempt to publish 2.
+        let source = snapshot_with_staged_commits(Some(1), Some(0), true);
+        let engine = CountingEngine::new(Arc::new(engine_with_published_commits()));
+        let original_segment = source.log_segment().clone();
+        let committer = RecordingPublishCommitter {
+            fail_once: Cell::new(true),
+            ..Default::default()
+        };
+
+        // WHEN: publication fails.
+        let result = source.publish(&engine, &committer);
+
+        // THEN: report the failure and leave the input snapshot unchanged.
+        assert_result_error_with_message(result, "injected publication failure");
+        assert_eq!(source.log_segment(), &original_segment);
+        engine.assert_no_io();
+
+        // WHEN: retry publication from the same input snapshot.
+        let result = source.publish(&engine, &committer).unwrap();
+
+        // THEN: retry commit 2 and return published paths for both commits.
+        assert_eq!(*committer.calls.borrow(), vec![vec![2], vec![2]]);
+        assert_eq!(result.log_segment().listed.max_published_version, Some(2));
+        assert_published_references_match_storage(&result, &engine);
+        assert_eq!(source.log_segment(), &original_segment);
+    }
+
+    #[rstest]
+    #[case::after_committer_success(Some(1), 1)]
+    #[case::already_published(Some(2), 0)]
+    fn test_publish_retry_after_missing_published_file(
+        #[case] max_published_version: Option<Version>,
+        #[case] calls_per_attempt: usize,
+    ) {
+        // GIVEN: commit 1 exists, but commit 2 is missing from storage.
+        let source = snapshot_with_staged_commits(max_published_version, None, false);
+        let engine = engine_with_published_commits();
+        let original_segment = source.log_segment().clone();
+        let destination = original_segment
+            .log_root
+            .join("00000000000000000002.json")
+            .unwrap();
+        let storage = engine.storage_handler();
+        storage.delete(&destination).unwrap();
+        let committer = RecordingPublishCommitter::default();
+
+        // WHEN: resolve the published references while commit 2 is missing.
+        let result = source.publish(&engine, &committer);
+
+        // THEN: report the missing file and leave the original segment unchanged.
+        assert!(matches!(
+            result,
+            Err(Error::Kernel(KernelError::FileNotFound(_)))
+        ));
+        assert_eq!(*committer.calls.borrow(), vec![vec![2]; calls_per_attempt]);
+        assert_eq!(source.log_segment(), &original_segment);
+
+        // WHEN: restore commit 2 and retry from the same snapshot.
+        storage
+            .put(&destination, Bytes::from_static(b"published"), false)
+            .unwrap();
+        let published = source.publish(&engine, &committer).unwrap();
+
+        // THEN: return destination metadata, repeating publication if it was needed.
+        assert_published_references_match_storage(&published, &engine);
+        assert_eq!(
+            *committer.calls.borrow(),
+            vec![vec![2]; 2 * calls_per_attempt]
+        );
+    }
+
+    #[rstest]
+    #[case::filesystem_table(false, true, "table is not catalog-managed")]
+    #[case::filesystem_committer(true, false, "committer is not a catalog committer")]
+    fn test_publish_rejects_unsupported_table_or_committer(
+        #[case] catalog_managed: bool,
+        #[case] catalog_committer: bool,
+        #[case] error: &str,
+    ) {
+        // GIVEN: commit 2 needs publishing, with a non-catalog table or FileSystemCommitter.
+        let mut source = snapshot_with_staged_commits(Some(1), None, false);
+        if !catalog_managed {
+            Arc::get_mut(&mut source).unwrap().table_configuration =
+                MockTableConfigurationBuilder::new()
+                    .with_table_root("memory:///publication/")
+                    .with_version(2)
+                    .build();
+        }
+        let recording = RecordingPublishCommitter::default();
+        let filesystem = FileSystemCommitter::new();
+        let committer: &dyn Committer = if catalog_committer {
+            &recording
+        } else {
+            &filesystem
+        };
+        let engine = CountingEngine::new_no_io(Arc::new(SyncEngine::new()));
+
+        // WHEN: attempt to publish the snapshot.
+        let result = source.publish(&engine, committer);
+
+        // THEN: reject the unsupported table or committer before copying any files.
+        assert_result_error_with_message(result, error);
+        assert!(recording.calls.borrow().is_empty());
+    }
+
+    #[rstest]
+    #[case::gap(true, "ordered and contiguous")]
+    #[case::missing_snapshot_version(false, "must end with snapshot version")]
+    fn test_publish_rejects_missing_commit_versions(#[case] gap: bool, #[case] error: &str) {
+        // GIVEN: a version 2 snapshot whose unpublished commit versions are [0, 2] or [1].
+        let mut source = snapshot_with_staged_commits(None, None, false);
+        let files = &mut Arc::get_mut(&mut source)
+            .unwrap()
+            .log_segment
+            .listed
+            .ascending_commit_files;
+        if gap {
+            files[0] = ParsedLogPath::create_parsed_staged_commit(
+                &Url::parse("memory:///publication/").unwrap(),
+                0,
+            );
+        } else {
+            files.pop();
+        }
+        let committer = RecordingPublishCommitter::default();
+        let engine = CountingEngine::new_no_io(Arc::new(SyncEngine::new()));
+
+        // WHEN: attempt to publish with a missing version or missing final commit.
+        let result = source.publish(&engine, &committer);
+
+        // THEN: reject the incomplete commit list before calling the committer.
+        assert_result_error_with_message(result, error);
+        assert!(committer.calls.borrow().is_empty());
+    }
+
+    #[test]
+    fn test_publish_returns_original_filesystem_snapshot() {
+        // GIVEN: a filesystem-managed snapshot containing only published commit paths.
+        let mut source = snapshot_with_staged_commits(Some(2), None, false);
+        let engine = engine_with_published_commits();
+        let snapshot = Arc::get_mut(&mut source).unwrap();
+        snapshot.table_configuration = MockTableConfigurationBuilder::new()
+            .with_table_root("memory:///publication/")
+            .with_version(2)
+            .build();
+        snapshot.log_segment = snapshot
+            .log_segment
+            .new_as_published(&engine, Some(2))
+            .unwrap()
+            .unwrap();
+        let engine = CountingEngine::new_no_io(Arc::new(SyncEngine::new()));
+
+        // WHEN: call publish without any catalog commits to copy.
+        let result = source
+            .publish(&engine, &FileSystemCommitter::new())
+            .unwrap();
+
+        // THEN: return the original snapshot.
+        assert!(Arc::ptr_eq(&source, &result));
+    }
 
     /// Helper function to create a commitInfo action with optional ICT
     fn create_commit_info(timestamp: i64, ict: Option<i64>) -> serde_json::Value {
@@ -1409,29 +2847,39 @@ mod tests {
     fn create_snapshot_with_commit_file_absent_from_log_segment(
         url: &Url,
         table_cfg: TableConfiguration,
-    ) -> DeltaResult<Snapshot> {
+    ) -> Result<Snapshot> {
         // Create a log segment with only checkpoint and no commit file (simulating scenario
         // where a checkpoint exists but the commit file has been cleaned up)
-        let checkpoint_parts = vec![ParsedLogPath::try_from(crate::FileMeta {
-            location: url.join("_delta_log/00000000000000000000.checkpoint.parquet")?,
-            last_modified: 0,
-            size: 100,
-        })?
-        .unwrap()];
+        let checkpoint_parts = vec![
+            ParsedLogPath::new(crate::FileMeta {
+                location: url
+                    .join("_delta_log/00000000000000000000.checkpoint.parquet")
+                    .map_err(KernelError::from)?,
+                last_modified: 0,
+                size: 100,
+            })
+            .unwrap(),
+        ];
 
         let listed_files = LogSegmentFiles {
             checkpoint_parts,
             ..Default::default()
         };
 
-        let log_segment =
-            LogSegment::try_new(listed_files, url.join("_delta_log/")?, Some(0), None)?;
+        let log_segment = LogSegment::try_new(
+            listed_files,
+            url.join("_delta_log/").map_err(KernelError::from)?,
+            Some(0),
+            None,
+        )?;
 
-        Ok(Snapshot::new_with_crc(
+        Snapshot::new_with_crc(
             log_segment,
             table_cfg,
-            Arc::new(LazyCrc::new(None)),
-        ))
+            None,  /* crc */
+            false, /* built_as_latest */
+            false, /* skipped_new_checkpoints */
+        )
     }
 
     #[test]
@@ -1471,358 +2919,6 @@ mod tests {
         assert_eq!(snapshot.schema(), expected);
     }
 
-    // TODO: unify this and lots of stuff in LogSegment tests and test_utils.
-    async fn commit(
-        table_root: impl AsRef<str>,
-        store: &InMemory,
-        version: Version,
-        commit: Vec<serde_json::Value>,
-    ) {
-        let commit_data = commit
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<String>>()
-            .join("\n");
-        add_commit(table_root, store, version, commit_data)
-            .await
-            .unwrap();
-    }
-
-    // interesting cases for testing Snapshot::new_from:
-    // 1. new version < existing version
-    // 2. new version == existing version
-    // 3. new version > existing version AND
-    //   a. log segment hasn't changed
-    //   b. log segment for old..=new version has a checkpoint (with new protocol/metadata)
-    //   b. log segment for old..=new version has no checkpoint
-    //     i. commits have (new protocol, new metadata)
-    //     ii. commits have (new protocol, no metadata)
-    //     iii. commits have (no protocol, new metadata)
-    //     iv. commits have (no protocol, no metadata)
-    #[tokio::test]
-    async fn test_snapshot_new_from() -> DeltaResult<()> {
-        let path =
-            std::fs::canonicalize(PathBuf::from("./tests/data/table-with-dv-small/")).unwrap();
-        let url = url::Url::from_directory_path(path).unwrap();
-
-        let engine = SyncEngine::new();
-        let old_snapshot = Snapshot::builder_for(url.clone())
-            .at_version(1)
-            .build(&engine)
-            .unwrap();
-        // 1. new version < existing version: error
-        let snapshot_res = Snapshot::builder_from(old_snapshot.clone())
-            .at_version(0)
-            .build(&engine);
-        assert!(matches!(
-            snapshot_res,
-            Err(Error::Generic(msg)) if msg == "Requested snapshot version 0 is older than snapshot hint version 1"
-        ));
-
-        // 2. new version == existing version
-        let snapshot = Snapshot::builder_from(old_snapshot.clone())
-            .at_version(1)
-            .build(&engine)
-            .unwrap();
-        let expected = old_snapshot.clone();
-        assert_eq!(snapshot, expected);
-
-        // tests Snapshot::new_from by:
-        // 1. creating a snapshot with new API for commits 0..=2 (based on old snapshot at 0)
-        // 2. comparing with a snapshot created directly at version 2
-        //
-        // the commits tested are:
-        // - commit 0 -> base snapshot at this version
-        // - commit 1 -> final snapshots at this version
-        //
-        // in each test we will modify versions 1 and 2 to test different scenarios
-        fn test_new_from(store: Arc<InMemory>) -> DeltaResult<()> {
-            let table_root = "memory:///";
-            let engine = DefaultEngineBuilder::new(store).build();
-            let base_snapshot = Snapshot::builder_for(table_root)
-                .at_version(0)
-                .build(&engine)?;
-            let snapshot = Snapshot::builder_from(base_snapshot.clone())
-                .at_version(1)
-                .build(&engine)?;
-            let expected = Snapshot::builder_for(table_root)
-                .at_version(1)
-                .build(&engine)?;
-            assert_eq!(snapshot, expected);
-            Ok(())
-        }
-
-        // for (3) we will just engineer custom log files
-        let store = Arc::new(InMemory::new());
-        // everything will have a starting 0 commit with commitInfo, protocol, metadata
-        let commit0 = vec![
-            json!({
-                "commitInfo": {
-                    "timestamp": 1587968586154i64,
-                    "operation": "WRITE",
-                    "operationParameters": {"mode":"ErrorIfExists","partitionBy":"[]"},
-                    "isBlindAppend":true
-                }
-            }),
-            json!({
-                "protocol": {
-                    "minReaderVersion": 1,
-                    "minWriterVersion": 2
-                }
-            }),
-            json!({
-                "metaData": {
-                    "id":"5fba94ed-9794-4965-ba6e-6ee3c0d22af9",
-                    "format": {
-                        "provider": "parquet",
-                        "options": {}
-                    },
-                    "schemaString": "{\"type\":\"struct\",\"fields\":[{\"name\":\"id\",\"type\":\"integer\",\"nullable\":true,\"metadata\":{}},{\"name\":\"val\",\"type\":\"string\",\"nullable\":true,\"metadata\":{}}]}",
-                    "partitionColumns": [],
-                    "configuration": {},
-                    "createdTime": 1587968585495i64
-                }
-            }),
-        ];
-        let table_root = "memory:///";
-        commit(table_root, store.as_ref(), 0, commit0.clone()).await;
-        // 3. new version > existing version
-        // a. no new log segment
-        let engine = DefaultEngineBuilder::new(Arc::new(store.fork())).build();
-        let base_snapshot = Snapshot::builder_for(table_root)
-            .at_version(0)
-            .build(&engine)?;
-        let snapshot = Snapshot::builder_from(base_snapshot.clone()).build(&engine)?;
-        let expected = Snapshot::builder_for(table_root)
-            .at_version(0)
-            .build(&engine)?;
-        assert_eq!(snapshot, expected);
-        // version exceeds latest version of the table = err
-        assert!(matches!(
-            Snapshot::builder_from(base_snapshot.clone()).at_version(1).build(&engine),
-            Err(Error::Generic(msg)) if msg == "Requested snapshot version 1 is not available: no new commits were found after existing snapshot version 0"
-        ));
-
-        // b. log segment for old..=new version has a checkpoint (with new protocol/metadata)
-        let store_3a = store.fork();
-        let mut checkpoint1 = commit0.clone();
-        commit(table_root, &store_3a, 1, commit0.clone()).await;
-        checkpoint1[1] = json!({
-            "protocol": {
-                "minReaderVersion": 2,
-                "minWriterVersion": 5
-            }
-        });
-        checkpoint1[2]["partitionColumns"] = serde_json::to_value(["some_partition_column"])?;
-
-        let handler = engine.json_handler();
-        let json_strings: StringArray = checkpoint1
-            .into_iter()
-            .map(|json| json.to_string())
-            .collect::<Vec<_>>()
-            .into();
-        let parsed = handler
-            .parse_json(
-                string_array_to_engine_data(json_strings),
-                crate::actions::get_commit_schema().clone(),
-            )
-            .unwrap();
-        let checkpoint = ArrowEngineData::try_from_engine_data(parsed).unwrap();
-        let checkpoint: RecordBatch = checkpoint.into();
-
-        // Write the record batch to a Parquet file
-        let mut buffer = vec![];
-        let mut writer = ArrowWriter::try_new(&mut buffer, checkpoint.schema(), None)?;
-        writer.write(&checkpoint)?;
-        writer.close()?;
-
-        store_3a
-            .put(
-                &delta_path_for_version(1, "checkpoint.parquet"),
-                buffer.into(),
-            )
-            .await
-            .unwrap();
-        test_new_from(store_3a.into())?;
-
-        // c. log segment for old..=new version has no checkpoint
-        // i. commits have (new protocol, new metadata)
-        let store_3c_i = Arc::new(store.fork());
-        let mut commit1 = commit0.clone();
-        commit1[1] = json!({
-            "protocol": {
-                "minReaderVersion": 2,
-                "minWriterVersion": 5
-            }
-        });
-        commit1[2]["partitionColumns"] = serde_json::to_value(["some_partition_column"])?;
-        commit(table_root, store_3c_i.as_ref(), 1, commit1).await;
-        test_new_from(store_3c_i.clone())?;
-
-        // new commits AND request version > end of log
-        let engine = DefaultEngineBuilder::new(store_3c_i).build();
-        let base_snapshot = Snapshot::builder_for(table_root)
-            .at_version(0)
-            .build(&engine)?;
-        assert!(matches!(
-            Snapshot::builder_from(base_snapshot.clone()).at_version(2).build(&engine),
-            Err(Error::Generic(msg)) if msg == "LogSegment end version 1 not the same as the specified end version 2"
-        ));
-
-        // ii. commits have (new protocol, no metadata)
-        let store_3c_ii = store.fork();
-        let mut commit1 = commit0.clone();
-        commit1[1] = json!({
-            "protocol": {
-                "minReaderVersion": 2,
-                "minWriterVersion": 5
-            }
-        });
-        commit1.remove(2); // remove metadata
-        commit(table_root, &store_3c_ii, 1, commit1).await;
-        test_new_from(store_3c_ii.into())?;
-
-        // iii. commits have (no protocol, new metadata)
-        let store_3c_iii = store.fork();
-        let mut commit1 = commit0.clone();
-        commit1[2]["partitionColumns"] = serde_json::to_value(["some_partition_column"])?;
-        commit1.remove(1); // remove protocol
-        commit(table_root, &store_3c_iii, 1, commit1).await;
-        test_new_from(store_3c_iii.into())?;
-
-        // iv. commits have (no protocol, no metadata)
-        let store_3c_iv = store.fork();
-        let commit1 = vec![commit0[0].clone()];
-        commit(table_root, &store_3c_iv, 1, commit1).await;
-        test_new_from(store_3c_iv.into())?;
-
-        Ok(())
-    }
-
-    // test new CRC in new log segment (old log segment has old CRC)
-    #[tokio::test]
-    async fn test_snapshot_new_from_crc() -> Result<(), Box<dyn std::error::Error>> {
-        let store = Arc::new(InMemory::new());
-        let table_root = "memory:///";
-        let engine = DefaultEngineBuilder::new(store.clone()).build();
-        let protocol = |reader_version, writer_version| {
-            json!({
-                "protocol": {
-                    "minReaderVersion": reader_version,
-                    "minWriterVersion": writer_version
-                }
-            })
-        };
-        let metadata = json!({
-            "metaData": {
-                "id":"5fba94ed-9794-4965-ba6e-6ee3c0d22af9",
-                "format": {
-                    "provider": "parquet",
-                    "options": {}
-                },
-                "schemaString": "{\"type\":\"struct\",\"fields\":[{\"name\":\"id\",\"type\":\"integer\",\"nullable\":true,\"metadata\":{}},{\"name\":\"val\",\"type\":\"string\",\"nullable\":true,\"metadata\":{}}]}",
-                "partitionColumns": [],
-                "configuration": {},
-                "createdTime": 1587968585495i64
-            }
-        });
-        let commit0 = vec![
-            json!({
-                "commitInfo": {
-                    "timestamp": 1587968586154i64,
-                    "operation": "WRITE",
-                    "operationParameters": {"mode":"ErrorIfExists","partitionBy":"[]"},
-                    "isBlindAppend":true
-                }
-            }),
-            protocol(1, 1),
-            metadata.clone(),
-        ];
-        let commit1 = vec![
-            json!({
-                "commitInfo": {
-                    "timestamp": 1587968586154i64,
-                    "operation": "WRITE",
-                    "operationParameters": {"mode":"ErrorIfExists","partitionBy":"[]"},
-                    "isBlindAppend":true
-                }
-            }),
-            protocol(1, 2),
-        ];
-
-        // commit 0 and 1 jsons
-        commit(table_root, &store, 0, commit0.clone()).await;
-        commit(table_root, &store, 1, commit1).await;
-
-        // Test CRC handling during incremental snapshot update (v0 -> v1).
-        // The new log listing starts at v1, so the new log segment doesn't find 0.crc.
-        // a) Only 0.crc exists: resolve_crc falls back to old segment's 0.crc.
-        // b) Both 0.crc and 1.crc exist: resolve_crc picks up 1.crc.
-        let crc = json!({
-            "table_size_bytes": 100,
-            "num_files": 1,
-            "num_metadata": 1,
-            "num_protocol": 1,
-            "metadata": metadata,
-            "protocol": protocol(1, 1),
-        });
-
-        // put the old crc
-        let path = delta_path_for_version(0, "crc");
-        store.put(&path, crc.to_string().into()).await?;
-
-        // base snapshot is at version 0
-        let base_snapshot = Snapshot::builder_for(table_root)
-            .at_version(0)
-            .build(&engine)?;
-
-        // a) only 0.crc exists -- falls back to old segment's 0.crc
-        let snapshot = Snapshot::builder_from(base_snapshot.clone())
-            .at_version(1)
-            .build(&engine)?;
-        assert_eq!(
-            snapshot
-                .log_segment
-                .listed
-                .latest_crc_file
-                .as_ref()
-                .unwrap()
-                .version,
-            0
-        );
-
-        // b) both 0.crc and 1.crc exist -- resolve_crc picks up 1.crc
-        let path = delta_path_for_version(1, "crc");
-        let crc = json!({
-            "table_size_bytes": 100,
-            "num_files": 1,
-            "num_metadata": 1,
-            "num_protocol": 1,
-            "metadata": metadata,
-            "protocol": protocol(1, 2),
-        });
-        store.put(&path, crc.to_string().into()).await?;
-        let snapshot = Snapshot::builder_from(base_snapshot.clone())
-            .at_version(1)
-            .build(&engine)?;
-        let expected = Snapshot::builder_for(table_root)
-            .at_version(1)
-            .build(&engine)?;
-        assert_eq!(snapshot, expected);
-        assert_eq!(
-            snapshot
-                .log_segment
-                .listed
-                .latest_crc_file
-                .as_ref()
-                .unwrap()
-                .version,
-            1
-        );
-
-        Ok(())
-    }
-
     #[test]
     fn test_read_table_with_missing_last_checkpoint() {
         // this table doesn't have a _last_checkpoint file
@@ -1832,10 +2928,14 @@ mod tests {
         .unwrap();
         let url = url::Url::from_directory_path(path).unwrap();
 
-        let store = Arc::new(LocalFileSystem::new());
-        let executor = Arc::new(TokioBackgroundExecutor::new());
-        let storage = ObjectStoreStorageHandler::new(store, executor);
-        let cp = LastCheckpointHint::try_read(&storage, &url).unwrap();
+        let engine = SyncEngine::new();
+        let storage = engine.storage_handler();
+        let cp = LastCheckpointHint::try_read(
+            storage.as_ref(),
+            &url,
+            &SnapshotLoadMetricContext::for_test(),
+        )
+        .unwrap();
         assert!(cp.is_none());
     }
 
@@ -1843,12 +2943,8 @@ mod tests {
         let checkpoint = LastCheckpointHint {
             version: 1,
             size: 8,
-            parts: None,
             size_in_bytes: Some(21857),
-            num_of_add_files: None,
-            checkpoint_schema: None,
-            checksum: None,
-            tags: None,
+            ..Default::default()
         };
         let data = checkpoint.to_json_bytes();
         (data, checkpoint)
@@ -1890,10 +2986,15 @@ mod tests {
             .await
             .expect("put _last_checkpoint");
 
-        let executor = Arc::new(TokioBackgroundExecutor::new());
-        let storage = ObjectStoreStorageHandler::new(store, executor);
+        let engine = SyncEngine::new_with_store(store);
+        let storage = engine.storage_handler();
         let url = Url::parse("memory:///invalid/").expect("valid url");
-        let invalid = LastCheckpointHint::try_read(&storage, &url).expect("read last checkpoint");
+        let invalid = LastCheckpointHint::try_read(
+            storage.as_ref(),
+            &url,
+            &SnapshotLoadMetricContext::for_test(),
+        )
+        .expect("read last checkpoint");
         assert!(invalid.is_none())
     }
 
@@ -1920,15 +3021,19 @@ mod tests {
                 .expect("put _last_checkpoint");
         }
 
-        let executor = Arc::new(TokioBackgroundExecutor::new());
-        let storage = ObjectStoreStorageHandler::new(store, executor);
+        let engine = SyncEngine::new_with_store(store);
+        let storage = engine.storage_handler();
 
         // Test reading all checkpoints from the in memory file system for cases where the data is
         // valid, invalid and valid with tags.
         for (path_prefix, _, expected_result) in test_cases {
             let url = Url::parse(&format!("memory:///{path_prefix}/")).expect("valid url");
-            let result =
-                LastCheckpointHint::try_read(&storage, &url).expect("read last checkpoint");
+            let result = LastCheckpointHint::try_read(
+                storage.as_ref(),
+                &url,
+                &SnapshotLoadMetricContext::for_test(),
+            )
+            .expect("read last checkpoint");
             assert_eq!(result, expected_result);
         }
     }
@@ -1945,24 +3050,22 @@ mod tests {
 
         assert_eq!(snapshot.log_segment.listed.checkpoint_parts.len(), 1);
         assert_eq!(
-            ParsedLogPath::try_from(
+            ParsedLogPath::new(
                 snapshot.log_segment.listed.checkpoint_parts[0]
                     .location
                     .clone()
             )
-            .unwrap()
             .unwrap()
             .version,
             2,
         );
         assert_eq!(snapshot.log_segment.listed.ascending_commit_files.len(), 1);
         assert_eq!(
-            ParsedLogPath::try_from(
+            ParsedLogPath::new(
                 snapshot.log_segment.listed.ascending_commit_files[0]
                     .location
                     .clone()
             )
-            .unwrap()
             .unwrap()
             .version,
             3,
@@ -1970,119 +3073,81 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_domain_metadata() -> DeltaResult<()> {
+    async fn test_domain_metadata() -> Result<()> {
         let table_root = "memory:///test_table/";
         let store = Arc::new(InMemory::new());
-        let engine = DefaultEngineBuilder::new(store.clone()).build();
+        let engine = SyncEngine::new_with_store(store.clone());
 
-        // commit0
-        // - domain1: not removed
-        // - domain2: not removed
-        let commit = [
-            json!({
-                "protocol": {
-                    "minReaderVersion": 1,
-                    "minWriterVersion": 1
-                }
-            }),
-            json!({
-                "metaData": {
-                    "id":"5fba94ed-9794-4965-ba6e-6ee3c0d22af9",
-                    "format": { "provider": "parquet", "options": {} },
-                    "schemaString": "{\"type\":\"struct\",\"fields\":[{\"name\":\"id\",\"type\":\"integer\",\"nullable\":true,\"metadata\":{}},{\"name\":\"val\",\"type\":\"string\",\"nullable\":true,\"metadata\":{}}]}",
-                    "partitionColumns": [],
-                    "configuration": {},
-                    "createdTime": 1587968585495i64
-                }
-            }),
-            json!({
-                "domainMetadata": {
-                    "domain": "domain1",
-                    "configuration": "domain1_commit0",
-                    "removed": false
-                }
-            }),
-            json!({
-                "domainMetadata": {
-                    "domain": "domain2",
-                    "configuration": "domain2_commit0",
-                    "removed": false
-                }
-            }),
-            json!({
-                "domainMetadata": {
-                    "domain": "domain3",
-                    "configuration": "domain3_commit0",
-                    "removed": false
-                }
-            }),
-        ]
-        .map(|json| json.to_string())
-        .join("\n");
-        add_commit(table_root, store.clone().as_ref(), 0, commit)
+        let schema = schema! { nullable "id": INTEGER, nullable "val": STRING };
+        // Keep the legacy protocol to exercise domain replay without a feature declaration.
+        let actions = [
+            Action::Protocol(Protocol::try_new_legacy(1, 1)?),
+            metadata_action(
+                "5fba94ed-9794-4965-ba6e-6ee3c0d22af9",
+                &schema,
+                1587968585495,
+            ),
+            Action::DomainMetadata(DomainMetadata::new(
+                "domain1".into(),
+                "domain1_commit0".into(),
+            )),
+            Action::DomainMetadata(DomainMetadata::new(
+                "domain2".into(),
+                "domain2_commit0".into(),
+            )),
+            Action::DomainMetadata(DomainMetadata::new(
+                "domain3".into(),
+                "domain3_commit0".into(),
+            )),
+        ];
+        add_commit(table_root, store.as_ref(), 0, serialize_actions(actions))
             .await
             .unwrap();
 
-        // commit1
-        // - domain1: removed
-        // - domain2: not-removed
-        // - internal domain
-        let commit = [
-            json!({
-                "domainMetadata": {
-                    "domain": "domain1",
-                    "configuration": "domain1_commit1",
-                    "removed": true
-                }
-            }),
-            json!({
-                "domainMetadata": {
-                    "domain": "domain2",
-                    "configuration": "domain2_commit1",
-                    "removed": false
-                }
-            }),
-            json!({
-                "domainMetadata": {
-                    "domain": "delta.domain3",
-                    "configuration": "domain3_commit1",
-                    "removed": false
-                }
-            }),
-        ]
-        .map(|json| json.to_string())
-        .join("\n");
-        add_commit(table_root, store.as_ref(), 1, commit)
+        let actions = [
+            Action::DomainMetadata(DomainMetadata::remove(
+                "domain1".into(),
+                "domain1_commit1".into(),
+            )),
+            Action::DomainMetadata(DomainMetadata::new(
+                "domain2".into(),
+                "domain2_commit1".into(),
+            )),
+            Action::DomainMetadata(DomainMetadata::new(
+                "delta.domain3".into(),
+                "domain3_commit1".into(),
+            )),
+        ];
+        add_commit(table_root, store.as_ref(), 1, serialize_actions(actions))
             .await
             .unwrap();
 
         let snapshot = Snapshot::builder_for(table_root).build(&engine)?;
 
-        // Test get_domain_metadata
-
-        assert_eq!(snapshot.get_domain_metadata("domain1", &engine)?, None);
         assert_eq!(
-            snapshot.get_domain_metadata("domain2", &engine)?,
+            snapshot.get_domain_metadata("domain1", &engine, None)?,
+            None
+        );
+        assert_eq!(
+            snapshot.get_domain_metadata("domain2", &engine, None)?,
             Some("domain2_commit1".to_string())
         );
         assert_eq!(
-            snapshot.get_domain_metadata("domain3", &engine)?,
+            snapshot.get_domain_metadata("domain3", &engine, None)?,
             Some("domain3_commit0".to_string())
         );
         let err = snapshot
-            .get_domain_metadata("delta.domain3", &engine)
+            .get_domain_metadata("delta.domain3", &engine, None)
             .unwrap_err();
-        assert!(matches!(err, Error::Generic(msg) if
+        assert!(matches!(err, KernelError::Generic(msg) if
                 msg == "User DomainMetadata are not allowed to use system-controlled 'delta.*' domain"));
 
-        // Test get_domain_metadata_internal
         assert_eq!(
-            snapshot.get_domain_metadata_internal("delta.domain3", &engine)?,
+            snapshot.get_domain_metadata_internal("delta.domain3", &engine, None)?,
             Some("domain3_commit1".to_string())
         );
 
-        // Test get_all_domain_metadata
-        let mut metadata = snapshot.get_all_domain_metadata(&engine)?;
+        let mut metadata = snapshot.get_all_domain_metadata(&engine, None)?;
         metadata.sort_by(|a, b| a.domain().cmp(b.domain()));
 
         let mut expected = vec![
@@ -2092,6 +3157,72 @@ mod tests {
         expected.sort_by(|a, b| a.domain().cmp(b.domain()));
 
         assert_eq!(metadata, expected);
+
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::enabled_without_assigned_ids(
+        r#"{"rowIdHighWaterMark":-1}"#,
+        Some(crate::ROW_TRACKING_INITIAL_HIGH_WATER_MARK),
+        None,
+        "memory:///test_row_tracking_high_water_mark_empty/"
+    )]
+    #[case::malformed_configuration(
+        "{not-json",
+        None,
+        Some("key must be a string"),
+        "memory:///test_row_tracking_high_water_mark_malformed/"
+    )]
+    #[tokio::test]
+    async fn test_get_row_tracking_high_water_mark(
+        #[case] configuration: &str,
+        #[case] expected: Option<i64>,
+        #[case] expected_error: Option<&str>,
+        #[case] table_root: &str,
+    ) -> Result<()> {
+        let store = Arc::new(InMemory::new());
+        let engine = SyncEngine::new_with_store(store.clone());
+        commit(
+            table_root,
+            store.as_ref(),
+            0,
+            vec![
+                json!({
+                    "protocol": {
+                        "minReaderVersion": 1,
+                        "minWriterVersion": 7,
+                        "writerFeatures": ["domainMetadata", "rowTracking"]
+                    }
+                }),
+                json!({
+                    "metaData": {
+                        "id": "5fba94ed-9794-4965-ba6e-6ee3c0d22af9",
+                        "format": { "provider": "parquet", "options": {} },
+                        "schemaString": r#"{"type":"struct","fields":[]}"#,
+                        "partitionColumns": [],
+                        "configuration": { "delta.enableRowTracking": "true" },
+                        "createdTime": 1587968585495i64
+                    }
+                }),
+                json!({
+                    "domainMetadata": {
+                        "domain": "delta.rowTracking",
+                        "configuration": configuration,
+                        "removed": false
+                    }
+                }),
+            ],
+        )
+        .await;
+
+        let snapshot = Snapshot::builder_for(table_root).build(&engine)?;
+        let result = snapshot.get_row_tracking_high_water_mark(&engine, None);
+        if let Some(expected_error) = expected_error {
+            assert_result_error_with_message(result, expected_error);
+        } else {
+            assert_eq!(result?, expected);
+        }
 
         Ok(())
     }
@@ -2138,10 +3269,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_timestamp_with_ict_disabled() -> Result<(), Box<dyn std::error::Error>> {
+    async fn test_timestamp_with_ict_disabled() -> KernelResult<(), Box<dyn std::error::Error>> {
         let store = Arc::new(InMemory::new());
         let table_root = "memory://test/";
-        let engine = DefaultEngineBuilder::new(store.clone()).build();
+        let engine = SyncEngine::new_with_store(store.clone());
 
         // Create a basic commit without ICT enabled
         let commit0 = create_basic_commit(false, None);
@@ -2157,11 +3288,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_timestamp_with_ict_enablement_timeline() -> Result<(), Box<dyn std::error::Error>>
-    {
+    async fn test_timestamp_with_ict_enablement_timeline()
+    -> KernelResult<(), Box<dyn std::error::Error>> {
         let store = Arc::new(InMemory::new());
         let table_root = "memory://test/";
-        let engine = DefaultEngineBuilder::new(store.clone()).build();
+        let engine = SyncEngine::new_with_store(store.clone());
 
         // Create initial commit without ICT
         let commit0 = create_basic_commit(false, None);
@@ -2199,11 +3330,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_get_timestamp_enablement_version_in_future() -> DeltaResult<()> {
+    async fn test_get_timestamp_enablement_version_in_future() -> Result<()> {
         // Test invalid state where snapshot has enablement version in the future - should error
         let table_root = "memory:///test_table/";
         let store = Arc::new(InMemory::new());
-        let engine = DefaultEngineBuilder::new(store.clone()).build();
+        let engine = SyncEngine::new_with_store(store.clone());
 
         let commit_data = [
             json!({
@@ -2250,11 +3381,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_get_timestamp_missing_ict_when_enabled() -> DeltaResult<()> {
+    async fn test_get_timestamp_missing_ict_when_enabled() -> Result<()> {
         // Test missing ICT when it should be present - should error
         let table_root = "memory:///test_table/";
         let store = Arc::new(InMemory::new());
-        let engine = DefaultEngineBuilder::new(store.clone()).build();
+        let engine = SyncEngine::new_with_store(store.clone());
 
         let commit_data = [
             create_protocol(true, Some(TABLE_FEATURES_MIN_READER_VERSION as u32)),
@@ -2266,7 +3397,8 @@ mod tests {
                 false,
             ),
         ];
-        commit(table_root, store.as_ref(), 0, commit_data.to_vec()).await; // ICT enabled from version 0
+        commit(table_root, store.as_ref(), 0, commit_data.to_vec()).await; // ICT enabled from
+        // version 0
 
         // Create commit without ICT despite being enabled (corrupt case)
         let commit_missing_ict = [create_commit_info(1234567890, None)];
@@ -2282,13 +3414,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_get_timestamp_fails_when_commit_missing() -> DeltaResult<()> {
+    async fn test_get_timestamp_fails_when_commit_missing() -> Result<()> {
         // When ICT is enabled but commit file is not found in log segment,
         // get_in_commit_timestamp should return an error
 
-        let url = Url::parse("memory:///")?;
+        let url = Url::parse("memory:///").map_err(KernelError::from)?;
         let store = Arc::new(InMemory::new());
-        let engine = DefaultEngineBuilder::new(store.clone()).build();
+        let engine = SyncEngine::new_with_store(store.clone());
 
         // Create initial commit with ICT enabled
         let commit_data = [
@@ -2313,20 +3445,19 @@ mod tests {
             snapshot.table_configuration().clone(),
         )?;
 
-        // Should return an error when commit file is missing
         let result = snapshot_no_commit.get_in_commit_timestamp(&engine);
-        assert_result_error_with_message(result, "Last commit file not found in log segment");
+        assert!(matches!(result, Err(KernelError::MissingVersion(0))));
 
         Ok(())
     }
 
     #[tokio::test]
-    async fn test_get_timestamp_with_checkpoint_and_commit_same_version() -> DeltaResult<()> {
+    async fn test_get_timestamp_with_checkpoint_and_commit_same_version() -> Result<()> {
         // Test the scenario where both checkpoint and commit exist at the same version with ICT
         // enabled.
         let table_root = "memory:///test_table/";
         let store = Arc::new(InMemory::new());
-        let engine = DefaultEngineBuilder::new(store.clone()).build();
+        let engine = SyncEngine::new_with_store(store.clone());
 
         // Create 00000000000000000000.json with ICT enabled
         let commit0_data = [
@@ -2334,7 +3465,9 @@ mod tests {
             create_protocol(true, Some(TABLE_FEATURES_MIN_READER_VERSION as u32)),
             create_metadata(
                 Some("5fba94ed-9794-4965-ba6e-6ee3c0d22af9"),
-                Some("{\"type\":\"struct\",\"fields\":[{\"name\":\"id\",\"type\":\"integer\",\"nullable\":true,\"metadata\":{}},{\"name\":\"val\",\"type\":\"string\",\"nullable\":true,\"metadata\":{}}]}"),
+                Some(
+                    "{\"type\":\"struct\",\"fields\":[{\"name\":\"id\",\"type\":\"integer\",\"nullable\":true,\"metadata\":{}},{\"name\":\"val\",\"type\":\"string\",\"nullable\":true,\"metadata\":{}}]}",
+                ),
                 Some(1587968585495),
                 Some(("0".to_string(), "1587968586154".to_string())),
                 false,
@@ -2348,7 +3481,9 @@ mod tests {
             create_protocol(true, Some(TABLE_FEATURES_MIN_READER_VERSION as u32)),
             create_metadata(
                 Some("5fba94ed-9794-4965-ba6e-6ee3c0d22af9"),
-                Some("{\"type\":\"struct\",\"fields\":[{\"name\":\"id\",\"type\":\"integer\",\"nullable\":true,\"metadata\":{}},{\"name\":\"val\",\"type\":\"string\",\"nullable\":true,\"metadata\":{}}]}"),
+                Some(
+                    "{\"type\":\"struct\",\"fields\":[{\"name\":\"id\",\"type\":\"integer\",\"nullable\":true,\"metadata\":{}},{\"name\":\"val\",\"type\":\"string\",\"nullable\":true,\"metadata\":{}}]}",
+                ),
                 Some(1587968585495),
                 Some(("0".to_string(), "1587968586154".to_string())),
                 false,
@@ -2369,12 +3504,16 @@ mod tests {
         let checkpoint: RecordBatch = checkpoint.into();
 
         let mut buffer = vec![];
-        let mut writer = ArrowWriter::try_new(&mut buffer, checkpoint.schema(), None)?;
-        writer.write(&checkpoint)?;
-        writer.close()?;
+        let mut writer = ArrowWriter::try_new(&mut buffer, checkpoint.schema(), None)
+            .map_err(KernelError::from)?;
+        writer.write(&checkpoint).map_err(KernelError::from)?;
+        writer.close().map_err(KernelError::from)?;
 
         let checkpoint_path = delta_path_for_version(1, "checkpoint.parquet");
-        store.put(&checkpoint_path, buffer.into()).await?;
+        store
+            .put(&checkpoint_path, buffer.into())
+            .await
+            .map_err(KernelError::from)?;
 
         // Create 00000000000000000001.json with ICT
         let expected_ict = 1587968586200i64;
@@ -2397,21 +3536,16 @@ mod tests {
     #[rstest]
     #[case::ict_disabled(false)]
     #[case::ict_enabled(true)]
-    fn test_get_timestamp_returns_valid_timestamp(#[case] ict_enabled: bool) -> DeltaResult<()> {
+    fn test_get_timestamp_returns_valid_timestamp(#[case] ict_enabled: bool) -> Result<()> {
         let temp_dir = tempfile::tempdir().unwrap();
         let table_path = Url::from_directory_path(temp_dir.path())
             .unwrap()
             .to_string();
-        let store = Arc::new(LocalFileSystem::new());
-        let engine = DefaultEngineBuilder::new(store).build();
+        let engine = SyncEngine::new();
 
-        let schema = Arc::new(StructType::try_new(vec![StructField::new(
-            "id",
-            DataType::INTEGER,
-            true,
-        )])?);
+        let schema = schema_ref! { nullable "id": INTEGER };
 
-        let mut create_table_builder = create_table(&table_path, schema, "Test/1.0");
+        let mut create_table_builder = create_table(&table_path, schema, "Test/1.0", true);
         if ict_enabled {
             create_table_builder = create_table_builder
                 .with_table_properties(vec![(ENABLE_IN_COMMIT_TIMESTAMPS, "true")]);
@@ -2443,10 +3577,10 @@ mod tests {
     #[tokio::test]
     async fn test_get_timestamp_errors_when_commit_file_missing(
         #[case] ict_enabled: bool,
-    ) -> DeltaResult<()> {
-        let url = Url::parse("memory:///")?;
+    ) -> Result<()> {
+        let url = Url::parse("memory:///").map_err(KernelError::from)?;
         let store = Arc::new(InMemory::new());
-        let engine = DefaultEngineBuilder::new(store.clone()).build();
+        let engine = SyncEngine::new_with_store(store.clone());
 
         // TODO: refactor `ict_config` from a raw tuple to a dedicated ICTConfig struct so the
         // enablement version and enablement timestamp fields are named and self-documenting.
@@ -2483,18 +3617,58 @@ mod tests {
         )?;
 
         let result = snapshot_no_commit.get_timestamp(&engine);
-        assert_result_error_with_message(result, "Last commit file not found in log segment");
+        assert!(matches!(result, Err(KernelError::MissingVersion(0))));
 
         Ok(())
     }
 
     #[tokio::test]
-    async fn test_get_timestamp_errors_when_ict_missing_from_commit_info() -> DeltaResult<()> {
+    async fn test_get_timestamp_preserves_commit_read_error() -> Result<()> {
+        let table_root = "memory:///";
+        let store = Arc::new(InMemory::new());
+        let engine = SyncEngine::new_with_store(store.clone());
+        let commit_data = vec![
+            create_commit_info(1677811175819, Some(1677811175999)),
+            create_protocol(true, Some(TABLE_FEATURES_MIN_READER_VERSION as u32)),
+            create_metadata(
+                Some("test_id"),
+                Some("{\"type\":\"struct\",\"fields\":[]}"),
+                Some(1677811175819),
+                Some(("0".to_string(), "1612345678".to_string())),
+                false,
+            ),
+        ];
+        commit(table_root, store.as_ref(), 0, commit_data).await;
+        let loaded_snapshot = Snapshot::builder_for(table_root).build(&engine)?;
+        // Drop the synthesized CRC so timestamp resolution reads the referenced commit file.
+        let snapshot = Snapshot::new_with_crc(
+            loaded_snapshot.log_segment().clone(),
+            loaded_snapshot.table_configuration().clone(),
+            None,
+            false,
+            false, /* skipped_new_checkpoints */
+        )?;
+        store
+            .delete(&delta_path_for_version(0, "json"))
+            .await
+            .map_err(KernelError::from)?;
+
+        let result = snapshot.get_timestamp(&engine);
+        assert!(
+            matches!(&result, Err(KernelError::FileNotFound(_))),
+            "expected FileNotFound, got {result:?}"
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_get_timestamp_errors_when_ict_missing_from_commit_info() -> Result<()> {
         // ICT is enabled and commit file IS present in the log segment, but the commitInfo
         // action does not carry an inCommitTimestamp value (corrupt/incomplete commit).
         let store = Arc::new(InMemory::new());
         let table_root = "memory:///test_table/";
-        let engine = DefaultEngineBuilder::new(store.clone()).build();
+        let engine = SyncEngine::new_with_store(store.clone());
 
         let commit0_data = vec![
             create_commit_info(1677811175819, None), // commitInfo without inCommitTimestamp
@@ -2517,182 +3691,19 @@ mod tests {
     }
 
     // Verifies the test_context! macro works from kernel/src/ unit tests
-    // (crosses the crate type boundary via macro expansion).
+    // (crosses the crate type boundary via macro expansion). The kernel can't construct a
+    // DefaultEngine here, so we pass a SyncEngine factory.
     #[test]
     fn test_context_macro_works_in_unit_test() {
         let (_engine, snap, _table) = test_utils::test_context!(
-            LogState::with_commits(3),
+            LogState::with_latest_version(2),
             FeatureSet::empty(),
-            VersionTarget::Latest
+            unpartitioned(),
+            checkpoint_json_stats(),
+            VersionTarget::Latest,
+            SyncEngine::new_with_store
         );
         assert_eq!(snap.version(), 2);
-    }
-
-    #[test]
-    fn test_try_new_from_empty_log_tail() -> DeltaResult<()> {
-        let table = TestTableBuilder::new().build().unwrap();
-        let engine = DefaultEngineBuilder::new(table.store().clone()).build();
-
-        let base_snapshot = Snapshot::builder_for(table.table_root())
-            .at_version(0)
-            .build(&engine)?;
-
-        let result = Snapshot::try_new_from(
-            base_snapshot.clone(),
-            vec![],
-            &engine,
-            None,
-            MetricId::default(),
-        )?;
-        assert_eq!(result, base_snapshot);
-
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn test_try_new_from_latest_commit_preservation() -> DeltaResult<()> {
-        let store = Arc::new(InMemory::new());
-        let url = Url::parse("memory:///")?;
-        let engine = DefaultEngineBuilder::new(store.clone()).build();
-
-        // Create commits 0-2
-        let base_commit = vec![
-            json!({"protocol": {"minReaderVersion": 1, "minWriterVersion": 2}}),
-            json!({
-                "metaData": {
-                    "id": "test-id",
-                    "format": {"provider": "parquet", "options": {}},
-                    "schemaString": "{\"type\":\"struct\",\"fields\":[]}",
-                    "partitionColumns": [],
-                    "configuration": {},
-                    "createdTime": 1587968585495i64
-                }
-            }),
-        ];
-
-        commit(url.as_str(), store.as_ref(), 0, base_commit.clone()).await;
-        commit(
-            url.as_str(),
-            store.as_ref(),
-            1,
-            vec![json!({"commitInfo": {"timestamp": 1234}})],
-        )
-        .await;
-        commit(
-            url.as_str(),
-            store.as_ref(),
-            2,
-            vec![json!({"commitInfo": {"timestamp": 5678}})],
-        )
-        .await;
-
-        let base_snapshot = Snapshot::builder_for(url.as_str())
-            .at_version(1)
-            .build(&engine)?;
-
-        // Verify base snapshot has latest_commit_file at version 1
-        assert_eq!(
-            base_snapshot
-                .log_segment
-                .listed
-                .latest_commit_file
-                .as_ref()
-                .map(|f| f.version),
-            Some(1)
-        );
-
-        // Create log_tail with FileMeta for version 2
-        let commit_2_url = url.join("_delta_log/")?.join("00000000000000000002.json")?;
-        let file_meta = crate::FileMeta {
-            location: commit_2_url,
-            last_modified: 1234567890,
-            size: 100,
-        };
-        let parsed_path = ParsedLogPath::try_from(file_meta)?
-            .ok_or_else(|| Error::Generic("Failed to parse log path".to_string()))?;
-        let log_tail = vec![parsed_path];
-
-        // Create new snapshot from base to version 2 using try_new_from directly
-        let new_snapshot = Snapshot::try_new_from(
-            base_snapshot.clone(),
-            log_tail,
-            &engine,
-            Some(2),
-            MetricId::default(),
-        )?;
-
-        // Latest commit should now be version 2
-        assert_eq!(
-            new_snapshot
-                .log_segment
-                .listed
-                .latest_commit_file
-                .as_ref()
-                .map(|f| f.version),
-            Some(2)
-        );
-
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn test_try_new_from_version_boundary_cases() -> DeltaResult<()> {
-        let store = Arc::new(InMemory::new());
-        let table_root = "memory:///test_table/";
-        let engine = DefaultEngineBuilder::new(store.clone()).build();
-
-        // Create commits
-        let base_commit = vec![
-            json!({"protocol": {"minReaderVersion": 1, "minWriterVersion": 2}}),
-            json!({
-                "metaData": {
-                    "id": "test-id",
-                    "format": {"provider": "parquet", "options": {}},
-                    "schemaString": "{\"type\":\"struct\",\"fields\":[]}",
-                    "partitionColumns": [],
-                    "configuration": {},
-                    "createdTime": 1587968585495i64
-                }
-            }),
-        ];
-
-        commit(table_root, store.as_ref(), 0, base_commit).await;
-        commit(
-            table_root,
-            store.as_ref(),
-            1,
-            vec![json!({"commitInfo": {"timestamp": 1234}})],
-        )
-        .await;
-
-        let base_snapshot = Snapshot::builder_for(table_root)
-            .at_version(1)
-            .build(&engine)?;
-
-        // Test requesting same version - should return same snapshot
-        let same_version = Snapshot::try_new_from(
-            base_snapshot.clone(),
-            vec![],
-            &engine,
-            Some(1),
-            MetricId::default(),
-        )?;
-        assert!(Arc::ptr_eq(&same_version, &base_snapshot));
-
-        // Test requesting older version - should error
-        let older_version = Snapshot::try_new_from(
-            base_snapshot.clone(),
-            vec![],
-            &engine,
-            Some(0),
-            MetricId::default(),
-        );
-        assert!(matches!(
-            older_version,
-            Err(Error::Generic(msg)) if msg.contains("older than snapshot hint version")
-        ));
-
-        Ok(())
     }
 
     #[test]
@@ -2707,7 +3718,12 @@ mod tests {
         // WHEN
         let fake_new_commit = ParsedLogPath::create_parsed_published_commit(&url, next_version);
         let post_commit_snapshot = base_snapshot
-            .new_post_commit(fake_new_commit, CrcDelta::default())
+            .new_post_commit(
+                fake_new_commit,
+                CrcDelta::default(),
+                #[cfg(feature = "adaptive-metadata-in-dev")]
+                None,
+            )
             .unwrap();
 
         // THEN
@@ -2715,654 +3731,53 @@ mod tests {
         assert_eq!(post_commit_snapshot.log_segment().end_version, next_version);
     }
 
-    // Action builders for incremental-snapshot tests. Centralized so commit setup stays
-    // consistent across tests (e.g. the schema matches `make_test_crc_json`).
-    fn protocol_action(min_reader: u32, min_writer: u32) -> serde_json::Value {
-        json!({"protocol": {"minReaderVersion": min_reader, "minWriterVersion": min_writer}})
-    }
+    // A post-commit snapshot built from a parent holding a stale base (not an at-version CRC)
+    // keeps that base rather than dropping it: the single-commit delta can't advance it, but
+    // retaining it lets a later write reuse the parsed CRC.
+    #[test]
+    fn test_new_post_commit_from_stale_base_keeps_base() {
+        let path =
+            std::fs::canonicalize(PathBuf::from("./tests/data/table-with-dv-small/")).unwrap();
+        let url = url::Url::from_directory_path(path).unwrap();
+        let engine = SyncEngine::new();
 
-    fn metadata_action(configuration: serde_json::Value) -> serde_json::Value {
-        json!({
-            "metaData": {
-                "id": "test-id",
-                "format": {"provider": "parquet", "options": {}},
-                "schemaString": "{\"type\":\"struct\",\"fields\":[{\"name\":\"id\",\"type\":\"integer\",\"nullable\":true,\"metadata\":{}}]}",
-                "partitionColumns": [],
-                "configuration": configuration,
-                "createdTime": 1587968585495i64,
-            }
-        })
-    }
-
-    fn add_action(path: &str) -> serde_json::Value {
-        json!({
-            "add": {
-                "path": path,
-                "partitionValues": {},
-                "size": 100,
-                "modificationTime": 1000,
-                "dataChange": true,
-            }
-        })
-    }
-
-    // Helper: create a minimal test table with commits 0..num_commits.
-    async fn setup_test_table_with_commits(
-        table_root: impl AsRef<str>,
-        store: &InMemory,
-        num_commits: u64,
-    ) -> DeltaResult<()> {
-        // Commit 0: protocol + metadata + first file.
-        commit(
-            table_root.as_ref(),
-            store,
-            0,
-            vec![
-                protocol_action(1, 2),
-                metadata_action(json!({})),
-                add_action("file1.parquet"),
-            ],
-        )
-        .await;
-
-        // Additional commits with just add actions.
-        for i in 1..num_commits {
-            let path = format!("file{}.parquet", i + 1);
-            commit(table_root.as_ref(), store, i, vec![add_action(&path)]).await;
-        }
-        Ok(())
-    }
-
-    // Helper: write a compaction file
-    async fn write_compaction_file(store: &InMemory, start: u64, end: u64) -> DeltaResult<()> {
-        let content = r#"{"protocol":{"minReaderVersion":1,"minWriterVersion":2}}"#;
-        store
-            .put(
-                &test_utils::compacted_log_path_for_versions(start, end, "json"),
-                content.into(),
-            )
-            .await?;
-        Ok(())
-    }
-
-    struct IncrementalSnapshotTestContext {
-        store: Arc<InMemory>,
-        url: Url,
-        engine: Arc<DefaultEngine<TokioMultiThreadExecutor>>,
-    }
-
-    fn setup_incremental_snapshot_test() -> DeltaResult<IncrementalSnapshotTestContext> {
-        let store = Arc::new(InMemory::new());
-        let url = Url::parse("memory:///")?;
-        let executor = Arc::new(TokioMultiThreadExecutor::new(
-            tokio::runtime::Handle::current(),
-        ));
-        let engine = Arc::new(
-            DefaultEngineBuilder::new(store.clone())
-                .with_task_executor(executor)
-                .build(),
-        );
-
-        Ok(IncrementalSnapshotTestContext { store, url, engine })
-    }
-
-    /// Compares two Snapshots field-by-field. LogSegment fields are compared individually,
-    /// intentionally skipping `last_checkpoint_metadata` which is only populated on the
-    /// from-scratch path (via `_last_checkpoint` hint) and not on the incremental update path.
-    fn compare_snapshots(left: &Snapshot, right: &Snapshot) {
-        assert_eq!(left.table_configuration, right.table_configuration);
-        assert_eq!(left.log_segment.end_version, right.log_segment.end_version);
-        assert_eq!(
-            left.log_segment.checkpoint_version,
-            right.log_segment.checkpoint_version
-        );
-        assert_eq!(left.log_segment.log_root, right.log_segment.log_root);
-        assert_eq!(left.log_segment.listed, right.log_segment.listed);
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn test_incremental_snapshot_picks_up_checkpoint_written_at_current_version(
-    ) -> DeltaResult<()> {
-        let ctx = setup_incremental_snapshot_test()?;
-
-        setup_test_table_with_commits(ctx.url.as_str(), &ctx.store, 2).await?;
-
-        let snapshot_v1 = Snapshot::builder_for(ctx.url.as_str())
+        // Rebuild the v1 snapshot so it holds a stale CRC@0 (base only, not at-version).
+        let built = Snapshot::builder_for(url.clone())
             .at_version(1)
-            .build(ctx.engine.as_ref())?;
-        assert_eq!(snapshot_v1.log_segment.checkpoint_version, None);
+            .build(&engine)
+            .unwrap();
+        let stale_crc = Arc::new(Crc {
+            version: 0,
+            ..Default::default()
+        });
+        let parent = Snapshot::new_with_crc(
+            built.log_segment().clone(),
+            built.table_configuration().clone(),
+            Some(stale_crc),
+            false, /* built_as_latest */
+            false, /* skipped_new_checkpoints */
+        )
+        .unwrap();
+        assert!(parent.crc_at_version().is_none());
+        assert_eq!(parent.base_crc().map(|c| c.version), Some(0));
 
-        snapshot_v1.clone().checkpoint(ctx.engine.as_ref(), None)?;
-
-        let fresh = Snapshot::builder_for(ctx.url.as_str()).build(ctx.engine.as_ref())?;
-        assert_eq!(fresh.version(), 1);
-        assert_eq!(fresh.log_segment.checkpoint_version, Some(1));
-
-        let updated = Snapshot::builder_from(snapshot_v1).build(ctx.engine.as_ref())?;
-        assert_eq!(updated.version(), 1);
-        assert_eq!(updated.log_segment.checkpoint_version, Some(1));
-        compare_snapshots(&updated, &fresh);
-
-        Ok(())
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn test_incremental_snapshot_picks_up_newer_checkpoint_below_current_version(
-    ) -> DeltaResult<()> {
-        let ctx = setup_incremental_snapshot_test()?;
-
-        setup_test_table_with_commits(ctx.url.as_str(), &ctx.store, 4).await?;
-
-        Snapshot::builder_for(ctx.url.as_str())
-            .at_version(1)
-            .build(ctx.engine.as_ref())?
-            .checkpoint(ctx.engine.as_ref(), None)?;
-
-        let snapshot_v3 = Snapshot::builder_for(ctx.url.as_str())
-            .at_version(3)
-            .build(ctx.engine.as_ref())?;
-        assert_eq!(snapshot_v3.log_segment.checkpoint_version, Some(1));
-
-        Snapshot::builder_for(ctx.url.as_str())
-            .at_version(2)
-            .build(ctx.engine.as_ref())?
-            .checkpoint(ctx.engine.as_ref(), None)?;
-
-        let fresh = Snapshot::builder_for(ctx.url.as_str()).build(ctx.engine.as_ref())?;
-        assert_eq!(fresh.version(), 3);
-        assert_eq!(fresh.log_segment.checkpoint_version, Some(2));
-
-        let updated = Snapshot::builder_from(snapshot_v3).build(ctx.engine.as_ref())?;
-        assert_eq!(updated.version(), 3);
-        assert_eq!(updated.log_segment.checkpoint_version, Some(2));
-        compare_snapshots(&updated, &fresh);
-
-        Ok(())
-    }
-
-    // CRC JSON for the standard test table (see `setup_test_table_with_commits`).
-    fn make_test_crc_json(table_size_bytes: i64, num_files: i64) -> serde_json::Value {
-        json!({
-            "tableSizeBytes": table_size_bytes,
-            "numFiles": num_files,
-            "numMetadata": 1,
-            "numProtocol": 1,
-            "protocol": {"minReaderVersion": 1, "minWriterVersion": 2},
-            "metadata": {
-                "id": "test-id",
-                "format": {"provider": "parquet", "options": {}},
-                "schemaString": "{\"type\":\"struct\",\"fields\":[{\"name\":\"id\",\"type\":\"integer\",\"nullable\":true,\"metadata\":{}}]}",
-                "partitionColumns": [],
-                "configuration": {},
-                "createdTime": 1587968585495i64
-            }
-        })
-    }
-
-    // `resolve_crc` in the checkpoint-rebuild path (case D) must correctly decide between
-    // reusing the existing snapshot's CRC, creating a fresh LazyCrc, or dropping the CRC
-    // entirely. Each case below sets up commits 0-3, writes an existing CRC, builds
-    // snapshot_v3, writes a checkpoint, optionally writes a new CRC, then runs the
-    // incremental update and checks the outcome.
-    //
-    // Version axis for `refresh_to_newer` (existing_crc_v=2, new_ckpt_v=1, new_crc_v=3):
-    //
-    //   v0 --------- v1 --------- v2 --------- v3
-    //                new_ckpt      existing     newly-listed
-    //                              crc (loaded) crc
-    //                              ^^^^^^^^     ^^^^^^^^^^^^
-    //                         snapshot_v3's    wins on version mismatch
-    //                         lazy_crc         -> fresh unloaded LazyCrc
-    //
-    // Cases:
-    //   reuse_existing:   existing crc@v2 stays when new ckpt@v1 is below it (invariant OK)
-    //                     and no newer CRC was listed; LazyCrc Arc is reused (loaded).
-    //   refresh_to_newer: existing crc@v2 is superseded by a newly-listed crc@v3; new CRC
-    //                     version wins and produces a fresh unloaded LazyCrc.
-    //   crc_equals_ckpt:  existing crc@v2 and new ckpt@v2 sit at the same version; sanity
-    //                     coverage for the invariant boundary `crc.version >= ckpt.version`.
-    //                     (Note: does not pin `>=` vs `>` in `resolve_crc`'s filter because
-    //                     the listing re-surfaces the existing CRC, so `new_crc_file =
-    //                     Some(v2)` wins via `.or(existing)` regardless of the filter. A
-    //                     scenario where only the fallback exercises the boundary is
-    //                     structurally unreachable: it would require the existing CRC to be
-    //                     below listing_start, but the LogSegmentFiles invariant forces
-    //                     existing_crc_version >= existing_checkpoint_version = listing_start
-    //                     - 1.)
-    //   drop_below_ckpt:  existing crc@v1 would violate the LogSegmentFiles invariant with
-    //                     new ckpt@v2 (1 < 2), so it is filtered out; result has no CRC.
-    #[rstest]
-    #[case::reuse_existing(2, 1, None, Some(2), true)]
-    #[case::refresh_to_newer(2, 1, Some(3), Some(3), true)]
-    #[case::crc_equals_ckpt(2, 2, None, Some(2), true)]
-    #[case::drop_below_ckpt(1, 2, None, None, false)]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn test_incremental_snapshot_checkpoint_rebuild_crc_resolution(
-        #[case] existing_crc_v: u64,
-        #[case] new_ckpt_v: u64,
-        #[case] newly_listed_crc_v: Option<u64>,
-        #[case] expected_crc_v: Option<u64>,
-        #[case] expect_loaded: bool,
-    ) -> DeltaResult<()> {
-        let ctx = setup_incremental_snapshot_test()?;
-        setup_test_table_with_commits(ctx.url.as_str(), &ctx.store, 4).await?;
-
-        ctx.store
-            .put(
-                &delta_path_for_version(existing_crc_v, "crc"),
-                make_test_crc_json(300, 3).to_string().into(),
+        let commit = ParsedLogPath::create_parsed_published_commit(&url, 2);
+        let post = parent
+            .new_post_commit(
+                commit,
+                CrcDelta::default(),
+                #[cfg(feature = "adaptive-metadata-in-dev")]
+                None,
             )
-            .await?;
+            .unwrap();
 
-        let snapshot_v3 = Snapshot::builder_for(ctx.url.as_str())
-            .at_version(3)
-            .build(ctx.engine.as_ref())?;
-        assert_eq!(snapshot_v3.lazy_crc.crc_version(), Some(existing_crc_v));
-        // Building the snapshot loaded the CRC while resolving P&M: commits after
-        // existing_crc_v contain no P&M changes, so read_protocol_metadata_opt's Case 2(b)
-        // fallback loads the CRC.
-        assert!(snapshot_v3.lazy_crc.is_loaded());
-
-        // Write the new checkpoint, then optionally plant a newer CRC at `newly_listed_crc_v`.
-        Snapshot::builder_for(ctx.url.as_str())
-            .at_version(new_ckpt_v)
-            .build(ctx.engine.as_ref())?
-            .checkpoint(ctx.engine.as_ref(), None)?;
-        if let Some(v) = newly_listed_crc_v {
-            ctx.store
-                .put(
-                    &delta_path_for_version(v, "crc"),
-                    make_test_crc_json(400, 4).to_string().into(),
-                )
-                .await?;
-        }
-
-        let updated = Snapshot::builder_from(snapshot_v3).build(ctx.engine.as_ref())?;
-
-        // Observable equivalence: incremental update matches a fresh rebuild, including
-        // `log_segment.listed.latest_crc_file` (so a filter-bypass regression is caught by
-        // `compare_snapshots`, not just by the explicit CRC assertions below).
-        let fresh = Snapshot::builder_for(ctx.url.as_str()).build(ctx.engine.as_ref())?;
-        compare_snapshots(&updated, &fresh);
-        assert_eq!(updated.version(), 3);
-        assert_eq!(updated.log_segment.checkpoint_version, Some(new_ckpt_v));
-        assert_eq!(updated.lazy_crc.crc_version(), expected_crc_v);
+        assert_eq!(post.version(), 2);
+        assert!(post.crc_at_version().is_none());
         assert_eq!(
-            updated
-                .log_segment
-                .listed
-                .latest_crc_file
-                .as_ref()
-                .map(|f| f.version),
-            expected_crc_v
+            post.base_crc().map(|c| c.version),
+            Some(0),
+            "the stale base must be carried forward, not dropped"
         );
-        assert_eq!(updated.lazy_crc.is_loaded(), expect_loaded);
-
-        Ok(())
-    }
-
-    // Stronger regression for the `resolve_crc` invariant filter: set up a metadata change
-    // at the checkpoint version so that a stale inherited CRC would produce wrong
-    // Metadata, not just wrong bookkeeping. Without the filter, the incremental update
-    // would return Metadata from commit 0 (via Case 2(b) fallback on a below-checkpoint
-    // CRC); the fresh rebuild would return Metadata from commit 2. `compare_snapshots`
-    // catches that on `table_configuration`.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn test_incremental_snapshot_drops_stale_crc_preserves_correct_metadata(
-    ) -> DeltaResult<()> {
-        let ctx = setup_incremental_snapshot_test()?;
-        let table_root = ctx.url.as_str();
-
-        // commit 0: initial P&M with empty configuration.
-        commit(
-            table_root,
-            &ctx.store,
-            0,
-            vec![
-                protocol_action(1, 2),
-                metadata_action(json!({})),
-                add_action("f0.parquet"),
-            ],
-        )
-        .await;
-        // commit 1: data-only add.
-        commit(table_root, &ctx.store, 1, vec![add_action("f1.parquet")]).await;
-        // commit 2: metadata change (new configuration property). A stale CRC@v1 would miss
-        // this.
-        commit(
-            table_root,
-            &ctx.store,
-            2,
-            vec![
-                metadata_action(json!({"delta.myKey": "myValue"})),
-                add_action("f2.parquet"),
-            ],
-        )
-        .await;
-        // commit 3: data-only add.
-        commit(table_root, &ctx.store, 3, vec![add_action("f3.parquet")]).await;
-
-        // CRC@v1 captures the BEFORE metadata (no "delta.myKey" property). This is the
-        // stale CRC we expect the filter to reject.
-        ctx.store
-            .put(
-                &delta_path_for_version(1, "crc"),
-                make_test_crc_json(200, 2).to_string().into(),
-            )
-            .await?;
-
-        let snapshot_v3 = Snapshot::builder_for(table_root)
-            .at_version(3)
-            .build(ctx.engine.as_ref())?;
-        // snapshot_v3 was built via log replay, which correctly picks up the v2 metadata
-        // change (pruned replay over commits after CRC@v1 finds the new metaData action).
-        assert_eq!(
-            snapshot_v3
-                .table_properties()
-                .unknown_properties
-                .get("delta.myKey"),
-            Some(&"myValue".to_string())
-        );
-
-        // Write checkpoint@v2, incorporating the new metadata.
-        Snapshot::builder_for(table_root)
-            .at_version(2)
-            .build(ctx.engine.as_ref())?
-            .checkpoint(ctx.engine.as_ref(), None)?;
-
-        // Incremental update. With the filter: CRC@v1 dropped, log replay via checkpoint@v2
-        // returns the correct new metadata. Without the filter: Case 2(b) fallback returns
-        // CRC@v1's stale (empty) configuration, and compare_snapshots fails on
-        // table_configuration.
-        let updated = Snapshot::builder_from(snapshot_v3).build(ctx.engine.as_ref())?;
-        let fresh = Snapshot::builder_for(table_root).build(ctx.engine.as_ref())?;
-        compare_snapshots(&updated, &fresh);
-
-        // Observable contract: the user-visible metadata reflects the v2 change, not the
-        // v0 baseline captured by the stale CRC.
-        assert_eq!(
-            updated
-                .table_properties()
-                .unknown_properties
-                .get("delta.myKey"),
-            Some(&"myValue".to_string())
-        );
-
-        Ok(())
-    }
-
-    // Multi-hop: v0 -> v5 (incremental P+M replay) -> v10 (checkpoint rebuild).
-    // Verifies that a loaded LazyCrc carried into the second hop is *not* reused when
-    // the new checkpoint invalidates the existing CRC (resulting LazyCrc is fresh and
-    // unloaded, not the loaded Arc from snapshot_v5).
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn test_incremental_snapshot_multi_hop_replay_then_rebuild_drops_stale_crc(
-    ) -> DeltaResult<()> {
-        let ctx = setup_incremental_snapshot_test()?;
-        setup_test_table_with_commits(ctx.url.as_str(), &ctx.store, 11).await?;
-
-        // CRC at v5 with matching P&M; it is well above any checkpoint (none exists yet),
-        // so every hop inherits it.
-        ctx.store
-            .put(
-                &delta_path_for_version(5, "crc"),
-                make_test_crc_json(600, 6).to_string().into(),
-            )
-            .await?;
-
-        // Hop 1: snapshot at v0.
-        let snapshot_v0 = Snapshot::builder_for(ctx.url.as_str())
-            .at_version(0)
-            .build(ctx.engine.as_ref())?;
-        assert_eq!(snapshot_v0.lazy_crc.crc_version(), None);
-
-        // Hop 2: incremental v0 -> v5 (new commits, no checkpoint -> P+M replay). This picks up
-        // CRC@v5 from the listing.
-        let snapshot_v5 = Snapshot::builder_from(snapshot_v0).build(ctx.engine.as_ref())?;
-        assert_eq!(snapshot_v5.log_segment.checkpoint_version, None);
-        assert_eq!(snapshot_v5.lazy_crc.crc_version(), Some(5));
-
-        // Force-load the v5 CRC so we can observe that a dropped CRC yields a fresh
-        // unloaded LazyCrc on the next hop (not the loaded v5 Arc carried forward).
-        let _ = snapshot_v5.lazy_crc.get_or_load(ctx.engine.as_ref());
-        assert!(snapshot_v5.lazy_crc.is_loaded());
-
-        // Write checkpoint at v7.
-        Snapshot::builder_for(ctx.url.as_str())
-            .at_version(7)
-            .build(ctx.engine.as_ref())?
-            .checkpoint(ctx.engine.as_ref(), None)?;
-
-        // Hop 3: incremental v5 -> v10 (discovers a new checkpoint@v7, triggering rebuild).
-        // CRC@v5 is below the new checkpoint (5 < 7) so the filter drops it, and the rebuilt
-        // snapshot gets a fresh unloaded LazyCrc rather than the v5 Arc that was loaded
-        // above.
-        let snapshot_v10 = Snapshot::builder_from(snapshot_v5).build(ctx.engine.as_ref())?;
-        let fresh_v10 = Snapshot::builder_for(ctx.url.as_str()).build(ctx.engine.as_ref())?;
-        compare_snapshots(&snapshot_v10, &fresh_v10);
-        assert_eq!(snapshot_v10.version(), 10);
-        assert_eq!(snapshot_v10.log_segment.checkpoint_version, Some(7));
-        assert_eq!(snapshot_v10.lazy_crc.crc_version(), None);
-        assert!(!snapshot_v10.lazy_crc.is_loaded());
-
-        Ok(())
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn test_explicit_same_version_request_keeps_existing_snapshot_after_checkpoint_write(
-    ) -> DeltaResult<()> {
-        let ctx = setup_incremental_snapshot_test()?;
-
-        setup_test_table_with_commits(ctx.url.as_str(), &ctx.store, 2).await?;
-
-        let snapshot_v1 = Snapshot::builder_for(ctx.url.as_str())
-            .at_version(1)
-            .build(ctx.engine.as_ref())?;
-        assert_eq!(snapshot_v1.log_segment.checkpoint_version, None);
-
-        snapshot_v1.clone().checkpoint(ctx.engine.as_ref(), None)?;
-
-        let refreshed = Snapshot::builder_for(ctx.url.as_str()).build(ctx.engine.as_ref())?;
-        assert_eq!(refreshed.log_segment.checkpoint_version, Some(1));
-
-        let pinned = Snapshot::builder_from(snapshot_v1.clone())
-            .at_version(1)
-            .build(ctx.engine.as_ref())?;
-        assert!(Arc::ptr_eq(&pinned, &snapshot_v1));
-        assert_eq!(pinned.log_segment.checkpoint_version, None);
-
-        Ok(())
-    }
-
-    // TODO(#2337): remove this test when log compaction is re-enabled.
-    #[tokio::test]
-    async fn test_compaction_files_ignored_on_read() -> DeltaResult<()> {
-        let store = Arc::new(InMemory::new());
-        let table_root = "memory:///";
-        let engine = DefaultEngineBuilder::new(store.clone()).build();
-
-        // Create commits 0-2 and write compaction files to storage
-        setup_test_table_with_commits(table_root, &store, 3).await?;
-        write_compaction_file(&store, 0, 1).await?;
-        write_compaction_file(&store, 0, 2).await?;
-
-        // Compaction files exist on disk but should be skipped during listing
-        let snapshot = Snapshot::builder_for(table_root).build(&engine)?;
-        assert!(
-            snapshot
-                .log_segment
-                .listed
-                .ascending_compaction_files
-                .is_empty(),
-            "Compaction files should be ignored when log compaction is disabled"
-        );
-
-        Ok(())
-    }
-
-    // TODO(#2337): remove this test when log compaction is re-enabled.
-    #[tokio::test]
-    async fn test_incremental_snapshot_ignores_compaction_files() -> DeltaResult<()> {
-        let store = Arc::new(InMemory::new());
-        let table_root = "memory:///";
-        let engine = DefaultEngineBuilder::new(store.clone()).build();
-
-        // Create commits 0-2 with compaction files in storage
-        setup_test_table_with_commits(table_root, &store, 3).await?;
-        write_compaction_file(&store, 0, 1).await?;
-        write_compaction_file(&store, 0, 2).await?;
-
-        // Build base snapshot at v2
-        let snapshot_v2 = Snapshot::builder_for(table_root)
-            .at_version(2)
-            .build(&engine)?;
-        assert_eq!(snapshot_v2.version(), 2);
-        assert!(snapshot_v2
-            .log_segment
-            .listed
-            .ascending_compaction_files
-            .is_empty());
-
-        // Add commit 3
-        commit(
-            table_root,
-            &store,
-            3,
-            vec![json!({"add": {"path": "file4.parquet", "partitionValues": {}, "size": 400, "modificationTime": 4000, "dataChange": true}})],
-        )
-        .await;
-
-        // Build v3 incrementally -- compaction files should still be skipped
-        let snapshot_v3 = Snapshot::builder_from(snapshot_v2)
-            .at_version(3)
-            .build(&engine)?;
-        assert_eq!(snapshot_v3.version(), 3);
-        assert!(snapshot_v3
-            .log_segment
-            .listed
-            .ascending_compaction_files
-            .is_empty());
-
-        Ok(())
-    }
-
-    /// The incremental snapshot path (try_new_from_impl) re-lists files from the checkpoint
-    /// version onwards. We must ensure that it deduplicates compaction files, since producing
-    /// duplicates violated the sort invariant in LogSegmentFilesBuilder::build().
-    #[tokio::test]
-    #[ignore = "log compaction disabled (#2337)"]
-    async fn test_incremental_snapshot_with_compaction_files() -> DeltaResult<()> {
-        let store = Arc::new(InMemory::new());
-        let table_root = "memory:///";
-        let engine = DefaultEngineBuilder::new(store.clone()).build();
-
-        // Create commits 0-3 and compaction files (1,1) and (1,2)
-        setup_test_table_with_commits(table_root, &store, 3).await?;
-        write_compaction_file(&store, 1, 1).await?;
-        write_compaction_file(&store, 1, 2).await?;
-
-        // Build snapshot at v2 (includes both compaction files)
-        let snapshot_v2 = Snapshot::builder_for(table_root)
-            .at_version(2)
-            .build(&engine)?;
-        assert_eq!(
-            snapshot_v2
-                .log_segment
-                .listed
-                .ascending_compaction_files
-                .len(),
-            2
-        );
-
-        // Add commit 3
-        commit(
-            table_root,
-            &store,
-            3,
-            vec![json!({"add": {"path": "file4.parquet", "partitionValues": {}, "size": 400, "modificationTime": 4000, "dataChange": true}})],
-        )
-        .await;
-
-        // Build v3 incrementally - before the fix, this panicked due to duplicate compaction files
-        let snapshot_v3 = Snapshot::builder_from(snapshot_v2)
-            .at_version(3)
-            .build(&engine)?;
-
-        assert_eq!(snapshot_v3.version(), 3);
-        assert_eq!(
-            snapshot_v3
-                .log_segment
-                .listed
-                .ascending_compaction_files
-                .len(),
-            2
-        );
-
-        Ok(())
-    }
-
-    /// This test documents a limitation: When deduplicating compactions, the deduplication logic
-    /// only checks the start version (lo), not the hi version. So a new compaction file (1,3)
-    /// added after building the base snapshot at v2 gets filtered out because its start version
-    /// (1) <= existing_snapshot_version (2).
-    #[tokio::test]
-    #[ignore = "log compaction disabled (#2337)"]
-    async fn test_incremental_snapshot_with_new_compaction_files() -> DeltaResult<()> {
-        let store = Arc::new(InMemory::new());
-        let table_root = "memory:///";
-        let engine = DefaultEngineBuilder::new(store.clone()).build();
-
-        // Create commits 0-3 and compaction files (1,2) and (2,2)
-        setup_test_table_with_commits(table_root, &store, 4).await?;
-        write_compaction_file(&store, 1, 2).await?;
-        write_compaction_file(&store, 2, 2).await?;
-
-        // Build snapshot at v2
-        let snapshot_v2 = Snapshot::builder_for(table_root)
-            .at_version(2)
-            .build(&engine)?;
-        assert_eq!(
-            snapshot_v2
-                .log_segment
-                .listed
-                .ascending_compaction_files
-                .len(),
-            2
-        );
-
-        // Add new compaction file (1,3) after building the base snapshot
-        write_compaction_file(&store, 1, 3).await?;
-
-        // Build v3 incrementally - the new (1,3) file gets filtered out because
-        // the deduplication only looks at start version: 1 <= existing_snapshot_version (2)
-        let snapshot_v3 = Snapshot::builder_from(snapshot_v2)
-            .at_version(3)
-            .build(&engine)?;
-
-        assert_eq!(snapshot_v3.version(), 3);
-        assert_eq!(
-            snapshot_v3
-                .log_segment
-                .listed
-                .ascending_compaction_files
-                .len(),
-            2
-        );
-
-        // Verify we still have the original (1,2) and (2,2) files
-        let versions_and_his: Vec<_> = snapshot_v3
-            .log_segment
-            .listed
-            .ascending_compaction_files
-            .iter()
-            .map(|p| match p.file_type {
-                LogPathFileType::CompactedCommit { hi } => (p.version, hi),
-                _ => panic!("Expected CompactedCommit"),
-            })
-            .collect();
-        assert_eq!(versions_and_his, vec![(1, 2), (2, 2)]);
-
-        Ok(())
     }
 
     #[test]
@@ -3393,7 +3808,7 @@ mod tests {
     async fn test_metadata_configuration() {
         let storage = Arc::new(InMemory::new());
         let table_root = "memory:///";
-        let engine = DefaultEngineBuilder::new(storage.clone()).build();
+        let engine = SyncEngine::new_with_store(storage.clone());
 
         // Create a commit with custom configuration
         let actions = vec![
@@ -3427,43 +3842,60 @@ mod tests {
         assert_eq!(config.get("myapp.setting"), Some(&"value".to_string()));
     }
 
+    /// `physical_differs` records whether column mapping is expected to rename the column: with
+    /// mapping on, the domain stores a generated identifier, so only the logical name is
+    /// predictable and the physical one must merely differ from it.
     #[rstest::rstest]
-    #[case::no_clustering(None, None, None)]
-    #[case::clustered_no_column_mapping(
-        Some(vec!["region"]),
-        None,
-        Some(vec![ColumnName::new(["region"])])
-    )]
+    #[case::no_clustering(None, None, None, false)]
+    #[case::clustered_no_column_mapping(Some(vec![vec!["region"]]), None, Some(vec!["region"]), false)]
     #[case::clustered_with_column_mapping(
-        Some(vec!["region"]),
+        Some(vec![vec!["region"]]),
         Some("name"),
-        Some(vec![ColumnName::new(["region"])])
+        Some(vec!["region"]),
+        true
     )]
-    fn test_get_logical_clustering_columns(
-        #[case] clustering_cols: Option<Vec<&str>>,
+    #[case::nested_no_column_mapping(
+        Some(vec![vec!["address", "city"]]),
+        None,
+        Some(vec!["address", "city"]),
+        false
+    )]
+    #[case::nested_with_column_mapping(
+        Some(vec![vec!["address", "city"]]),
+        Some("name"),
+        Some(vec!["address", "city"]),
+        true
+    )]
+    fn test_get_clustering_column_infos(
+        #[case] clustering_cols: Option<Vec<Vec<&str>>>,
         #[case] column_mapping_mode: Option<&str>,
-        #[case] expected: Option<Vec<ColumnName>>,
+        #[case] expected_logical: Option<Vec<&str>>,
+        #[case] physical_differs: bool,
     ) {
         use crate::transaction::create_table::create_table;
         use crate::transaction::data_layout::DataLayout;
 
         let storage = Arc::new(InMemory::new());
-        let engine = DefaultEngineBuilder::new(storage).build();
-        let schema = Arc::new(
-            crate::schema::StructType::try_new(vec![
-                crate::schema::StructField::new("id", crate::schema::DataType::INTEGER, true),
-                crate::schema::StructField::new("region", crate::schema::DataType::STRING, true),
-            ])
-            .unwrap(),
-        );
-        let mut builder = create_table("memory:///", schema, "test");
-        if let Some(cols) = &clustering_cols {
-            builder = builder.with_data_layout(DataLayout::clustered(cols.clone()));
-        }
-        if let Some(mode) = column_mapping_mode {
-            builder = builder.with_table_properties([("delta.columnMapping.mode", mode)]);
-        }
-        let _ = builder
+        let engine = SyncEngine::new_with_store(storage);
+        let schema = schema_ref! {
+            nullable "id": INTEGER,
+            nullable "region": STRING,
+            nullable "address": {
+                nullable "city": STRING,
+                nullable "zip": INTEGER,
+            },
+        };
+        let _ = create_table("memory:///", schema, "test", true)
+            .fold_with(clustering_cols.as_ref(), |builder, cols| {
+                let columns = cols
+                    .iter()
+                    .map(|path| ColumnName::new(path.iter().copied()))
+                    .collect();
+                builder.with_data_layout(DataLayout::Clustered { columns })
+            })
+            .fold_with(column_mapping_mode, |builder, mode| {
+                builder.with_table_properties([("delta.columnMapping.mode", mode)])
+            })
             .build(
                 &engine,
                 Box::new(crate::committer::FileSystemCommitter::new()),
@@ -3472,7 +3904,227 @@ mod tests {
             .commit(&engine)
             .unwrap();
         let snapshot = Snapshot::builder_for("memory:///").build(&engine).unwrap();
-        let result = snapshot.get_logical_clustering_columns(&engine).unwrap();
-        assert_eq!(result, expected);
+        let result = snapshot.get_clustering_column_infos(&engine, None).unwrap();
+
+        match expected_logical {
+            None => assert_eq!(result, None),
+            Some(logical) => {
+                let infos = result.expect("clustering infos should be present");
+                assert_eq!(infos.len(), 1);
+                let info = &infos[0];
+                assert_eq!(
+                    info.logical_column,
+                    ColumnName::new(logical.iter().copied())
+                );
+                assert_eq!(info.data_type, DataType::STRING);
+                assert_eq!(info.physical_column.path().len(), logical.len());
+                if physical_differs {
+                    assert_ne!(info.physical_column, info.logical_column);
+                    for part in info.physical_column.path() {
+                        assert!(
+                            part.starts_with("col-"),
+                            "physical path segment '{part}' should be a column-mapping id"
+                        );
+                    }
+                } else {
+                    assert_eq!(info.physical_column, info.logical_column);
+                }
+            }
+        }
+    }
+
+    // === estimated_owned_heap_size ===
+    /// Test that the estimated_owned_heap_size is correctly considering normal commit jsons,
+    /// checkpoint parts, and log compaction files.
+    #[test]
+    fn estimated_owned_heap_size_on_table_with_many_log_files() {
+        // Baseline: 101 commits (v0..=v100), no checkpoint, no compactions.
+        let (_engine, baseline_snap, _table) = test_utils::test_context!(
+            LogState::with_latest_version(100),
+            FeatureSet::empty(),
+            unpartitioned(),
+            checkpoint_json_stats(),
+            VersionTarget::Latest,
+            SyncEngine::new_with_store
+        );
+
+        let baseline_heap = baseline_snap.estimated_owned_heap_size_bytes();
+        let struct_size = size_of::<Snapshot>();
+        // Heap size should be at least 5 times the stack size, to account for
+        // the 100 commits file metadata.
+        assert!(
+            baseline_heap > 5 * struct_size,
+            "baseline heap {baseline_heap} should exceed 5 * sizeof(Snapshot)={}",
+            5 * struct_size
+        );
+
+        // 100 extra checkpoint parts: each contributes to heap.
+        // Kernel doesn't yet support writing multi-part checkpoints, so we manually add them here.
+        let snap_extra_checkpoints =
+            snapshot_with_extra_files(&baseline_snap, |listed, log_root| {
+                for i in 1..=100u32 {
+                    let filename =
+                        format!("00000000000000000099.checkpoint.{i:010}.0000000100.parquet");
+                    let location = log_root.join(&filename).unwrap();
+                    let part = ParsedLogPath::new(crate::FileMeta {
+                        location,
+                        last_modified: 0,
+                        size: 100,
+                    })
+                    .unwrap();
+                    listed.checkpoint_parts.push(part);
+                }
+            });
+        let delta_checkpoints =
+            snap_extra_checkpoints.estimated_owned_heap_size_bytes() - baseline_heap;
+        assert!(
+            delta_checkpoints >= 15_000,
+            "delta_checkpoints {delta_checkpoints} should be >= 15_000 for 100 checkpoint parts"
+        );
+
+        // 100 extra log compaction files: each contributes to heap.
+        // Kernel disables writing log compaction files currently, so we manually add them here.
+        let snap_extra_compactions =
+            snapshot_with_extra_files(&baseline_snap, |listed, log_root| {
+                for i in 0..100u64 {
+                    let start = i * 10;
+                    let end = start + 5;
+                    let filename = format!("{start:020}.{end:020}.compacted.json");
+                    let location = log_root.join(&filename).unwrap();
+                    let comp = ParsedLogPath::new(crate::FileMeta {
+                        location,
+                        last_modified: 0,
+                        size: 100,
+                    })
+                    .unwrap();
+                    listed.ascending_compaction_files.push(comp);
+                }
+            });
+        let delta_compactions =
+            snap_extra_compactions.estimated_owned_heap_size_bytes() - baseline_heap;
+        assert!(
+            delta_compactions >= 15_000,
+            "delta_compactions {delta_compactions} should be >= 15_000 for 100 compaction files"
+        );
+    }
+
+    /// Two tables that differ only in schema width: the wider schema should bump
+    /// estimated_owned_heap_size by approximately the schemaString delta.
+    #[test]
+    fn estimated_owned_heap_size_reflects_schema_string() {
+        fn snap_with_schema(schema: SchemaRef) -> SnapshotRef {
+            let store = Arc::new(InMemory::new());
+            let engine = SyncEngine::new_with_store(store);
+            create_table("memory:///", schema, "test", true)
+                .build(&engine, Box::new(FileSystemCommitter::new()))
+                .unwrap()
+                .commit(&engine)
+                .unwrap()
+                .unwrap_committed();
+            Snapshot::builder_for("memory:///").build(&engine).unwrap()
+        }
+
+        let small_schema = schema_ref! { nullable "a": INTEGER };
+        let wide_schema = Arc::new(
+            StructType::try_new(
+                (0..50)
+                    .map(|i| StructField::nullable(format!("field_{i:03}"), DataType::STRING))
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap(),
+        );
+
+        let snap_small = snap_with_schema(small_schema);
+        let snap_wide = snap_with_schema(wide_schema);
+
+        let schema_str_delta = snap_wide
+            .table_configuration()
+            .metadata()
+            .schema_string()
+            .capacity()
+            - snap_small
+                .table_configuration()
+                .metadata()
+                .schema_string()
+                .capacity();
+        let heap_delta = snap_wide.estimated_owned_heap_size_bytes()
+            - snap_small.estimated_owned_heap_size_bytes();
+        // Tables differ only in schemaString, so heap_delta should be approximately the
+        // schema_str_delta.
+        let ratio = heap_delta as f64 / schema_str_delta as f64;
+        assert!(
+            (0.8..=1.2).contains(&ratio),
+            "heap_delta {heap_delta} should be within 20% of schema_str_delta {schema_str_delta} (ratio = {ratio:.3})"
+        );
+    }
+
+    #[test]
+    fn estimated_owned_heap_size_for_version_zero() {
+        let table = TestTableBuilder::new().build().unwrap();
+        let engine = SyncEngine::new_with_store(table.store().clone());
+        let snapshot = Snapshot::builder_for(table.table_root())
+            .build(&engine)
+            .unwrap();
+
+        let heap = snapshot.estimated_owned_heap_size_bytes();
+        assert!(heap > 0, "heap size should be nonzero");
+        assert!(
+            heap < 10000,
+            "heap size {heap} unexpectedly large for v0 snapshot"
+        );
+    }
+
+    fn snapshot_with_extra_files<F>(baseline: &SnapshotRef, mutate: F) -> Snapshot
+    where
+        F: FnOnce(&mut LogSegmentFiles, &Url),
+    {
+        let mut new_log_segment = baseline.log_segment().clone();
+        mutate(&mut new_log_segment.listed, &new_log_segment.log_root);
+        Snapshot::new(new_log_segment, baseline.table_configuration().clone()).unwrap()
+    }
+
+    #[rstest]
+    fn log_segment_stats_survives_snapshot_hint_and_incremental_update(
+        #[values(None, Some(1), Some(3))] checkpoint: Option<u64>,
+        #[values(false, true)] with_crc: bool,
+    ) {
+        let mut log_state = LogState::with_latest_version(3).maybe_with_checkpoint_at(checkpoint);
+        if with_crc {
+            log_state = log_state.with_crc_at([3]);
+        }
+        let table = TestTableBuilder::new()
+            .with_log_state(log_state)
+            .build()
+            .unwrap();
+        let engine = SyncEngine::new_with_store(table.store().clone());
+        let snapshot = Snapshot::builder_for(table.table_root())
+            .build(&engine)
+            .unwrap();
+        let first_commit = checkpoint.map_or(0, |v| v + 1);
+        let expected = LogSegmentStats {
+            num_commit_files: 4 - first_commit,
+            total_commit_file_bytes: (first_commit..=3)
+                .map(|v| {
+                    let path = delta_path_for_version(v, "json");
+                    futures::executor::block_on(table.store().head(&path))
+                        .unwrap()
+                        .size
+                })
+                .sum(),
+        };
+        assert_eq!(snapshot.log_segment_stats().unwrap(), expected);
+
+        let hinted = Snapshot::builder_for(table.table_root())
+            .with_snapshot_hint(snapshot.to_snapshot_hint().unwrap())
+            .build(&engine)
+            .unwrap();
+        assert_eq!(hinted.log_segment_stats().unwrap(), expected);
+
+        let earlier = Snapshot::builder_for(table.table_root())
+            .at_version(0)
+            .build(&engine)
+            .unwrap();
+        let updated = Snapshot::builder_from(earlier).build(&engine).unwrap();
+        assert_eq!(updated.log_segment_stats().unwrap(), expected);
     }
 }

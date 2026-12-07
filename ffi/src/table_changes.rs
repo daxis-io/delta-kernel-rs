@@ -5,21 +5,21 @@ use std::sync::{Arc, Mutex};
 use delta_kernel::arrow::array::{Array, ArrayData, StructArray};
 use delta_kernel::arrow::ffi::to_ffi;
 use delta_kernel::engine::arrow_data::EngineDataArrowExt;
-use delta_kernel::table_changes::scan::TableChangesScan;
 use delta_kernel::table_changes::TableChanges;
-use delta_kernel::{DeltaResult, EngineData, Error, Version};
+use delta_kernel::table_changes::scan::TableChangesScan;
+use delta_kernel::{EngineData, KernelError, KernelResult, Result, Version};
 use delta_kernel_ffi_macros::handle_descriptor;
-use tracing::debug;
+use tracing::{debug, trace};
 use url::Url;
 
 use super::handle::Handle;
 use crate::engine_data::ArrowFFIData;
-use crate::expressions::kernel_visitor::{unwrap_kernel_predicate, KernelExpressionVisitorState};
+use crate::expressions::kernel_visitor::{KernelExpressionVisitorState, unwrap_kernel_predicate};
 use crate::scan::EnginePredicate;
 use crate::{
-    kernel_string_slice, unwrap_and_parse_path_as_url, AllocateStringFn, ExternEngine,
-    ExternResult, IntoExternResult, KernelStringSlice, NullableCvoid, SharedExternEngine,
-    SharedSchema,
+    AllocateStringFn, ExternEngine, ExternResult, IntoExternResult, KernelStringSlice,
+    NullableCvoid, SharedExternEngine, SharedSchema, kernel_string_slice,
+    unwrap_and_parse_path_as_url,
 };
 
 #[handle_descriptor(target=TableChanges, mutable=true, sized=true)]
@@ -35,7 +35,7 @@ pub struct ExclusiveTableChanges;
 /// # Safety
 ///
 /// Caller is responsible for passing valid handles and path pointer.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn table_changes_from_version(
     path: KernelStringSlice,
     engine: Handle<SharedExternEngine>,
@@ -43,7 +43,8 @@ pub unsafe extern "C" fn table_changes_from_version(
 ) -> ExternResult<Handle<ExclusiveTableChanges>> {
     let url = unsafe { unwrap_and_parse_path_as_url(path) };
     let engine = unsafe { engine.as_ref() };
-    table_changes_impl(url, engine, start_version, None).into_extern_result(&engine)
+    let result = table_changes_impl(url, engine, start_version, None);
+    unsafe { result.into_extern_result(&engine) }
 }
 
 /// Get the table changes from the specified table between two versions
@@ -56,7 +57,7 @@ pub unsafe extern "C" fn table_changes_from_version(
 /// # Safety
 ///
 /// Caller is responsible for passing valid handles and path pointer.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn table_changes_between_versions(
     path: KernelStringSlice,
     engine: Handle<SharedExternEngine>,
@@ -65,15 +66,16 @@ pub unsafe extern "C" fn table_changes_between_versions(
 ) -> ExternResult<Handle<ExclusiveTableChanges>> {
     let url = unsafe { unwrap_and_parse_path_as_url(path) };
     let engine = unsafe { engine.as_ref() };
-    table_changes_impl(url, engine, start_version, end_version.into()).into_extern_result(&engine)
+    let result = table_changes_impl(url, engine, start_version, end_version.into());
+    unsafe { result.into_extern_result(&engine) }
 }
 
 fn table_changes_impl(
-    url: DeltaResult<Url>,
+    url: KernelResult<Url>,
     extern_engine: &dyn ExternEngine,
     start_version: Version,
     end_version: Option<Version>,
-) -> DeltaResult<Handle<ExclusiveTableChanges>> {
+) -> delta_kernel::Result<Handle<ExclusiveTableChanges>> {
     let table_changes = TableChanges::try_new(
         url?,
         extern_engine.engine().as_ref(),
@@ -87,9 +89,9 @@ fn table_changes_impl(
 ///
 /// # Safety
 /// Caller is responsible for passing a valid table changes handle.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn free_table_changes(table_changes: Handle<ExclusiveTableChanges>) {
-    table_changes.drop_handle();
+    unsafe { table_changes.drop_handle() }
 }
 
 /// Get schema from the specified TableChanges.
@@ -97,7 +99,7 @@ pub unsafe extern "C" fn free_table_changes(table_changes: Handle<ExclusiveTable
 /// # Safety
 ///
 /// Caller is responsible for passing a valid table changes handle.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn table_changes_schema(
     table_changes: Handle<ExclusiveTableChanges>,
 ) -> Handle<SharedSchema> {
@@ -110,7 +112,7 @@ pub unsafe extern "C" fn table_changes_schema(
 /// # Safety
 ///
 /// Caller is responsible for passing a valid table changes handle.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn table_changes_table_root(
     table_changes: Handle<ExclusiveTableChanges>,
     allocate_fn: AllocateStringFn,
@@ -125,7 +127,7 @@ pub unsafe extern "C" fn table_changes_table_root(
 /// # Safety
 ///
 /// Caller is responsible for passing a valid table changes handle.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn table_changes_start_version(
     table_changes: Handle<ExclusiveTableChanges>,
 ) -> u64 {
@@ -138,7 +140,7 @@ pub unsafe extern "C" fn table_changes_start_version(
 /// # Safety
 ///
 /// Caller is responsible for passing a valid table changes handle.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn table_changes_end_version(
     table_changes: Handle<ExclusiveTableChanges>,
 ) -> u64 {
@@ -156,20 +158,21 @@ pub struct SharedTableChangesScan;
 /// # Safety
 ///
 /// Caller is responsible for passing a valid table changes pointer, and engine pointer
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn table_changes_scan(
     table_changes: Handle<ExclusiveTableChanges>,
     engine: Handle<SharedExternEngine>,
     predicate: Option<&mut EnginePredicate>,
 ) -> ExternResult<Handle<SharedTableChangesScan>> {
     let table_changes = unsafe { table_changes.into_inner() };
-    table_changes_scan_impl(*table_changes, predicate).into_extern_result(&engine.as_ref())
+    let result = table_changes_scan_impl(*table_changes, predicate);
+    unsafe { result.into_extern_result(&engine.as_ref()) }
 }
 
 fn table_changes_scan_impl(
     table_changes: TableChanges,
     predicate: Option<&mut EnginePredicate>,
-) -> DeltaResult<Handle<SharedTableChangesScan>> {
+) -> Result<Handle<SharedTableChangesScan>> {
     let mut scan_builder = table_changes.into_scan_builder();
     if let Some(predicate) = predicate {
         let mut visitor_state = KernelExpressionVisitorState::default();
@@ -185,11 +188,11 @@ fn table_changes_scan_impl(
 ///
 /// # Safety
 /// Caller is responsible for passing a valid scan handle.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn free_table_changes_scan(
     table_changes_scan: Handle<SharedTableChangesScan>,
 ) {
-    table_changes_scan.drop_handle();
+    unsafe { table_changes_scan.drop_handle() }
 }
 
 /// Get the table root of a table changes scan.
@@ -197,7 +200,7 @@ pub unsafe extern "C" fn free_table_changes_scan(
 /// # Safety
 /// Engine is responsible for providing a valid scan pointer and allocate_fn (for allocating the
 /// string)
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn table_changes_scan_table_root(
     table_changes_scan: Handle<SharedTableChangesScan>,
     allocate_fn: AllocateStringFn,
@@ -212,7 +215,7 @@ pub unsafe extern "C" fn table_changes_scan_table_root(
 /// # Safety
 ///
 /// Caller is responsible for passing a valid snapshot handle.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn table_changes_scan_logical_schema(
     table_changes_scan: Handle<SharedTableChangesScan>,
 ) -> Handle<SharedSchema> {
@@ -225,7 +228,7 @@ pub unsafe extern "C" fn table_changes_scan_logical_schema(
 /// # Safety
 ///
 /// Caller is responsible for passing a valid snapshot handle.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn table_changes_scan_physical_schema(
     table_changes_scan: Handle<SharedTableChangesScan>,
 ) -> Handle<SharedSchema> {
@@ -233,7 +236,8 @@ pub unsafe extern "C" fn table_changes_scan_physical_schema(
     table_changes_scan.physical_schema().clone().into()
 }
 
-type TableChangesData = Mutex<Box<dyn Iterator<Item = DeltaResult<Box<dyn EngineData>>> + Send>>;
+type TableChangesData =
+    Mutex<Box<dyn Iterator<Item = delta_kernel::Result<Box<dyn EngineData>>> + Send>>;
 
 pub struct ScanTableChangesIterator {
     data: TableChangesData,
@@ -245,7 +249,7 @@ pub struct SharedScanTableChangesIterator;
 
 impl Drop for ScanTableChangesIterator {
     fn drop(&mut self) {
-        debug!("dropping ScanTableChangesIterator");
+        trace!("dropping ScanTableChangesIterator");
     }
 }
 
@@ -256,21 +260,21 @@ impl Drop for ScanTableChangesIterator {
 /// # Safety
 ///
 /// Engine is responsible for passing a valid [`SharedExternEngine`] and [`SharedTableChangesScan`]
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn table_changes_scan_execute(
     table_changes_scan: Handle<SharedTableChangesScan>,
     engine: Handle<SharedExternEngine>,
 ) -> ExternResult<Handle<SharedScanTableChangesIterator>> {
     let table_changes_scan = unsafe { table_changes_scan.as_ref() };
     let engine = unsafe { engine.clone_as_arc() };
-    table_changes_scan_execute_impl(table_changes_scan, engine.clone())
-        .into_extern_result(&engine.as_ref())
+    let result = table_changes_scan_execute_impl(table_changes_scan, engine.clone());
+    unsafe { result.into_extern_result(&engine.as_ref()) }
 }
 
 fn table_changes_scan_execute_impl(
     table_changes_scan: &TableChangesScan,
     engine: Arc<dyn ExternEngine>,
-) -> DeltaResult<Handle<SharedScanTableChangesIterator>> {
+) -> delta_kernel::Result<Handle<SharedScanTableChangesIterator>> {
     let table_changes_iter = table_changes_scan.execute(engine.engine().clone())?;
     let data = ScanTableChangesIterator {
         data: Mutex::new(Box::new(table_changes_iter)),
@@ -284,11 +288,11 @@ fn table_changes_scan_execute_impl(
 /// Drops table changes iterator.
 /// Caller is responsible for (at most once) passing a valid pointer returned by a call to
 /// [`table_changes_scan_execute`].
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn free_scan_table_changes_iter(
     data: Handle<SharedScanTableChangesIterator>,
 ) {
-    data.drop_handle();
+    unsafe { data.drop_handle() }
 }
 
 /// Get next batch of data from the table changes iterator.
@@ -301,19 +305,22 @@ pub unsafe extern "C" fn free_scan_table_changes_iter(
 ///
 /// The iterator must be valid (returned by [`table_changes_scan_execute`]) and not yet freed
 /// by [`free_scan_table_changes_iter`].
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn scan_table_changes_next(
     data: Handle<SharedScanTableChangesIterator>,
 ) -> ExternResult<*mut ArrowFFIData> {
     let data = unsafe { data.as_ref() };
-    scan_table_changes_next_impl(data).into_extern_result(&data.engine.as_ref())
+    let result = scan_table_changes_next_impl(data);
+    unsafe { result.into_extern_result(&data.engine.as_ref()) }
 }
 
-fn scan_table_changes_next_impl(data: &ScanTableChangesIterator) -> DeltaResult<*mut ArrowFFIData> {
+fn scan_table_changes_next_impl(
+    data: &ScanTableChangesIterator,
+) -> delta_kernel::Result<*mut ArrowFFIData> {
     let mut data = data
         .data
         .lock()
-        .map_err(|_| Error::generic("poisoned scan table changes iterator mutex"))?;
+        .map_err(|_| KernelError::generic("poisoned scan table changes iterator mutex"))?;
 
     let Some(data) = data.next().transpose()? else {
         return Ok(std::ptr::null_mut());
@@ -323,7 +330,7 @@ fn scan_table_changes_next_impl(data: &ScanTableChangesIterator) -> DeltaResult<
 
     let batch_struct_array: StructArray = record_batch.into();
     let array_data: ArrayData = batch_struct_array.into_data();
-    let (out_array, out_schema) = to_ffi(&array_data)?;
+    let (out_array, out_schema) = to_ffi(&array_data).map_err(delta_kernel::KernelError::from)?;
     Ok(Box::into_raw(Box::new(ArrowFFIData {
         array: out_array,
         schema: out_schema,
@@ -341,23 +348,21 @@ mod tests {
     use delta_kernel::arrow::util::pretty::pretty_format_batches;
     use delta_kernel::engine::arrow_conversion::TryIntoArrow as _;
     use delta_kernel::engine::arrow_data::ArrowEngineData;
-    use delta_kernel::engine::default::DefaultEngineBuilder;
     use delta_kernel::object_store::memory::InMemory;
     use delta_kernel::object_store::path::Path;
-    use delta_kernel::object_store::DynObjectStore;
-    #[cfg(any(not(feature = "arrow-57"), feature = "arrow-58"))]
-    use delta_kernel::object_store::ObjectStoreExt as _;
-    use delta_kernel::schema::{DataType, StructField, StructType};
-    use delta_kernel::Engine;
+    use delta_kernel::object_store::{DynObjectStore, ObjectStoreExt as _};
+    use delta_kernel::schema::{StructType, schema_ref};
+    use delta_kernel::{Engine, KernelResult};
+    use delta_kernel_default_engine::DefaultEngineBuilder;
     use delta_kernel_ffi::engine_data::get_engine_data;
     use itertools::Itertools;
     use test_utils::{
-        actions_to_string_with_metadata, add_commit, generate_batch, record_batch_to_bytes,
-        IntoArray as _, TestAction,
+        IntoArray as _, TestAction, actions_to_string_with_metadata, add_commit, generate_batch,
+        record_batch_to_bytes,
     };
 
     use super::*;
-    use crate::ffi_test_utils::{allocate_err, allocate_str, ok_or_panic, recover_string};
+    use crate::ffi_test_utils::{TEST_ERROR_ALLOCATORS, allocate_str, ok_or_panic, recover_string};
     use crate::{engine_to_handle, free_engine, free_schema, kernel_string_slice};
 
     const PARQUET_FILE1: &str =
@@ -415,7 +420,7 @@ mod tests {
         storage: &DynObjectStore,
         version: u64,
         file: String,
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> KernelResult<()> {
         let metadata = storage.head(&Path::from(file.as_ref())).await?;
         add_commit(
             table_root,
@@ -437,7 +442,7 @@ mod tests {
         storage: &DynObjectStore,
         version: u64,
         file: String,
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> KernelResult<()> {
         let metadata = storage.head(&Path::from(file.as_ref())).await?;
         add_commit(
             table_root,
@@ -458,30 +463,30 @@ mod tests {
         storage: &DynObjectStore,
         file: String,
         batch: &RecordBatch,
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> KernelResult<()> {
         storage
             .put(&Path::from(file), record_batch_to_bytes(batch).into())
             .await?;
         Ok(())
     }
 
-    pub fn generate_batch_with_id(start_i: i32) -> Result<RecordBatch, ArrowError> {
+    pub fn generate_batch_with_id(start_i: i32) -> KernelResult<RecordBatch, ArrowError> {
         generate_batch(vec![
-            ("id", vec![start_i, start_i + 1, start_i + 2].into_array()),
-            ("val", vec!["a", "b", "c"].into_array()),
+            (
+                "id",
+                vec![start_i, start_i + 1, start_i + 2].into_arrow_array(),
+            ),
+            ("val", vec!["a", "b", "c"].into_arrow_array()),
         ])
     }
 
     pub fn get_batch_schema() -> Arc<StructType> {
-        Arc::new(
-            StructType::try_new(vec![
-                StructField::nullable("id", DataType::INTEGER),
-                StructField::nullable("val", DataType::STRING),
-                StructField::nullable("_change_type", DataType::STRING),
-                StructField::nullable("_commit_version", DataType::INTEGER),
-            ])
-            .unwrap(),
-        )
+        schema_ref! {
+            nullable "id": INTEGER,
+            nullable "val": STRING,
+            nullable "_change_type": STRING,
+            nullable "_commit_version": INTEGER,
+        }
     }
 
     fn check_columns_in_schema(fields: &[&str], schema: &StructType) -> bool {
@@ -491,10 +496,10 @@ mod tests {
     fn read_scan(
         scan: &TableChangesScan,
         engine: Arc<dyn Engine>,
-    ) -> DeltaResult<Vec<RecordBatch>> {
+    ) -> delta_kernel::Result<Vec<RecordBatch>> {
         let scan_results = scan.execute(engine)?;
         scan_results
-            .map(EngineDataArrowExt::try_into_record_batch)
+            .map(|data| Ok::<_, delta_kernel::Error>(data?.try_into_record_batch()?))
             .try_collect()
     }
 
@@ -533,7 +538,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_table_changes_getters() -> Result<(), Box<dyn std::error::Error>> {
+    async fn test_table_changes_getters() -> KernelResult<()> {
         let storage = Arc::new(InMemory::new());
 
         let batch = generate_batch_with_id(1)?;
@@ -546,7 +551,7 @@ mod tests {
         commit_add_file(table_root, storage.as_ref(), 1, PARQUET_FILE2.to_string()).await?;
 
         let engine = DefaultEngineBuilder::new(storage).build();
-        let engine = engine_to_handle(Arc::new(engine), allocate_err);
+        let engine = engine_to_handle(Arc::new(engine), TEST_ERROR_ALLOCATORS);
 
         let table_changes = ok_or_panic(unsafe {
             table_changes_from_version(kernel_string_slice!(table_root), engine.shallow_copy(), 0)
@@ -621,7 +626,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_table_changes_scan() -> Result<(), Box<dyn std::error::Error>> {
+    async fn test_table_changes_scan() -> KernelResult<()> {
         let storage = Arc::new(InMemory::new());
 
         let batch = generate_batch_with_id(1)?;
@@ -634,7 +639,7 @@ mod tests {
         commit_add_file(table_root, storage.as_ref(), 1, PARQUET_FILE2.to_string()).await?;
 
         let engine = DefaultEngineBuilder::new(storage).build();
-        let engine = engine_to_handle(Arc::new(engine), allocate_err);
+        let engine = engine_to_handle(Arc::new(engine), TEST_ERROR_ALLOCATORS);
 
         let table_changes = ok_or_panic(unsafe {
             table_changes_from_version(kernel_string_slice!(table_root), engine.shallow_copy(), 0)
@@ -678,7 +683,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_table_changes_scan_iterator() -> Result<(), Box<dyn std::error::Error>> {
+    async fn test_table_changes_scan_iterator() -> KernelResult<()> {
         let storage = Arc::new(InMemory::new());
 
         let batch = generate_batch_with_id(1)?;
@@ -691,7 +696,7 @@ mod tests {
         commit_add_file(table_root, storage.as_ref(), 1, PARQUET_FILE2.to_string()).await?;
 
         let engine = DefaultEngineBuilder::new(storage).build();
-        let engine = engine_to_handle(Arc::new(engine), allocate_err);
+        let engine = engine_to_handle(Arc::new(engine), TEST_ERROR_ALLOCATORS);
 
         let table_changes = ok_or_panic(unsafe {
             table_changes_from_version(kernel_string_slice!(table_root), engine.shallow_copy(), 0)
@@ -717,7 +722,8 @@ mod tests {
             // Take ownership of the boxed ArrowFFIData; the inner array/schema are moved
             // into get_engine_data which takes ownership of the FFI_ArrowArray.
             let ArrowFFIData { array, schema } = *unsafe { Box::from_raw(data_ptr) };
-            let engine_data = ok_or_panic(unsafe { get_engine_data(array, &schema, allocate_err) });
+            let engine_data =
+                ok_or_panic(unsafe { get_engine_data(array, &schema, &TEST_ERROR_ALLOCATORS) });
             let record_batch = unsafe { engine_data.into_inner().try_into_record_batch() }?;
 
             println!("Batch ({i}) num rows {:?}", record_batch.num_rows());
@@ -759,7 +765,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_table_changes_between_commits() -> Result<(), Box<dyn std::error::Error>> {
+    async fn test_table_changes_between_commits() -> KernelResult<()> {
         let storage = Arc::new(InMemory::new());
 
         let batch = generate_batch_with_id(1)?;
@@ -774,7 +780,7 @@ mod tests {
         commit_remove_file(table_root, storage.as_ref(), 3, PARQUET_FILE2.to_string()).await?;
 
         let engine = DefaultEngineBuilder::new(storage).build();
-        let engine = engine_to_handle(Arc::new(engine), allocate_err);
+        let engine = engine_to_handle(Arc::new(engine), TEST_ERROR_ALLOCATORS);
 
         let table_changes = ok_or_panic(unsafe {
             table_changes_between_versions(
@@ -795,12 +801,12 @@ mod tests {
         let batches: Vec<RecordBatch> = batches.into_iter().flatten().collect();
         let filtered_batches: Vec<RecordBatch> = filter_batches(batches);
 
-        let table_schema = Arc::new(StructType::try_new(vec![
-            StructField::nullable("id", DataType::INTEGER),
-            StructField::nullable("val", DataType::STRING),
-            StructField::nullable("_change_type", DataType::STRING),
-            StructField::nullable("_commit_version", DataType::INTEGER),
-        ])?);
+        let table_schema = schema_ref! {
+            nullable "id": INTEGER,
+            nullable "val": STRING,
+            nullable "_change_type": STRING,
+            nullable "_commit_version": INTEGER,
+        };
         let expected = &ArrowEngineData::new(RecordBatch::try_new(
             Arc::new(table_schema.as_ref().try_into_arrow()?),
             vec![

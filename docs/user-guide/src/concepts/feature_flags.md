@@ -1,89 +1,68 @@
 # Feature flags
 
-Delta Kernel uses Cargo feature flags to keep the core library lightweight. The core crate
-has no required runtime dependencies beyond the Rust standard library. Everything else is
-opt-in.
+Cargo feature flags choose how Kernel integrates with your connector. Pick an Engine, a TLS
+backend, and an Arrow compatibility level. Enable experimental Kernel APIs only when the workflow
+requires them.
 
-## Recommended starting point
+For exhaustive, release-specific inventories, use the generated feature lists for
+[`delta_kernel`] and [`delta_kernel_default_engine`]. Those lists come from the published crate
+manifests and stay aligned with each release.
 
-For most connectors that use the built-in engine with Arrow:
+[`delta_kernel`]: https://docs.rs/crate/delta_kernel/latest/features
+[`delta_kernel_default_engine`]: https://docs.rs/crate/delta_kernel_default_engine/latest/features
 
-```toml
-[dependencies]
-delta_kernel = { version = "0.21", features = ["default-engine-rustls", "arrow"] }
-```
+## Choose an Engine
 
-## Complete feature reference
+Most connectors should start with the default engine. Follow
+[Installation](../getting_started/installation.md#adding-the-dependency) for dependency setup.
 
-### Default engine
+The default engine supplies Arrow data, Tokio execution, expression evaluation, Parquet and JSON
+handling, and `object_store` integration. Its dependencies activate the matching Kernel support
+automatically.
 
-These features enable the built-in `DefaultEngine`, which provides out-of-the-box support for
-reading and writing Delta tables.
+If your connector implements every Engine capability in its own data format, depend on Kernel
+without Arrow features.
 
-| Feature | Description |
-|---------|-------------|
-| `default-engine-rustls` | Default engine using `rustls` for TLS. Recommended for most users because it requires no native dependency. |
-| `default-engine-native-tls` | Default engine using your platform's native TLS library (OpenSSL on Linux, Schannel on Windows, Secure Transport on macOS). |
+For a custom Engine that still uses Kernel's Arrow conversion and expression modules, enable
+the `arrow-conversion` and `arrow-expression` features.
 
-Pick exactly one. Both pull in `default-engine-base` plus `reqwest` (for fetching pre-signed URLs),
-which together enable:
-- `arrow-conversion` and `arrow-expression`
-- `tokio` async runtime
-- `futures`
-- `reqwest` HTTP client (TLS backend selected by the feature you choose)
+## Choose a TLS backend
 
-### Arrow
+The default engine needs one TLS backend for HTTPS object stores. Use `rustls` for a portable
+default without native TLS dependencies. Use `native-tls` when your deployment must use the
+platform's TLS library or certificate integration.
 
-| Feature | Description |
-|---------|-------------|
-| `arrow` | Re-exports Arrow types at the latest supported version (currently Arrow 58). Use this unless you need a specific version. |
-| `arrow-58` | Pins to Arrow 58 (with `parquet` 58 and `object_store` 0.13). |
-| `arrow-57` | Pins to Arrow 57 (with `parquet` 57 and `object_store` 0.12). |
-| `arrow-conversion` | Enables converting between Kernel schema types and Arrow types (`TryIntoArrow`, `TryFromArrow`). |
-| `arrow-expression` | Enables evaluating Kernel expressions over Arrow data. |
+Choose one backend explicitly when you disable default features. Enabling both adds dependencies
+without giving the connector a useful second transport path.
 
-`arrow-conversion` and `arrow-expression` are pulled in automatically by the default engine.
-You only need to specify them directly if you're building a custom engine that still uses
-Arrow.
+## Align Arrow versions
 
-> [!TIP]
-> Each `arrow-*` version feature also pulls in the matching `parquet` and `object_store`
-> crate versions. If your connector already depends on a specific Arrow version, pin the
-> matching feature to avoid duplicate transitive dependencies.
+The `arrow` feature tracks the newest Arrow version supported by that Kernel release. Use it when
+your connector does not expose Arrow types in its own public API.
 
-### Experimental features
+If your connector already depends on Arrow, select the matching `arrow-N` feature on the default
+engine. It activates the same version in Kernel. This prevents duplicate Arrow types from crossing
+the connector boundary.
 
-These features are under active development. Their APIs may change between releases.
+Check the generated crate feature lists for the Arrow versions supported by the release you use.
+Do not infer the current versions from examples written for another release.
 
-| Feature | Description |
-|---------|-------------|
-| `schema-diff` | Schema diffing functionality for comparing table schemas. |
+## Use unstable and development features
 
-### Development features
+The `internal-api` feature exposes APIs that have not reached Kernel's public stability boundary.
+These APIs have no compatibility guarantees and may change at any time, including patch releases.
 
-| Feature | Description |
-|---------|-------------|
-| `internal-api` | Exposes additional APIs not yet stabilized (marked with `#[cfg(feature = "internal-api")]`). Some examples in this guide use this feature. |
-| `prettyprint` | Enables Arrow pretty-print helpers. Useful for debugging and examples. Automatically enabled by `test-utils`. |
-| `test-utils` | Exposes test-only constructors for downstream crate tests. Enables `prettyprint`. Not intended for production use. |
-| `integration-test` | Enables heavy integration tests (e.g., HDFS via `hdfs-native-object-store`). |
+For production connectors, prefer stable public APIs. Internal APIs and experimental features
+aren't recommended for production use: upgrades may require changes to your connector. Enable them
+only if you can track and adapt to incompatible changes.
 
-## Common combinations
+Development and test features exist for in-progress protocol work, generated plans, test helpers,
+and heavyweight integration environments. Treat their manifest descriptions and feature
+dependencies as authoritative. They are intended for contributors or targeted adopters rather
+than as a default connector configuration.
 
-**Read and write with the default engine:**
-```toml
-delta_kernel = { version = "0.21", features = ["default-engine-rustls", "arrow"] }
-```
+## What's next
 
-**Custom engine using Arrow (no default engine):**
-```toml
-delta_kernel = { version = "0.21", features = ["arrow-conversion", "arrow-expression"] }
-```
-
-**Minimal custom engine with no Arrow dependency at all:**
-```toml
-delta_kernel = { version = "0.21" }
-```
-
-This gives you only the core Kernel types and traits. You implement `Engine` and `EngineData`
-entirely in your own data format.
+- [Installation](../getting_started/installation.md) shows the complete dependency setup.
+- [The Engine trait](./engine_trait.md) helps you choose between the default and custom Engines.
+- [Implementing the Engine trait](../connector/implementing_engine.md) covers custom integration.

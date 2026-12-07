@@ -13,12 +13,12 @@ use delta_kernel::arrow::util::pretty::print_batches;
 use delta_kernel::committer::FileSystemCommitter;
 use delta_kernel::engine::arrow_conversion::TryIntoArrow;
 use delta_kernel::engine::arrow_data::{ArrowEngineData, EngineDataArrowExt};
-use delta_kernel::engine::default::executor::tokio::TokioBackgroundExecutor;
-use delta_kernel::engine::default::{DefaultEngine, DefaultEngineBuilder};
 use delta_kernel::schema::{DataType, SchemaRef, StructField, StructType};
 use delta_kernel::transaction::create_table::create_table as create_delta_table;
-use delta_kernel::transaction::{CommitResult, RetryableTransaction};
-use delta_kernel::{DeltaResult, Engine, Error, Snapshot, SnapshotRef};
+use delta_kernel::transaction::{CommitResult, RetryableTransaction, UpdateTableOperation};
+use delta_kernel::{DeltaErrorCondition, Engine, KernelError, KernelResult, Snapshot, SnapshotRef};
+use delta_kernel_default_engine::executor::tokio::TokioBackgroundExecutor;
+use delta_kernel_default_engine::{DefaultEngine, DefaultEngineBuilder};
 use itertools::Itertools;
 use url::Url;
 
@@ -59,15 +59,15 @@ async fn main() -> ExitCode {
 }
 
 // TODO: Update the example once official write APIs are introduced (issue#1123)
-async fn try_main() -> DeltaResult<()> {
+async fn try_main() -> delta_kernel::Result<()> {
     let cli = Cli::parse_with_examples(env!("CARGO_PKG_NAME"), "Write", "write", "");
 
     // Check if path is a directory and if not, create it
     if !Path::new(&cli.location_args.path).exists() {
         create_dir_all(&cli.location_args.path).map_err(|e| {
-            Error::generic(format!(
+            KernelError::generic(format!(
                 "Failed to create directory {}: {e}",
-                &cli.location_args.path
+                cli.location_args.path
             ))
         })?;
     }
@@ -76,7 +76,7 @@ async fn try_main() -> DeltaResult<()> {
     println!("Using Delta table at: {url}");
 
     // Get the engine for local filesystem
-    use delta_kernel::engine::default::storage::store_from_url;
+    use delta_kernel_default_engine::storage::store_from_url;
     let engine = DefaultEngineBuilder::new(store_from_url(&url)?).build();
 
     // Create or get the table
@@ -88,16 +88,16 @@ async fn try_main() -> DeltaResult<()> {
     // Write sample data to the table
     let committer = Box::new(FileSystemCommitter::new());
     let mut txn = snapshot
-        .transaction(committer, &engine)?
-        .with_operation("INSERT".to_string())
-        .with_engine_info("default_engine/write-table-example")
-        .with_data_change(true);
+        .update_table(
+            UpdateTableOperation::Custom("INSERT".to_string()),
+            "default_engine/write-table-example",
+            /* data_change */ true,
+        )
+        .build(&engine, committer)?;
 
-    // Write the data using the engine
-    let write_context = Arc::new(txn.unpartitioned_write_context()?);
-    let file_metadata = engine
-        .write_parquet(&sample_data, write_context.as_ref())
-        .await?;
+    // This example assumes the table is unpartitioned.
+    let write_context = txn.write_state()?.write_context_builder().build()?;
+    let file_metadata = engine.write_parquet(&sample_data, &write_context).await?;
 
     // Add the file metadata to the transaction
     txn.add_files(file_metadata);
@@ -106,18 +106,21 @@ async fn try_main() -> DeltaResult<()> {
     let mut retries = 0;
     let committed = loop {
         if retries > 5 {
-            return Err(Error::generic(
+            return Err(KernelError::generic(
                 "Exceeded maximum 5 retries for committing transaction",
-            ));
+            )
+            .into());
         }
         txn = match txn.commit(&engine)? {
-            CommitResult::CommittedTransaction(committed) => break committed,
-            CommitResult::ConflictedTransaction(conflicted) => {
+            CommitResult::Committed(committed) => break committed,
+            CommitResult::Conflicted(conflicted) => {
                 let conflicting_version = conflicted.conflict_version();
-                println!("✗ Failed to write data, transaction conflicted with version: {conflicting_version}");
-                return Err(Error::generic("Commit failed"));
+                println!(
+                    "✗ Failed to write data, transaction conflicted with version: {conflicting_version}"
+                );
+                return Err(KernelError::generic("Commit failed").into());
             }
-            CommitResult::RetryableTransaction(RetryableTransaction { transaction, error }) => {
+            CommitResult::Retryable(RetryableTransaction { transaction, error }) => {
                 println!("✗ Failed to commit, retrying... retryable error: {error}");
                 transaction
             }
@@ -141,31 +144,34 @@ async fn create_or_get_base_snapshot(
     url: &Url,
     engine: &dyn Engine,
     schema_str: &str,
-) -> DeltaResult<SnapshotRef> {
+) -> delta_kernel::Result<SnapshotRef> {
     // Check if table already exists
     match Snapshot::builder_for(url.clone()).build(engine) {
         Ok(snapshot) => {
             println!("✓ Found existing table at version {}", snapshot.version());
             Ok(snapshot)
         }
-        Err(_) => {
+        Err(delta_kernel::Error::Delta(error))
+            if error.condition() == DeltaErrorCondition::DeltaPathDoesNotExist =>
+        {
             // Create new table
             println!("Creating new Delta table...");
             let schema = parse_schema(schema_str)?;
             create_table(url, &schema, engine).await?;
             Snapshot::builder_for(url.clone()).build(engine)
         }
+        Err(error) => Err(error),
     }
 }
 
 /// Parse a schema string into a SchemaRef.
-fn parse_schema(schema_str: &str) -> DeltaResult<SchemaRef> {
+fn parse_schema(schema_str: &str) -> KernelResult<SchemaRef> {
     let fields = schema_str
         .split(',')
         .map(|field| {
             let parts: Vec<&str> = field.split(':').collect();
             if parts.len() != 2 {
-                return Err(Error::generic(format!(
+                return Err(KernelError::generic(format!(
                     "Invalid field specification: {field}. Expected format: field_name:data_type"
                 )));
             }
@@ -179,7 +185,7 @@ fn parse_schema(schema_str: &str) -> DeltaResult<SchemaRef> {
                 "boolean" => DataType::BOOLEAN,
                 "timestamp" => DataType::TIMESTAMP,
                 _ => {
-                    return Err(Error::generic(format!(
+                    return Err(KernelError::generic(format!(
                         "Unsupported data type: {data_type}"
                     )));
                 }
@@ -187,25 +193,34 @@ fn parse_schema(schema_str: &str) -> DeltaResult<SchemaRef> {
 
             Ok(StructField::nullable(name, data_type))
         })
-        .collect::<DeltaResult<Vec<_>>>()?;
+        .collect::<KernelResult<Vec<_>>>()?;
 
     Ok(Arc::new(StructType::try_new(fields)?))
 }
 
 /// Create a new Delta table with the given schema using the official CreateTable API.
-async fn create_table(table_url: &Url, schema: &SchemaRef, engine: &dyn Engine) -> DeltaResult<()> {
+async fn create_table(
+    table_url: &Url,
+    schema: &SchemaRef,
+    engine: &dyn Engine,
+) -> delta_kernel::Result<()> {
     // Use the create_table API to create the table
     let table_path = table_url.as_str();
-    let _result = create_delta_table(table_path, schema.clone(), "write-table-example/1.0")
-        .build(engine, Box::new(FileSystemCommitter::new()))?
-        .commit(engine)?;
+    let _result = create_delta_table(
+        table_path,
+        schema.clone(),
+        "write-table-example/1.0",
+        /* data_change */ true,
+    )
+    .build(engine, Box::new(FileSystemCommitter::new()))?
+    .commit(engine)?;
 
     println!("✓ Created Delta table with schema: {schema:#?}");
     Ok(())
 }
 
 /// Create sample data based on the schema.
-fn create_sample_data(schema: &SchemaRef, num_rows: usize) -> DeltaResult<ArrowEngineData> {
+fn create_sample_data(schema: &SchemaRef, num_rows: usize) -> KernelResult<ArrowEngineData> {
     let fields = schema.fields();
     let mut columns = Vec::new();
 
@@ -239,7 +254,7 @@ fn create_sample_data(schema: &SchemaRef, num_rows: usize) -> DeltaResult<ArrowE
                 Arc::new(TimestampMicrosecondArray::from(data))
             }
             _ => {
-                return Err(Error::generic(format!(
+                return Err(KernelError::generic(format!(
                     "Unsupported data type for sample data: {:?}",
                     field.data_type()
                 )));
@@ -258,15 +273,15 @@ fn create_sample_data(schema: &SchemaRef, num_rows: usize) -> DeltaResult<ArrowE
 async fn read_and_display_data(
     table_url: &Url,
     engine: DefaultEngine<TokioBackgroundExecutor>,
-) -> DeltaResult<()> {
+) -> delta_kernel::Result<()> {
     let snapshot = Snapshot::builder_for(table_url.clone()).build(&engine)?;
     let scan = snapshot.scan_builder().build()?;
 
     let batches: Vec<RecordBatch> = scan
         .execute(Arc::new(engine))?
-        .map(EngineDataArrowExt::try_into_record_batch)
+        .map(|batch| batch.and_then(|batch| batch.try_into_record_batch().map_err(Into::into)))
         .try_collect()?;
 
-    print_batches(&batches)?;
+    print_batches(&batches).map_err(KernelError::from)?;
     Ok(())
 }

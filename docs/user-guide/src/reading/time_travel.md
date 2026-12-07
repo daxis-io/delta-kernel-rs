@@ -1,9 +1,10 @@
 # Time travel and snapshot management
 
-To read a Delta table at a specific version or refresh an existing snapshot to
-pick up new commits, you use Kernel's `SnapshotBuilder` API. The builder
-supports both full construction from a table URL and incremental updates from an
-existing `Snapshot`.
+To load or refresh a point-in-time view of a table, build a `Snapshot` for the version you need.
+The [`Snapshot` rustdoc] defines the exact API contract; this page compares the available
+workflows.
+
+[`Snapshot` rustdoc]: https://docs.rs/delta_kernel/latest/delta_kernel/snapshot/struct.Snapshot.html
 
 Before reading this page, make sure you understand
 [Building a Scan](./building_a_scan.md).
@@ -17,11 +18,12 @@ specific historical version, chain `.at_version()` onto the builder.
 
 ```rust,no_run
 # extern crate delta_kernel;
+# extern crate delta_kernel_default_engine;
 # use std::sync::Arc;
-# use delta_kernel::engine::default::DefaultEngine;
-# use delta_kernel::engine::default::storage::store_from_url;
-# use delta_kernel::{DeltaResult, Snapshot};
-# fn example() -> DeltaResult<()> {
+# use delta_kernel_default_engine::DefaultEngine;
+# use delta_kernel_default_engine::storage::store_from_url;
+# use delta_kernel::Snapshot;
+# fn example() -> delta_kernel::Result<()> {
 # let url = delta_kernel::try_parse_uri("/tmp/table")?;
 # let store = store_from_url(&url)?;
 # let engine = DefaultEngine::builder(store).build();
@@ -42,11 +44,12 @@ To read the latest version, omit `at_version`:
 
 ```rust,no_run
 # extern crate delta_kernel;
+# extern crate delta_kernel_default_engine;
 # use std::sync::Arc;
-# use delta_kernel::engine::default::DefaultEngine;
-# use delta_kernel::engine::default::storage::store_from_url;
-# use delta_kernel::{DeltaResult, Snapshot};
-# fn example() -> DeltaResult<()> {
+# use delta_kernel_default_engine::DefaultEngine;
+# use delta_kernel_default_engine::storage::store_from_url;
+# use delta_kernel::Snapshot;
+# fn example() -> delta_kernel::Result<()> {
 # let url = delta_kernel::try_parse_uri("/tmp/table")?;
 # let store = store_from_url(&url)?;
 # let engine = DefaultEngine::builder(store).build();
@@ -66,11 +69,12 @@ snapshot's version, avoiding a full log replay.
 
 ```rust,no_run
 # extern crate delta_kernel;
+# extern crate delta_kernel_default_engine;
 # use std::sync::Arc;
-# use delta_kernel::engine::default::DefaultEngine;
-# use delta_kernel::engine::default::storage::store_from_url;
-# use delta_kernel::{DeltaResult, Snapshot};
-# fn example() -> DeltaResult<()> {
+# use delta_kernel_default_engine::DefaultEngine;
+# use delta_kernel_default_engine::storage::store_from_url;
+# use delta_kernel::Snapshot;
+# fn example() -> delta_kernel::Result<()> {
 # let url = delta_kernel::try_parse_uri("/tmp/table")?;
 # let store = store_from_url(&url)?;
 # let engine = DefaultEngine::builder(store).build();
@@ -103,11 +107,12 @@ with `at_version`:
 
 ```rust,no_run
 # extern crate delta_kernel;
+# extern crate delta_kernel_default_engine;
 # use std::sync::Arc;
-# use delta_kernel::engine::default::DefaultEngine;
-# use delta_kernel::engine::default::storage::store_from_url;
-# use delta_kernel::{DeltaResult, Snapshot};
-# fn example() -> DeltaResult<()> {
+# use delta_kernel_default_engine::DefaultEngine;
+# use delta_kernel_default_engine::storage::store_from_url;
+# use delta_kernel::Snapshot;
+# fn example() -> delta_kernel::Result<()> {
 # let url = delta_kernel::try_parse_uri("/tmp/table")?;
 # let store = store_from_url(&url)?;
 # let engine = DefaultEngine::builder(store).build();
@@ -122,7 +127,7 @@ let updated = Snapshot::builder_from(snapshot)
 
 ## Getting the timestamp of a version
 
-`Snapshot` exposes `get_timestamp`, which returns the timestamp of the
+`SnapshotReader` exposes `get_timestamp`, which returns the timestamp of the
 snapshot's version in milliseconds since the Unix epoch. When the table has
 In-Commit Timestamps (ICT) enabled, the method returns the ICT value stored
 inside the commit. Otherwise, it falls back to the filesystem's last-modified
@@ -130,11 +135,12 @@ time on the commit file.
 
 ```rust,no_run
 # extern crate delta_kernel;
+# extern crate delta_kernel_default_engine;
 # use std::sync::Arc;
-# use delta_kernel::engine::default::DefaultEngine;
-# use delta_kernel::engine::default::storage::store_from_url;
-# use delta_kernel::{DeltaResult, Snapshot};
-# fn example() -> DeltaResult<()> {
+# use delta_kernel_default_engine::DefaultEngine;
+# use delta_kernel_default_engine::storage::store_from_url;
+# use delta_kernel::Snapshot;
+# fn example() -> delta_kernel::Result<()> {
 # let url = delta_kernel::try_parse_uri("/tmp/table")?;
 # let store = store_from_url(&url)?;
 # let engine = DefaultEngine::builder(store).build();
@@ -142,7 +148,7 @@ let snapshot = Snapshot::builder_for(&url)
     .at_version(5)
     .build(&engine)?;
 
-let timestamp_ms = snapshot.get_timestamp(&engine)?;
+let timestamp_ms = snapshot.reader().get_timestamp(&engine)?;
 println!("Version {} was committed at {} ms", snapshot.version(), timestamp_ms);
 # Ok(())
 # }
@@ -161,8 +167,8 @@ to `at_version`.
 
 | Function | Returns |
 |----------|---------|
-| `latest_version_as_of(snapshot, engine, timestamp)` | The latest version with a timestamp at or before `timestamp`. |
-| `first_version_after(snapshot, engine, timestamp)` | The first version with a timestamp at or after `timestamp`. |
+| `latest_version_as_of(snapshot, engine, timestamp, resolved_commit_type)` | The `Commit` for the latest version with a timestamp at or before `timestamp`. |
+| `first_version_after(snapshot, engine, timestamp, resolved_commit_type)` | The `Commit` for the first version with a timestamp at or after `timestamp`. |
 | `timestamp_range_to_versions(snapshot, engine, start, end)` | A `(start_version, end_version)` pair covering the timestamp range. |
 
 Each helper takes a `Snapshot` reference, which defines the searchable
@@ -171,35 +177,44 @@ the table's full history. `timestamp_range_to_versions` is the most
 common of the three because it translates a `[start_ts, end_ts]` window
 into the version range that change data feed (CDF) queries need to read.
 
+The helper function also take a `resolved_commit_type`, controlling which
+versions are eligible. Pass `HistoryCommitType::Recreatable` to restrict
+the result to versions whose table state you can actually load.
+Pass `HistoryCommitType::Published` to allow any version that still has a commit file.
+
 ```rust,no_run
 # extern crate delta_kernel;
-# use delta_kernel::engine::default::DefaultEngine;
-# use delta_kernel::engine::default::storage::store_from_url;
-# use delta_kernel::{DeltaResult, Snapshot};
-use delta_kernel::history_manager::latest_version_as_of;
-# fn example() -> DeltaResult<()> {
+# extern crate delta_kernel_default_engine;
+# use delta_kernel_default_engine::DefaultEngine;
+# use delta_kernel_default_engine::storage::store_from_url;
+# use delta_kernel::Snapshot;
+# use delta_kernel::history_manager::{latest_version_as_of, HistoryCommitType};
+# fn example() -> delta_kernel::Result<()> {
 # let url = delta_kernel::try_parse_uri("/tmp/table")?;
 # let store = store_from_url(&url)?;
 # let engine = DefaultEngine::builder(store).build();
 // 1. Load the latest snapshot to define the search range.
 let latest = Snapshot::builder_for(&url).build(&engine)?;
 
-// 2. Resolve a timestamp (Jan 1, 2024 UTC) to a version number.
+// 2. Resolve a timestamp (Jan 1, 2024 UTC) to a matching commit.
 let timestamp_ms = 1_704_067_200_000;
-let version = latest_version_as_of(&latest, &engine, timestamp_ms)?;
+let commit = latest_version_as_of(&latest, &engine, timestamp_ms, HistoryCommitType::Recreatable)?;
 
-// 3. Time travel to that version.
+// 3. Time travel to the resolved version.
 let snapshot = Snapshot::builder_for(&url)
-    .at_version(version)
+    .at_version(commit.version)
     .build(&engine)?;
-println!("Resolved timestamp {timestamp_ms} to version {version}");
+println!(
+    "Resolved timestamp {timestamp_ms} to version {} (committed at {} ms)",
+    commit.version, commit.timestamp
+);
 # Ok(())
 # }
 ```
 
-`first_version_after` is the symmetric variant. It returns the earliest
-version whose timestamp is at or after the requested timestamp, which is
-useful for picking up changes that happened after a known point in time.
+`first_version_after` is the symmetric variant. It returns a `CommitAt` for the
+earliest version whose timestamp is at or after the requested timestamp, which
+is useful for picking up changes that happened after a known point in time.
 
 To resolve a timestamp range, call `timestamp_range_to_versions`. This is
 the primary entry point for CDF queries, which need to translate a user's
@@ -208,11 +223,12 @@ timestamp is optional. Pass `None` to indicate no upper bound.
 
 ```rust,no_run
 # extern crate delta_kernel;
-# use delta_kernel::engine::default::DefaultEngine;
-# use delta_kernel::engine::default::storage::store_from_url;
-# use delta_kernel::{DeltaResult, Snapshot};
+# extern crate delta_kernel_default_engine;
+# use delta_kernel_default_engine::DefaultEngine;
+# use delta_kernel_default_engine::storage::store_from_url;
+# use delta_kernel::Snapshot;
 use delta_kernel::history_manager::timestamp_range_to_versions;
-# fn example() -> DeltaResult<()> {
+# fn example() -> delta_kernel::Result<()> {
 # let url = delta_kernel::try_parse_uri("/tmp/table")?;
 # let store = store_from_url(&url)?;
 # let engine = DefaultEngine::builder(store).build();

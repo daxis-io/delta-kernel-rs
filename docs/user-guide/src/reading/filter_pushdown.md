@@ -13,25 +13,25 @@ A **predicate** is a boolean expression that describes which rows you want. Kern
 evaluates predicates against file-level statistics to skip files before reading them.
 
 Predicates are built from the `Predicate` type and `Expression` values. The simplest way
-is to use the `column_expr!` macro for column references and `Scalar` for literal values.
+is to use the `col!` macro for column references and `lit()` for literal values.
 
 ### Comparison operators
 
 ```rust,no_run
 # extern crate delta_kernel;
-use delta_kernel::expressions::{column_expr, Predicate, Scalar};
+use delta_kernel::expressions::{col, lit, Predicate};
 
 // age < 30
-let pred = Predicate::lt(column_expr!("age"), Scalar::from(30));
+let pred = Predicate::lt(col!("age"), lit(30));
 
 // price >= 100.0
-let pred = Predicate::ge(column_expr!("price"), Scalar::from(100.0_f64));
+let pred = Predicate::ge(col!("price"), lit(100.0_f64));
 
 // name == "Alice"
-let pred = Predicate::eq(column_expr!("name"), Scalar::from("Alice"));
+let pred = Predicate::eq(col!("name"), lit("Alice"));
 
 // status != "deleted"
-let pred = Predicate::ne(column_expr!("status"), Scalar::from("deleted"));
+let pred = Predicate::ne(col!("status"), lit("deleted"));
 ```
 
 The full set of comparison constructors:
@@ -46,12 +46,11 @@ The full set of comparison constructors:
 | `Predicate::ge(a, b)` | `a >= b` |
 | `Predicate::distinct(a, b)` | `a IS DISTINCT FROM b` |
 
-`distinct` is a NULL-safe inequality: it returns true when `a` and `b` differ, even when
-one or both are NULL. The other comparisons follow SQL NULL semantics and produce NULL when
-either input is NULL.
+`distinct` returns true when non-NULL operands differ or exactly one operand is NULL.
+It returns false for two NULL operands. Other comparisons produce NULL when either operand is NULL.
 
 Each constructor takes `impl Into<Expression>` for both arguments, so you can pass
-`column_expr!()` results, `Scalar` values, or any `Expression` directly.
+`col!()` / `lit()` results, `Scalar` values, or any `Expression` directly.
 
 ### Combining predicates
 
@@ -59,23 +58,23 @@ Use `and`, `or`, and `not` to build compound predicates:
 
 ```rust,no_run
 # extern crate delta_kernel;
-use delta_kernel::expressions::{column_expr, Predicate, Scalar};
+use delta_kernel::expressions::{col, lit, Predicate};
 
 // age >= 18 AND age < 65
 let pred = Predicate::and(
-    Predicate::ge(column_expr!("age"), Scalar::from(18)),
-    Predicate::lt(column_expr!("age"), Scalar::from(65)),
+    Predicate::ge(col!("age"), lit(18)),
+    Predicate::lt(col!("age"), lit(65)),
 );
 
 // status == "active" OR status == "pending"
 let pred = Predicate::or(
-    Predicate::eq(column_expr!("status"), Scalar::from("active")),
-    Predicate::eq(column_expr!("status"), Scalar::from("pending")),
+    Predicate::eq(col!("status"), lit("active")),
+    Predicate::eq(col!("status"), lit("pending")),
 );
 
-// NOT (archived)
+// NOT (archived == true)
 let pred = Predicate::not(
-    Predicate::eq(column_expr!("archived"), Scalar::from(true)),
+    Predicate::eq(col!("archived"), lit(true)),
 );
 ```
 
@@ -83,13 +82,13 @@ For combining more than two predicates, use `and_from` or `or_from`:
 
 ```rust,no_run
 # extern crate delta_kernel;
-use delta_kernel::expressions::{column_expr, Predicate, Scalar};
+use delta_kernel::expressions::{col, lit, Predicate};
 
 // age >= 18 AND country == "US" AND active == true
 let pred = Predicate::and_from([
-    Predicate::ge(column_expr!("age"), Scalar::from(18)),
-    Predicate::eq(column_expr!("country"), Scalar::from("US")),
-    Predicate::eq(column_expr!("active"), Scalar::from(true)),
+    Predicate::ge(col!("age"), lit(18)),
+    Predicate::eq(col!("country"), lit("US")),
+    Predicate::eq(col!("active"), lit(true)),
 ]);
 ```
 
@@ -97,27 +96,27 @@ let pred = Predicate::and_from([
 
 ```rust,no_run
 # extern crate delta_kernel;
-use delta_kernel::expressions::{column_expr, Predicate};
+use delta_kernel::expressions::{col, lit, Predicate};
 
 // email IS NULL
-let pred = Predicate::is_null(column_expr!("email"));
+let pred = Predicate::is_null(col!("email"));
 
 // email IS NOT NULL
-let pred = Predicate::is_not_null(column_expr!("email"));
+let pred = Predicate::is_not_null(col!("email"));
 ```
 
 ### Nested columns
 
-The `column_expr!` macro supports dot-separated paths for nested struct fields:
+The `col!` macro supports dot-separated paths for nested struct fields:
 
 ```rust,no_run
 # extern crate delta_kernel;
-use delta_kernel::expressions::{column_expr, Predicate, Scalar};
+use delta_kernel::expressions::{col, lit, Predicate};
 
 // address.city == "Seattle"
 let pred = Predicate::eq(
-    column_expr!("address.city"),
-    Scalar::from("Seattle"),
+    col!("address.city"),
+    lit("Seattle"),
 );
 ```
 
@@ -127,16 +126,16 @@ You can also build predicates using method syntax on `Expression`:
 
 ```rust,no_run
 # extern crate delta_kernel;
-use delta_kernel::expressions::{column_expr, Scalar};
+use delta_kernel::expressions::{col, lit};
 
 // age < 30
-let pred = column_expr!("age").lt(Scalar::from(30));
+let pred = col!("age").lt(lit(30));
 
 // name == "Alice"
-let pred = column_expr!("name").eq(Scalar::from("Alice"));
+let pred = col!("name").eq(lit("Alice"));
 
 // email IS NOT NULL
-let pred = column_expr!("email").is_not_null();
+let pred = col!("email").is_not_null();
 ```
 
 ## Applying a predicate to a scan
@@ -145,20 +144,21 @@ Pass the predicate to `ScanBuilder::with_predicate`:
 
 ```rust,no_run
 # extern crate delta_kernel;
+# extern crate delta_kernel_default_engine;
 # use std::sync::Arc;
-# use delta_kernel::engine::default::DefaultEngine;
-# use delta_kernel::engine::default::storage::store_from_url;
-# use delta_kernel::expressions::{column_expr, Predicate, Scalar};
-# use delta_kernel::{DeltaResult, Snapshot};
-# fn example() -> DeltaResult<()> {
+# use delta_kernel_default_engine::DefaultEngine;
+# use delta_kernel_default_engine::storage::store_from_url;
+# use delta_kernel::expressions::{col, lit, Predicate};
+# use delta_kernel::Snapshot;
+# fn example() -> delta_kernel::Result<()> {
 # let url = delta_kernel::try_parse_uri("/tmp/table")?;
 # let store = store_from_url(&url)?;
 # let engine = DefaultEngine::builder(store).build();
 # let snapshot = Snapshot::builder_for(url).build(&engine)?;
 let predicate = Arc::new(
     Predicate::and(
-        Predicate::ge(column_expr!("age"), Scalar::from(18)),
-        Predicate::lt(column_expr!("age"), Scalar::from(65)),
+        Predicate::ge(col!("age"), lit(18)),
+        Predicate::lt(col!("age"), lit(65)),
     )
 );
 
@@ -172,6 +172,56 @@ let scan = snapshot
 
 `with_predicate` takes `impl Into<Option<PredicateRef>>`, so you can pass an
 `Arc<Predicate>` directly.
+
+## Collation-aware queries
+
+To execute a collation-aware query, your connector owns the string comparison rules and
+the original row filter. Kernel preserves `__COLLATIONS` schema annotations. Existing
+`statsWithCollation` bounds reach your connector when you request JSON statistics.
+Structured statistics omit these bounds. `StatsOptions::all_struct()` disables JSON synthesis.
+Kernel's predicates and internal [data skipping](#how-data-skipping-works) use UTF-8 binary semantics.
+An ordinary equality predicate for `"alice"` can skip a file containing `"Alice"`.
+Evaluating a case-insensitive comparison later cannot recover that file.
+
+For connector-owned skipping, [request JSON stats](#controlling-statistics) with
+`StatsOptions::json_only()` or `StatsOptions::all()` and select the bounds that match the
+filtering operation's collation exactly: provider, name, and version. The operation determines
+the collation, which can differ from the schema's default. Use those bounds only with a
+comparison you implement for that exact collation. If the matching entry or required bounds
+are absent, retain the file.
+Never substitute binary bounds or another collation/version.
+
+Where your evaluator supports opaque predicates, you can implement `OpaquePredicateOp`.
+Each `as_data_skipping_predicate` or `eval_as_data_skipping_predicate` callback must return a
+safe result for its `inverted` flag's polarity, or `None` when it can't safely prune.
+Kernel combines those results conservatively. Scalar evaluation has a different contract:
+`eval_pred_scalar` returns `Err` for unsupported evaluation and `Ok(None)` for a SQL NULL result.
+Opaque predicates can't be serialized; reconstruct them on each worker when distributing a scan.
+
+If you don't use opaque predicates, derive a conservative binary predicate before calling
+`ScanBuilder::with_predicate`:
+every row that is TRUE under the original filter must also be TRUE under the derived
+predicate. Let `C` be an unsupported collation-aware comparison and `B` a supported binary
+predicate:
+
+| Original filter | Conservative pushdown |
+|-----------------|-----------------------|
+| `C AND B` | `B` |
+| `C OR B` | `TRUE` |
+| `NOT C` | `TRUE` |
+| `NOT (C AND B)` | `TRUE` |
+| `NOT (C OR B)` | `NOT B` |
+
+The last two rows show why negation must precede relaxation: De Morgan's laws produce different
+safe predicates for negated `AND` and `OR`. Push negations to leaves before replacing unsupported
+comparisons, including their negated forms, with `TRUE`. Then simplify the predicate.
+Dropping an unsupported `OR` branch or negating an already relaxed predicate can discard matching
+rows.
+
+Apply the same restriction to filter and row-group-skipping predicates sent to an underlying
+Parquet reader. Keep the original collation-aware filter and evaluate it on the rows that
+survive these optimizations. The [collation RFC](https://github.com/delta-io/delta/blob/master/protocol_rfcs/collated-string-type.md#reader-requirements-for-collations)
+defines the statistics-matching requirements.
 
 ## How data skipping works
 
@@ -213,7 +263,9 @@ This happens for several reasons:
 
 By default, Kernel reads file-level statistics from the transaction log
 and uses them internally for data skipping, but does not expose those statistics to your
-connector. `ScanBuilder` provides three methods that change this behavior.
+connector. To override the default, call `ScanBuilder::with_stats` with a
+`StatsOptions` value. The named constructors cover the common shapes; you can also
+build the struct directly for any combination.
 
 ### Disabling data skipping entirely
 
@@ -222,23 +274,25 @@ statistics altogether. This avoids the cost of parsing statistics from checkpoin
 
 ```rust,no_run
 # extern crate delta_kernel;
-# use delta_kernel::engine::default::DefaultEngine;
-# use delta_kernel::engine::default::storage::store_from_url;
-# use delta_kernel::{DeltaResult, Snapshot};
-# fn example() -> DeltaResult<()> {
+# extern crate delta_kernel_default_engine;
+# use delta_kernel_default_engine::DefaultEngine;
+# use delta_kernel_default_engine::storage::store_from_url;
+# use delta_kernel::scan::StatsOptions;
+# use delta_kernel::Snapshot;
+# fn example() -> delta_kernel::Result<()> {
 # let url = delta_kernel::try_parse_uri("/tmp/table")?;
 # let store = store_from_url(&url)?;
 # let engine = DefaultEngine::builder(store).build();
 # let snapshot = Snapshot::builder_for(url).build(&engine)?;
 let scan = snapshot
     .scan_builder()
-    .with_skip_stats(true)
+    .with_stats(StatsOptions::none())
     .build()?;
 # Ok(())
 # }
 ```
 
-When `with_skip_stats(true)` is set:
+With `StatsOptions::none()`:
 
 - Kernel skips the stats column entirely during checkpoint reads.
 - No statistics-based or partition-value-based file pruning occurs (row-level
@@ -250,22 +304,25 @@ avoid the overhead of parsing statistics you won't use.
 
 ### Including all statistics in scan metadata
 
-To receive pre-parsed statistics (min/max values, null counts, row counts) for every file
-in your scan metadata, call `include_all_stats_columns()`:
+To receive pre-parsed statistics (min/max values, null counts, row counts) for every file in your
+scan metadata, pass `StatsOptions::all_struct()` (structured stats without JSON synthesis) or
+`StatsOptions::all()` (both structured stats and the legacy JSON `stats` column):
 
 ```rust,no_run
 # extern crate delta_kernel;
-# use delta_kernel::engine::default::DefaultEngine;
-# use delta_kernel::engine::default::storage::store_from_url;
-# use delta_kernel::{DeltaResult, Snapshot};
-# fn example() -> DeltaResult<()> {
+# extern crate delta_kernel_default_engine;
+# use delta_kernel_default_engine::DefaultEngine;
+# use delta_kernel_default_engine::storage::store_from_url;
+# use delta_kernel::scan::StatsOptions;
+# use delta_kernel::Snapshot;
+# fn example() -> delta_kernel::Result<()> {
 # let url = delta_kernel::try_parse_uri("/tmp/table")?;
 # let store = store_from_url(&url)?;
 # let engine = DefaultEngine::builder(store).build();
 # let snapshot = Snapshot::builder_for(url).build(&engine)?;
 let scan = snapshot
     .scan_builder()
-    .include_all_stats_columns()
+    .with_stats(StatsOptions::all_struct())
     .build()?;
 # Ok(())
 # }
@@ -275,52 +332,56 @@ The statistics appear in a `stats_parsed` column in the scan metadata. Which col
 statistics depends on the table's configuration (`delta.dataSkippingStatsColumns` or
 `delta.dataSkippingNumIndexedCols`).
 
+For compatible checkpoints, `all_struct` leaves `stats` null and avoids reading or synthesizing
+JSON stats. JSON commits and fallback checkpoints preserve existing JSON.
+
 You can combine this with `with_predicate`. When both are set, Kernel performs its own data
-skipping internally _and_ exposes the parsed statistics so your connector can apply
+skipping internally and exposes the parsed statistics so your connector can apply
 additional pruning logic.
 
 ### Including statistics for specific columns
 
-To receive statistics for only a subset of columns, call `with_stats_columns`:
+To receive statistics for only a subset of columns, pass `StatsOptions::struct_columns`:
 
 ```rust,no_run
 # extern crate delta_kernel;
-# use delta_kernel::engine::default::DefaultEngine;
-# use delta_kernel::engine::default::storage::store_from_url;
-# use delta_kernel::expressions::ColumnName;
-# use delta_kernel::{DeltaResult, Snapshot};
-# fn example() -> DeltaResult<()> {
+# extern crate delta_kernel_default_engine;
+# use delta_kernel_default_engine::DefaultEngine;
+# use delta_kernel_default_engine::storage::store_from_url;
+# use delta_kernel::expressions::column_name;
+# use delta_kernel::scan::StatsOptions;
+# use delta_kernel::Snapshot;
+# fn example() -> delta_kernel::Result<()> {
 # let url = delta_kernel::try_parse_uri("/tmp/table")?;
 # let store = store_from_url(&url)?;
 # let engine = DefaultEngine::builder(store).build();
 # let snapshot = Snapshot::builder_for(url).build(&engine)?;
 let scan = snapshot
     .scan_builder()
-    .with_stats_columns(vec![
-        ColumnName::new(["age"]),
-        ColumnName::new(["city"]),
-    ])
+    .with_stats(StatsOptions::struct_columns(vec![
+        column_name!("age"),
+        column_name!("city"),
+    ]))
     .build()?;
 # Ok(())
 # }
 ```
 
-Only the named columns appear in `stats_parsed`. Passing an empty list is equivalent to the
-default behavior (no stats output, but internal data skipping still works if a predicate is
-set).
+Only the named data columns appear in `stats_parsed`. Kernel may read additional statistics for
+data skipping, but it removes predicate-only fields from scan metadata before returning it.
 
 ### Choosing the right mode
 
-| Goal | Method |
-|------|--------|
-| Default behavior (Kernel skips files internally, no stats exposed) | No call needed |
-| Disable all stats reading for performance | `with_skip_stats(true)` |
-| Expose all stats to your connector for custom pruning | `include_all_stats_columns()` |
-| Expose stats for specific columns only | `with_stats_columns(columns)` |
+| Goal | Constructor |
+|------|-------------|
+| Default behavior (Kernel skips files internally, no stats exposed) | No call needed (or `StatsOptions::json_only()`) |
+| Disable all stats reading for performance | `StatsOptions::none()` |
+| Expose all structured stats without JSON synthesis | `StatsOptions::all_struct()` |
+| Expose both struct stats and the JSON `stats` column | `StatsOptions::all()` |
+| Expose selected structured stats without JSON synthesis | `StatsOptions::struct_columns(cols)` |
 
-> [!NOTE]
-> These methods follow "last call wins" semantics. If you call `include_all_stats_columns()`
-> and then `with_skip_stats(true)`, stats are skipped entirely.
+`with_stats` takes a single `StatsOptions` value, so each call fully replaces any prior
+configuration. There is no "last call wins" composition to track.
 
 ## What's next
 

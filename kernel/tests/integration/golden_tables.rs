@@ -7,44 +7,46 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use delta_kernel::arrow::array::{Array, AsArray, StructArray};
-use delta_kernel::arrow::compute::{concat_batches, lexsort_to_indices, take, SortColumn};
+use delta_kernel::arrow::compute::{SortColumn, concat_batches, lexsort_to_indices, take};
 use delta_kernel::arrow::datatypes::{DataType, FieldRef, Schema};
 use delta_kernel::arrow::record_batch::RecordBatch;
 use delta_kernel::engine::arrow_conversion::TryFromKernel as _;
 use delta_kernel::engine::arrow_data::EngineDataArrowExt;
-use delta_kernel::engine::default::executor::tokio::TokioBackgroundExecutor;
-use delta_kernel::engine::default::DefaultEngine;
-use delta_kernel::object_store::local::LocalFileSystem;
 use delta_kernel::object_store::ObjectStore;
+use delta_kernel::object_store::local::LocalFileSystem;
+#[allow(deprecated)]
 use delta_kernel::parquet::arrow::async_reader::{
     ParquetObjectReader, ParquetRecordBatchStreamBuilder,
 };
-use delta_kernel::{DeltaResult, Snapshot};
-use futures::stream::TryStreamExt;
+use delta_kernel::{KernelError, KernelResult, Snapshot};
 use futures::StreamExt;
+use futures::stream::TryStreamExt;
 use itertools::Itertools;
 use paste::paste;
+use test_utils::delta_kernel_default_engine::DefaultEngine;
+use test_utils::delta_kernel_default_engine::executor::tokio::TokioBackgroundExecutor;
 use test_utils::load_test_data;
 use url::Url;
 
 // NB adapted from DAT: read all parquet files in the directory and concatenate them
-async fn read_expected(path: &Path) -> DeltaResult<RecordBatch> {
+#[allow(deprecated)]
+async fn read_expected(path: &Path) -> KernelResult<RecordBatch> {
     let store = Arc::new(LocalFileSystem::new_with_prefix(path)?);
     let files = store.list(None).try_collect::<Vec<_>>().await?;
     let mut batches = vec![];
     let mut schema = None;
     for meta in files.into_iter() {
-        if let Some(ext) = meta.location.extension() {
-            if ext == "parquet" {
-                let reader = ParquetObjectReader::new(store.clone(), meta.location);
-                let builder = ParquetRecordBatchStreamBuilder::new(reader).await?;
-                if schema.is_none() {
-                    schema = Some(builder.schema().clone());
-                }
-                let mut stream = builder.build()?;
-                while let Some(batch) = stream.next().await {
-                    batches.push(batch?);
-                }
+        if let Some(ext) = meta.location.extension()
+            && ext == "parquet"
+        {
+            let reader = ParquetObjectReader::new(store.clone(), meta.location);
+            let builder = ParquetRecordBatchStreamBuilder::new(reader).await?;
+            if schema.is_none() {
+                schema = Some(builder.schema().clone());
+            }
+            let mut stream = builder.build()?;
+            while let Some(batch) = stream.next().await {
+                batches.push(batch?);
             }
         }
     }
@@ -53,7 +55,7 @@ async fn read_expected(path: &Path) -> DeltaResult<RecordBatch> {
 }
 
 // copied from DAT
-fn sort_record_batch(batch: RecordBatch) -> DeltaResult<RecordBatch> {
+fn sort_record_batch(batch: RecordBatch) -> KernelResult<RecordBatch> {
     if batch.num_rows() < 2 {
         // 0 or 1 rows doesn't need sorting
         return Ok(batch);
@@ -164,18 +166,20 @@ async fn latest_snapshot_test(
     engine: DefaultEngine<TokioBackgroundExecutor>,
     url: Url,
     expected_path: Option<PathBuf>,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> delta_kernel::Result<()> {
     let snapshot = Snapshot::builder_for(url).build(&engine)?;
     let scan = snapshot.scan_builder().build()?;
     let scan_res = scan.execute(Arc::new(engine))?;
     let batches: Vec<RecordBatch> = scan_res
-        .map(EngineDataArrowExt::try_into_record_batch)
+        .map(|batch| batch.and_then(|batch| batch.try_into_record_batch().map_err(Into::into)))
         .try_collect()?;
 
     let expected = read_expected(&expected_path.expect("expect an expected dir")).await?;
 
-    let schema = Arc::new(Schema::try_from_kernel(scan.logical_schema().as_ref())?);
-    let result = concat_batches(&schema, &batches)?;
+    let schema = Arc::new(
+        Schema::try_from_kernel(scan.logical_schema().as_ref()).map_err(KernelError::from)?,
+    );
+    let result = concat_batches(&schema, &batches).map_err(KernelError::from)?;
     let result = sort_record_batch(result)?;
     let expected = sort_record_batch(expected)?;
     assert!(
@@ -235,7 +239,7 @@ macro_rules! golden_test {
     ($test_name:literal, $test_fn:expr) => {
         paste! {
             #[tokio::test]
-            async fn [<golden_ $test_name:snake>]() -> Result<(), Box<dyn std::error::Error>> {
+            async fn [<golden_ $test_name:snake>]() -> delta_kernel::Result<()> {
                 // we don't use _test_dir but we don't want it to go out of scope before the test
                 // is done since it will cleanup the directory when it runs drop
                 let (engine, table, expected, _test_dir) = setup_golden_table($test_name);
@@ -252,7 +256,7 @@ async fn canonicalized_paths_test(
     engine: DefaultEngine<TokioBackgroundExecutor>,
     table_root: Url,
     _expected: Option<PathBuf>,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> KernelResult<()> {
     // assert latest version is 1 and there are no files in the snapshot (add is removed)
     let snapshot = Snapshot::builder_for(table_root).build(&engine).unwrap();
     assert_eq!(snapshot.version(), 1);
@@ -266,7 +270,7 @@ async fn checkpoint_test(
     engine: DefaultEngine<TokioBackgroundExecutor>,
     table_root: Url,
     _expected: Option<PathBuf>,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> KernelResult<()> {
     let snapshot = Snapshot::builder_for(table_root).build(&engine).unwrap();
     let version = snapshot.version();
     let scan = snapshot.scan_builder().build().expect("build the scan");

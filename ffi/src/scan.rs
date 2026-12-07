@@ -1,28 +1,35 @@
 //! Scan related ffi code
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex};
 
+#[cfg(feature = "tracing")]
+use delta_kernel::scan::StructStats;
 use delta_kernel::scan::state::{DvInfo, ScanFile};
-use delta_kernel::scan::{Scan, ScanBuilder, ScanMetadata};
+use delta_kernel::scan::{PartitionValuesOptions, Scan, ScanBuilder, ScanMetadata, StatsOptions};
+use delta_kernel::schema::{MetadataKey, MetadataValue};
 use delta_kernel::snapshot::SnapshotRef;
-use delta_kernel::{DeltaResult, Error, Expression, ExpressionRef};
+use delta_kernel::{Expression, ExpressionRef, KernelError, KernelResult, Result, ResultIterator};
 use delta_kernel_ffi_macros::handle_descriptor;
-use tracing::debug;
+use derive_more::From;
+use tracing::{debug, trace};
 use url::Url;
 
 use super::handle::Handle;
+use crate::delta_types::FfiColumnNameArray;
 #[cfg(feature = "default-engine-base")]
 use crate::engine_data::ArrowFFIData;
-use crate::expressions::kernel_visitor::{unwrap_kernel_predicate, KernelExpressionVisitorState};
+use crate::error::{ErrorAllocators, IntoExternResult};
 use crate::expressions::SharedExpression;
-use crate::schema_visitor::{extract_kernel_schema, KernelSchemaVisitorState};
+use crate::expressions::kernel_visitor::{KernelExpressionVisitorState, unwrap_kernel_predicate};
+use crate::panic::catch_panic;
+use crate::schema_visitor::{KernelSchemaVisitorState, extract_kernel_schema};
 use crate::{
-    kernel_string_slice, unwrap_and_parse_path_as_url, AllocateStringFn, ExternEngine,
-    ExternResult, IntoExternResult, KernelBoolSlice, KernelRowIndexArray, KernelStringSlice,
-    NullableCvoid, OptionalValue, SharedExternEngine, SharedSchema, SharedSnapshot,
-    TryFromStringSlice,
+    AllocateStringFn, ExternEngine, ExternResult, KernelBoolSlice, KernelRowIndexArray,
+    KernelStringSlice, NullableCvoid, OptionalValue, SharedExternEngine, SharedSchema,
+    SharedSnapshot, TryFromStringSlice, kernel_string_slice, unwrap_and_parse_path_as_url,
 };
 
 #[handle_descriptor(target=Scan, mutable=false, sized=true)]
@@ -31,12 +38,102 @@ pub struct SharedScan;
 #[handle_descriptor(target=ScanMetadata, mutable=false, sized=true)]
 pub struct SharedScanMetadata;
 
+/// Boxed scan metadata iterator stored behind [`ScanMetadataIterator`]'s mutex.
+type ScanMetadataIter = Box<dyn ResultIterator<ScanMetadata>>;
+
 /// An opaque, exclusive handle owning a [`ScanBuilder`].
 ///
 /// The caller must eventually either call [`scan_builder_build`] (which consumes the handle
 /// and produces a [`SharedScan`]) or [`free_scan_builder`] (which drops it without building).
 #[handle_descriptor(target=ScanBuilder, mutable=true, sized=true)]
 pub struct ExclusiveScanBuilder;
+
+/// Configuration for the stats output requested from scan metadata.
+///
+/// The default behavior is `JsonOnly`.
+///
+/// cbindgen:prefix-with-name=true
+#[repr(C)]
+pub enum FfiStatsOptions {
+    /// Emit JSON stats only.
+    JsonOnly,
+    /// Emit all indexed struct stats without synthesizing JSON stats.
+    AllStruct,
+    /// Emit both JSON stats and all indexed struct stats.
+    All,
+    /// Emit no stats and disable kernel data skipping.
+    None,
+    /// Emit struct stats for these logical column paths, regardless of the indexed set.
+    /// Unresolvable names fail when the scan is built. An empty array emits no struct stats,
+    /// while predicate-only stats may still be read for skipping. JSON is not synthesized.
+    StructColumns(FfiColumnNameArray),
+    /// Emit all indexed struct stats plus these logical column paths. Unresolvable extra names
+    /// are ignored with a warning. An empty array is equivalent to `AllStruct`.
+    /// JSON is not synthesized.
+    AllStructWithExtraIndexed(FfiColumnNameArray),
+}
+
+impl FfiStatsOptions {
+    /// Builds a view using column paths borrowed for the enclosing callback.
+    #[cfg(feature = "tracing")]
+    pub(crate) fn from_kernel(stats: &StatsOptions, columns: FfiColumnNameArray) -> Self {
+        match stats.struct_stats() {
+            StructStats::None if stats.synthesize_json() => Self::JsonOnly,
+            StructStats::None => Self::None,
+            StructStats::AllIndexed { .. } if stats.synthesize_json() => Self::All,
+            StructStats::AllIndexed { extra_indexed } if extra_indexed.is_empty() => {
+                Self::AllStruct
+            }
+            StructStats::AllIndexed { .. } => Self::AllStructWithExtraIndexed(columns),
+            StructStats::Columns { .. } => Self::StructColumns(columns),
+        }
+    }
+
+    /// Copy borrowed logical column paths into owned kernel options.
+    ///
+    /// # Safety
+    ///
+    /// Column arrays and all nested slices must follow the [`crate::FfiSlice`] contract and
+    /// remain valid for this call. Path segments are field names, not dotted strings.
+    pub(crate) unsafe fn try_to_kernel(&self) -> KernelResult<StatsOptions> {
+        Ok(match self {
+            Self::JsonOnly => StatsOptions::json_only(),
+            Self::AllStruct => StatsOptions::all_struct(),
+            Self::All => StatsOptions::all(),
+            Self::None => StatsOptions::none(),
+            Self::StructColumns(columns) => {
+                StatsOptions::struct_columns(unsafe { columns.try_to_column_names() }?)
+            }
+            Self::AllStructWithExtraIndexed(columns) => {
+                let column_names = unsafe { columns.try_to_column_names() };
+                StatsOptions::all_struct_with_extra_indexed(column_names?)
+            }
+        })
+    }
+}
+
+/// Configuration for the partition-value output requested from scan metadata.
+///
+/// The default behavior is `StringMapOnly`.
+///
+/// cbindgen:prefix-with-name=true
+// TODO(#3609): Support connector-supplied timestamp timezones.
+#[repr(C)]
+pub enum FfiPartitionValuesOptions {
+    /// Emit only the raw string map.
+    StringMapOnly,
+    /// Also emit the typed `partitionValues_parsed` struct.
+    WithStruct,
+}
+
+impl From<FfiPartitionValuesOptions> for PartitionValuesOptions {
+    fn from(options: FfiPartitionValuesOptions) -> Self {
+        match options {
+            FfiPartitionValuesOptions::StringMapOnly => Self::string_map_only(),
+            FfiPartitionValuesOptions::WithStruct => Self::with_struct(),
+        }
+    }
+}
 
 /// A predicate that can be used to skip data when scanning.
 ///
@@ -56,13 +153,13 @@ pub struct EnginePredicate {
 /// An engine-provided schema along with a visitor function to convert it to a kernel schema.
 ///
 /// Used by [`scan`] and [`scan_builder_with_schema`] for projection pushdown, and by
-/// [`get_create_table_builder`] to specify the table schema at creation time. The engine
+/// [`new_create_table_txn_builder`] to specify the table schema at creation time. The engine
 /// provides a pointer to its native schema representation along with a visitor function. The
 /// kernel allocates visitor state internally, which becomes the second argument to the schema
 /// visitor invocation. Thanks to this double indirection, engine and kernel each retain
 /// ownership of their respective objects with no need to coordinate memory lifetimes.
 ///
-/// [`get_create_table_builder`]: crate::transaction::get_create_table_builder
+/// [`new_create_table_txn_builder`]: crate::transaction::new_create_table_txn_builder
 #[repr(C)]
 pub struct EngineSchema {
     pub schema: *mut c_void,
@@ -89,27 +186,30 @@ pub struct EngineExpression {
 /// # Safety
 ///
 /// Caller is responsible for passing a valid scan data handle.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn free_scan_metadata(scan_metadata: Handle<SharedScanMetadata>) {
-    scan_metadata.drop_handle();
+    unsafe { scan_metadata.drop_handle() }
 }
 
 /// Get a selection vector out of a [`SharedScanMetadata`] struct
 ///
 /// # Safety
 /// Engine is responsible for providing valid pointers for each argument
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn selection_vector_from_scan_metadata(
     scan_metadata: Handle<SharedScanMetadata>,
     engine: Handle<SharedExternEngine>,
 ) -> ExternResult<KernelBoolSlice> {
-    let scan_metadata = unsafe { scan_metadata.as_ref() };
-    selection_vector_from_scan_metadata_impl(scan_metadata).into_extern_result(&engine.as_ref())
+    let result = catch_panic(|| {
+        let scan_metadata = unsafe { scan_metadata.as_ref() };
+        selection_vector_from_scan_metadata_impl(scan_metadata)
+    });
+    unsafe { result.into_extern_result(&engine.as_ref()) }
 }
 
 fn selection_vector_from_scan_metadata_impl(
     scan_metadata: &ScanMetadata,
-) -> DeltaResult<KernelBoolSlice> {
+) -> KernelResult<KernelBoolSlice> {
     Ok(scan_metadata.scan_files.selection_vector().to_vec().into())
 }
 
@@ -117,9 +217,9 @@ fn selection_vector_from_scan_metadata_impl(
 ///
 /// # Safety
 /// Caller is responsible for passing a valid scan handle.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn free_scan(scan: Handle<SharedScan>) {
-    scan.drop_handle();
+    unsafe { scan.drop_handle() }
 }
 
 /// Get a [`Scan`] over the table specified by the passed snapshot. It is the responsibility of the
@@ -128,7 +228,7 @@ pub unsafe extern "C" fn free_scan(scan: Handle<SharedScan>) {
 /// # Safety
 ///
 /// Caller is responsible for passing a valid snapshot pointer, and engine pointer
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn scan(
     snapshot: Handle<SharedSnapshot>,
     engine: Handle<SharedExternEngine>,
@@ -136,26 +236,37 @@ pub unsafe extern "C" fn scan(
     schema: Option<&EngineSchema>,
 ) -> ExternResult<Handle<SharedScan>> {
     let snapshot = unsafe { snapshot.clone_as_arc() };
-    scan_impl(snapshot, predicate, schema).into_extern_result(&engine.as_ref())
+    let result = catch_panic(|| scan_impl(snapshot, predicate, schema));
+    unsafe { result.into_extern_result(&engine.as_ref()) }
+}
+
+/// Decode an [`EnginePredicate`] into a kernel [`Predicate`] by running the engine's visitor.
+///
+/// Returns an error if the visitor fails to produce a valid predicate (i.e. returns an invalid
+/// expression ID). A `None` result from the visitor indicates the engine-side predicate
+/// construction failed, which would silently widen to a full scan if ignored.
+pub(crate) fn decode_engine_predicate(
+    predicate: &mut EnginePredicate,
+) -> KernelResult<delta_kernel::Predicate> {
+    let mut visitor_state = KernelExpressionVisitorState::default();
+    let pred_id = (predicate.visitor)(predicate.predicate, &mut visitor_state);
+    unwrap_kernel_predicate(&mut visitor_state, pred_id).ok_or_else(|| {
+        delta_kernel::KernelError::generic(
+            "engine predicate visitor returned an invalid expression ID; \
+             predicate could not be decoded",
+        )
+    })
 }
 
 /// Decode an [`EnginePredicate`] and apply it to a [`ScanBuilder`].
 ///
-/// Returns an error if the engine's visitor fails to produce a valid predicate (i.e. returns
-/// an invalid expression ID). A `None` result from the visitor indicates the engine-side
-/// predicate construction failed, which would silently produce a full-table scan if ignored.
+/// Returns an error if the engine's visitor fails to produce a valid predicate; see
+/// [`decode_engine_predicate`].
 fn apply_predicate(
     builder: ScanBuilder,
     predicate: &mut EnginePredicate,
-) -> DeltaResult<ScanBuilder> {
-    let mut visitor_state = KernelExpressionVisitorState::default();
-    let pred_id = (predicate.visitor)(predicate.predicate, &mut visitor_state);
-    let predicate = unwrap_kernel_predicate(&mut visitor_state, pred_id).ok_or_else(|| {
-        delta_kernel::Error::generic(
-            "engine predicate visitor returned an invalid expression ID; \
-             predicate could not be decoded",
-        )
-    })?;
+) -> KernelResult<ScanBuilder> {
+    let predicate = decode_engine_predicate(predicate)?;
     debug!("Got predicate: {:#?}", predicate);
     Ok(builder.with_predicate(Some(Arc::new(predicate))))
 }
@@ -163,7 +274,7 @@ fn apply_predicate(
 /// Decode an [`EngineSchema`] and apply it as a column projection to a [`ScanBuilder`].
 ///
 /// Returns an error if the schema visitor produces an invalid schema.
-fn apply_schema(builder: ScanBuilder, schema: &EngineSchema) -> DeltaResult<ScanBuilder> {
+fn apply_schema(builder: ScanBuilder, schema: &EngineSchema) -> KernelResult<ScanBuilder> {
     let mut visitor_state = KernelSchemaVisitorState::default();
     let schema_id = (schema.visitor)(schema.schema, &mut visitor_state);
     let schema = extract_kernel_schema(&mut visitor_state, schema_id)?;
@@ -175,7 +286,7 @@ fn scan_impl(
     snapshot: SnapshotRef,
     predicate: Option<&mut EnginePredicate>,
     schema: Option<&EngineSchema>,
-) -> DeltaResult<Handle<SharedScan>> {
+) -> delta_kernel::Result<Handle<SharedScan>> {
     let mut scan_builder = snapshot.scan_builder();
     if let Some(predicate) = predicate {
         scan_builder = apply_predicate(scan_builder, predicate)?;
@@ -197,12 +308,40 @@ fn scan_impl(
 /// # Safety
 ///
 /// `snapshot` must be a valid [`SharedSnapshot`] handle.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn scan_builder(
     snapshot: Handle<SharedSnapshot>,
 ) -> Handle<ExclusiveScanBuilder> {
     let snapshot = unsafe { snapshot.clone_as_arc() };
     Box::new(snapshot.scan_builder()).into()
+}
+
+/// Attach a caller-supplied identifier to this scan's metadata metric events.
+///
+/// Copies the identifier before returning. Repeated calls replace the previous value; an empty
+/// value clears it. Invalid UTF-8 or a null pointer with nonzero length returns an error.
+/// Like [`ScanBuilder::with_correlation_id`], this identifier does not survive serialization of
+/// parallel scan state.
+///
+/// # Safety
+///
+/// `builder` and `engine` must be valid handles. This call borrows `engine` and consumes `builder`
+/// on both success and error. The input builder must not be used or freed afterward; the caller
+/// owns the returned builder on success. `correlation_id` is borrowed for this call. If its
+/// pointer is non-null, it must address `len` readable bytes until the call returns.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn scan_builder_with_correlation_id(
+    builder: Handle<ExclusiveScanBuilder>,
+    engine: Handle<SharedExternEngine>,
+    correlation_id: KernelStringSlice,
+) -> ExternResult<Handle<ExclusiveScanBuilder>> {
+    let builder = unsafe { builder.into_inner() };
+    let engine = unsafe { engine.as_ref() };
+    let result = catch_panic(|| {
+        unsafe { correlation_id.try_to_string() }
+            .map(|id| Box::new(builder.with_correlation_id(id)).into())
+    });
+    unsafe { result.into_extern_result(&engine) }
 }
 
 /// Apply a predicate to an [`ExclusiveScanBuilder`] for data skipping and row-level filtering.
@@ -217,7 +356,7 @@ pub unsafe extern "C" fn scan_builder(
 /// `builder` and `engine` must be valid handles. The `builder` handle must not be used after this
 /// call. `predicate` must be a valid, non-null [`EnginePredicate`] whose `visitor` and `predicate`
 /// fields are safe to call and read.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn scan_builder_with_predicate(
     builder: Handle<ExclusiveScanBuilder>,
     engine: Handle<SharedExternEngine>,
@@ -225,9 +364,8 @@ pub unsafe extern "C" fn scan_builder_with_predicate(
 ) -> ExternResult<Handle<ExclusiveScanBuilder>> {
     let engine = unsafe { engine.as_ref() };
     let builder = unsafe { builder.into_inner() };
-    apply_predicate(*builder, predicate)
-        .map(|b| Box::new(b).into())
-        .into_extern_result(&engine)
+    let result = catch_panic(|| apply_predicate(*builder, predicate).map(|b| Box::new(b).into()));
+    unsafe { result.into_extern_result(&engine) }
 }
 
 /// Apply a column projection schema to an [`ExclusiveScanBuilder`].
@@ -242,22 +380,69 @@ pub unsafe extern "C" fn scan_builder_with_predicate(
 /// `builder` and `engine` must be valid handles. The `builder` handle must not be used after this
 /// call. `schema` must be a valid, non-null [`EngineSchema`] whose `visitor` and `schema` fields
 /// are safe to call and read.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn scan_builder_with_schema(
     builder: Handle<ExclusiveScanBuilder>,
     engine: Handle<SharedExternEngine>,
     schema: &EngineSchema,
 ) -> ExternResult<Handle<ExclusiveScanBuilder>> {
     let engine = unsafe { engine.as_ref() };
-    scan_builder_with_schema_impl(builder, schema).into_extern_result(&engine)
+    let result = catch_panic(|| scan_builder_with_schema_impl(builder, schema));
+    unsafe { result.into_extern_result(&engine) }
 }
 
 fn scan_builder_with_schema_impl(
     builder: Handle<ExclusiveScanBuilder>,
     schema: &EngineSchema,
-) -> DeltaResult<Handle<ExclusiveScanBuilder>> {
+) -> KernelResult<Handle<ExclusiveScanBuilder>> {
     let builder = unsafe { builder.into_inner() };
     Ok(Box::new(apply_schema(*builder, schema)?).into())
+}
+
+/// Configure how stats are included in the resulting scan metadata.
+///
+/// Replaces the previous stats options. Consumes `builder` on success and error, borrows `engine`
+/// and `options`, and copies any borrowed column paths before returning. Returns a replacement
+/// builder, or an error for invalid slices or UTF-8. Missing per-file statistics do not prune
+/// files.
+///
+/// # Safety
+///
+/// `builder` and `engine` must be valid handles. The consumed builder must not be reused or freed.
+/// `options` must contain a valid variant. All nested column slices must remain valid for this
+/// call and follow the [`crate::FfiSlice`] contract. Path segments are logical field names,
+/// not dotted strings.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn scan_builder_with_stats(
+    builder: Handle<ExclusiveScanBuilder>,
+    engine: Handle<SharedExternEngine>,
+    options: &FfiStatsOptions,
+) -> ExternResult<Handle<ExclusiveScanBuilder>> {
+    let builder = unsafe { builder.into_inner() };
+    let engine = unsafe { engine.as_ref() };
+    let result = catch_panic(|| {
+        unsafe { options.try_to_kernel() }
+            .map(|options| Box::new(builder.with_stats(options)).into())
+    });
+    unsafe { result.into_extern_result(&engine) }
+}
+
+/// Configure how partition values are included in the resulting scan metadata.
+///
+/// Consumes the `builder` handle and returns a new handle with `options` applied. The caller must
+/// replace its builder handle with the returned handle. The old handle must not be reused or
+/// freed. Calls replace the previous partition-value options.
+///
+/// # Safety
+///
+/// `builder` must be a valid handle that has not been consumed or freed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn scan_builder_with_partition_values(
+    builder: Handle<ExclusiveScanBuilder>,
+    options: FfiPartitionValuesOptions,
+) -> Handle<ExclusiveScanBuilder> {
+    let builder = unsafe { builder.into_inner() };
+    Box::new(builder.with_partition_values(options.into())).into()
 }
 
 /// Consume an [`ExclusiveScanBuilder`] and produce a [`SharedScan`].
@@ -270,17 +455,15 @@ fn scan_builder_with_schema_impl(
 ///
 /// `builder` and `engine` must be valid handles. The `builder` handle must not be used after
 /// this call.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn scan_builder_build(
     builder: Handle<ExclusiveScanBuilder>,
     engine: Handle<SharedExternEngine>,
 ) -> ExternResult<Handle<SharedScan>> {
     let engine = unsafe { engine.as_ref() };
     let builder = unsafe { builder.into_inner() };
-    builder
-        .build()
-        .map(|scan| Arc::new(scan).into())
-        .into_extern_result(&engine)
+    let result = catch_panic(|| builder.build().map(|scan| Arc::new(scan).into()));
+    unsafe { result.into_extern_result(&engine) }
 }
 
 /// Free an [`ExclusiveScanBuilder`] without building a scan.
@@ -291,9 +474,24 @@ pub unsafe extern "C" fn scan_builder_build(
 /// # Safety
 ///
 /// `builder` must be a valid handle that has not been previously consumed or freed.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn free_scan_builder(builder: Handle<ExclusiveScanBuilder>) {
-    builder.drop_handle();
+    unsafe { builder.drop_handle() }
+}
+
+/// Return an owned reference to the snapshot used to build `scan`.
+///
+/// Borrows `scan` without consuming it. The returned snapshot handle may outlive the scan and must
+/// be released with [`free_snapshot`](crate::free_snapshot). This does not rebuild the snapshot or
+/// perform engine I/O.
+///
+/// # Safety
+///
+/// `scan` must be a valid, live [`SharedScan`] handle for the duration of the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn scan_snapshot(scan: Handle<SharedScan>) -> Handle<SharedSnapshot> {
+    let scan = unsafe { scan.as_ref() };
+    Arc::clone(scan.snapshot()).into()
 }
 
 /// Get the table root of a scan.
@@ -301,7 +499,7 @@ pub unsafe extern "C" fn free_scan_builder(builder: Handle<ExclusiveScanBuilder>
 /// # Safety
 /// Engine is responsible for providing a valid scan pointer and allocate_fn (for allocating the
 /// string)
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn scan_table_root(
     scan: Handle<SharedScan>,
     allocate_fn: AllocateStringFn,
@@ -315,7 +513,7 @@ pub unsafe extern "C" fn scan_table_root(
 ///
 /// # Safety
 /// Engine is responsible for providing a valid `SharedScan` handle
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn scan_logical_schema(scan: Handle<SharedScan>) -> Handle<SharedSchema> {
     let scan = unsafe { scan.as_ref() };
     scan.logical_schema().clone().into()
@@ -326,10 +524,54 @@ pub unsafe extern "C" fn scan_logical_schema(scan: Handle<SharedScan>) -> Handle
 ///
 /// # Safety
 /// Engine is responsible for providing a valid `SharedScan` handle
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn scan_physical_schema(scan: Handle<SharedScan>) -> Handle<SharedSchema> {
     let scan = unsafe { scan.as_ref() };
     scan.physical_schema().clone().into()
+}
+
+/// Build the declarative metadata-scan [`Plan`](delta_kernel::plans::ir::plan::Plan) for a scan and
+/// return it as proto-serialized [`Operation`](delta_kernel::Operation) bytes.
+///
+/// On success, returns an [`OptionalValue`]:
+/// - [`OptionalValue::Some`] wraps a [`KernelOwnedBytes`](crate::KernelOwnedBytes) buffer holding
+///   the proto-serialized `delta.kernel.operation.Operation` message (a `QueryPlan`). The engine
+///   owns the buffer and must free it with [`free_kernel_bytes`](crate::free_kernel_bytes).
+/// - [`OptionalValue::None`] means there is no plan to execute because the scan's predicate
+///   statically skips all files.
+///
+/// # Safety
+///
+/// Caller must pass a valid [`SharedScan`] handle and a valid [`SharedExternEngine`] handle. This
+/// function borrows but does not consume either handle; the caller retains ownership of both.
+#[cfg(feature = "declarative-plans")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn scan_declarative_metadata_plan(
+    scan: Handle<SharedScan>,
+    engine: Handle<SharedExternEngine>,
+) -> ExternResult<OptionalValue<crate::KernelOwnedBytes>> {
+    let scan = unsafe { scan.as_ref() };
+    let extern_engine = unsafe { engine.as_ref() };
+    let result = catch_panic(|| {
+        let inner_engine = extern_engine.engine();
+        scan_declarative_metadata_plan_impl(scan, inner_engine.as_ref())
+    });
+    unsafe { result.into_extern_result(&extern_engine) }
+}
+
+#[cfg(feature = "declarative-plans")]
+fn scan_declarative_metadata_plan_impl(
+    scan: &Scan,
+    engine: &dyn delta_kernel::Engine,
+) -> KernelResult<OptionalValue<crate::KernelOwnedBytes>> {
+    let plan = scan.declarative_metadata_scan_plan(engine)?;
+    Ok(plan
+        .map(|plan| {
+            delta_kernel::Operation::QueryPlan(plan)
+                .to_proto_bytes()
+                .into()
+        })
+        .into())
 }
 
 // Intentionally opaque to the engine.
@@ -340,9 +582,7 @@ pub unsafe extern "C" fn scan_physical_schema(scan: Handle<SharedScan>) -> Handl
 // conceivable risk, if this interacts poorly with engine's mutual exclusion mechanism.
 pub struct ScanMetadataIterator {
     // Mutex -> Allow the iterator to be accessed safely by multiple threads.
-    // Box -> Wrap its unsized content this struct is fixed-size with thin pointers.
-    // Item = DeltaResult<ScanMetadata>
-    data: Mutex<Box<dyn Iterator<Item = DeltaResult<ScanMetadata>> + Send>>,
+    data: Mutex<ScanMetadataIter>,
 
     // Also keep a reference to the external engine for its error allocator. The default Parquet
     // and Json handlers don't hold any reference to the tokio reactor they rely on, so the
@@ -350,12 +590,22 @@ pub struct ScanMetadataIterator {
     engine: Arc<dyn ExternEngine>,
 }
 
+impl ScanMetadataIterator {
+    /// Acquire the iterator's mutex, returning a guard the caller can drain. While the
+    /// guard is alive, concurrent `scan_metadata_next` calls on the same handle block.
+    pub(crate) fn lock_iter(&self) -> KernelResult<std::sync::MutexGuard<'_, ScanMetadataIter>> {
+        self.data
+            .lock()
+            .map_err(|_| KernelError::generic("poisoned scan-metadata iterator mutex"))
+    }
+}
+
 #[handle_descriptor(target=ScanMetadataIterator, mutable=false, sized=true)]
 pub struct SharedScanMetadataIterator;
 
 impl Drop for ScanMetadataIterator {
     fn drop(&mut self) {
-        debug!("dropping ScanMetadataIterator");
+        trace!("dropping ScanMetadataIterator");
     }
 }
 
@@ -366,20 +616,23 @@ impl Drop for ScanMetadataIterator {
 /// # Safety
 ///
 /// Engine is responsible for passing a valid [`SharedExternEngine`] and [`SharedScan`]
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn scan_metadata_iter_init(
     engine: Handle<SharedExternEngine>,
     scan: Handle<SharedScan>,
 ) -> ExternResult<Handle<SharedScanMetadataIterator>> {
-    let engine = unsafe { engine.clone_as_arc() };
-    let scan = unsafe { scan.as_ref() };
-    scan_metadata_iter_init_impl(&engine, scan).into_extern_result(&engine.as_ref())
+    let result = catch_panic(|| {
+        let engine = unsafe { engine.clone_as_arc() };
+        let scan = unsafe { scan.as_ref() };
+        scan_metadata_iter_init_impl(&engine, scan)
+    });
+    unsafe { result.into_extern_result(&engine.as_ref()) }
 }
 
 fn scan_metadata_iter_init_impl(
     engine: &Arc<dyn ExternEngine>,
     scan: &Scan,
-) -> DeltaResult<Handle<SharedScanMetadataIterator>> {
+) -> Result<Handle<SharedScanMetadataIterator>> {
     let scan_metadata = scan.scan_metadata(engine.engine().as_ref())?;
     let data = ScanMetadataIterator {
         data: Mutex::new(Box::new(scan_metadata)),
@@ -400,7 +653,7 @@ fn scan_metadata_iter_init_impl(
 ///
 /// [`free_bool_slice`]: crate::free_bool_slice
 /// [`free_engine_data`]: crate::free_engine_data
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn scan_metadata_next(
     data: Handle<SharedScanMetadataIterator>,
     engine_context: NullableCvoid,
@@ -409,9 +662,12 @@ pub unsafe extern "C" fn scan_metadata_next(
         scan_metadata: Handle<SharedScanMetadata>,
     ),
 ) -> ExternResult<bool> {
-    let data = unsafe { data.as_ref() };
-    scan_metadata_next_impl(data, engine_context, engine_visitor)
-        .into_extern_result(&data.engine.as_ref())
+    let panic_engine = unsafe { data.as_ref() }.engine.clone();
+    let result = catch_panic(|| {
+        let data = unsafe { data.as_ref() };
+        scan_metadata_next_impl(data, engine_context, engine_visitor)
+    });
+    unsafe { result.into_extern_result(&panic_engine.as_ref()) }
 }
 fn scan_metadata_next_impl(
     data: &ScanMetadataIterator,
@@ -420,11 +676,8 @@ fn scan_metadata_next_impl(
         engine_context: NullableCvoid,
         scan_metadata: Handle<SharedScanMetadata>,
     ),
-) -> DeltaResult<bool> {
-    let mut data = data
-        .data
-        .lock()
-        .map_err(|_| Error::generic("poisoned mutex"))?;
+) -> Result<bool> {
+    let mut data = data.lock_iter()?;
     if let Some(scan_metadata) = data.next().transpose()? {
         (engine_visitor)(engine_context, Arc::new(scan_metadata).into());
         Ok(true)
@@ -439,9 +692,9 @@ fn scan_metadata_next_impl(
 /// [`scan_metadata_iter_init`].
 // we should probably be consistent with drop vs. free on engine side (probably the latter is more
 // intuitive to non-rust code)
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn free_scan_metadata_iter(data: Handle<SharedScanMetadataIterator>) {
-    data.drop_handle();
+    unsafe { data.drop_handle() }
 }
 
 /// Give engines an easy way to consume stats
@@ -491,18 +744,12 @@ type CScanCallback = extern "C" fn(
     partition_map: &CStringMap,
 );
 
-#[derive(Default)]
+#[derive(Default, From)]
 pub struct CStringMap {
     values: HashMap<String, String>,
 }
 
-impl From<HashMap<String, String>> for CStringMap {
-    fn from(val: HashMap<String, String>) -> Self {
-        Self { values: val }
-    }
-}
-
-#[no_mangle]
+#[unsafe(no_mangle)]
 /// allow probing into a CStringMap. If the specified key is in the map, kernel will call
 /// allocate_fn with the value associated with the key and return the value returned from that
 /// function. If the key is not in the map, this will return NULL
@@ -516,14 +763,14 @@ pub unsafe extern "C" fn get_from_string_map(
     allocate_fn: AllocateStringFn,
     engine: Handle<SharedExternEngine>,
 ) -> ExternResult<NullableCvoid> {
-    let engine = unsafe { engine.as_ref() };
-    get_from_string_map_impl(map, key, allocate_fn).into_extern_result(&engine)
+    let result = catch_panic(|| get_from_string_map_impl(map, key, allocate_fn));
+    unsafe { result.into_extern_result(&engine.as_ref()) }
 }
 fn get_from_string_map_impl(
     map: &CStringMap,
     key: KernelStringSlice,
     allocate_fn: AllocateStringFn,
-) -> DeltaResult<NullableCvoid> {
+) -> KernelResult<NullableCvoid> {
     let string_key = unsafe { TryFromStringSlice::try_from_slice(&key) }?;
     Ok(map
         .values
@@ -536,7 +783,7 @@ fn get_from_string_map_impl(
 /// # Safety
 ///
 /// The engine is responsible for providing a valid [`CStringMap`] pointer and callback
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn visit_string_map(
     map: &CStringMap,
     engine_context: NullableCvoid,
@@ -555,6 +802,133 @@ pub unsafe extern "C" fn visit_string_map(
     }
 }
 
+// === Typed field metadata ===
+
+/// The type of a [`MetadataValue`] carried across the FFI boundary. Each value is delivered as a
+/// string (via `Display`); this tag tells the engine how to interpret it: a signed 64-bit integer,
+/// a plain string, a boolean value, or arbitrary JSON text.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CMetadataValueKind {
+    MetadataNumber = 0,
+    MetadataString = 1,
+    MetadataBoolean = 2,
+    MetadataJson = 3,
+}
+
+impl From<&MetadataValue> for CMetadataValueKind {
+    fn from(val: &MetadataValue) -> Self {
+        match val {
+            MetadataValue::Number(_) => CMetadataValueKind::MetadataNumber,
+            MetadataValue::String(_) => CMetadataValueKind::MetadataString,
+            MetadataValue::Boolean(_) => CMetadataValueKind::MetadataBoolean,
+            MetadataValue::Other(_) => CMetadataValueKind::MetadataJson,
+        }
+    }
+}
+
+/// A field-metadata map that preserves each value's [`MetadataValue`] type. Used for schema field
+/// metadata, where the kernel knows each value's type; the engine recovers that type via
+/// [`CMetadataValueKind`] rather than inferring it from the key name.
+///
+/// An engine metadata callback also uses this map to accumulate incoming field metadata. That map
+/// is owned by Kernel and exclusively borrowed for the callback duration; the engine must not
+/// retain it.
+#[derive(Default, From)]
+pub struct CMetadataMap {
+    values: HashMap<MetadataKey, MetadataValue>,
+}
+
+impl CMetadataMap {
+    /// Insert a value without replacing an existing key.
+    pub(crate) fn insert(&mut self, key: MetadataKey, value: MetadataValue) -> KernelResult<()> {
+        match self.values.entry(key) {
+            Entry::Vacant(entry) => {
+                entry.insert(value);
+                Ok(())
+            }
+            Entry::Occupied(entry) => Err(KernelError::schema(format!(
+                "Duplicate metadata key: {}",
+                entry.key()
+            ))),
+        }
+    }
+
+    /// Consume the map and return its metadata values.
+    pub(crate) fn into_values(self) -> HashMap<MetadataKey, MetadataValue> {
+        self.values
+    }
+}
+
+/// Probe a [`CMetadataMap`] for a single key. If the key is present, kernel calls `allocate_fn`
+/// with its value rendered to a string, writes the value's [`CMetadataValueKind`] to `kind_out`
+/// (unless `kind_out` is null), and returns the pointer `allocate_fn` produced. If the key is
+/// absent, returns NULL and leaves `kind_out` untouched.
+///
+/// # Safety
+///
+/// The engine is responsible for providing a valid [`CMetadataMap`] pointer, [`KernelStringSlice`],
+/// and (when non-null) a valid `kind_out` pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn get_from_metadata_map(
+    map: &CMetadataMap,
+    key: KernelStringSlice,
+    kind_out: *mut CMetadataValueKind,
+    allocate_fn: AllocateStringFn,
+    engine: Handle<SharedExternEngine>,
+) -> ExternResult<NullableCvoid> {
+    let result = catch_panic(|| get_from_metadata_map_impl(map, key, kind_out, allocate_fn));
+    unsafe { result.into_extern_result(&engine.as_ref()) }
+}
+fn get_from_metadata_map_impl(
+    map: &CMetadataMap,
+    key: KernelStringSlice,
+    kind_out: *mut CMetadataValueKind,
+    allocate_fn: AllocateStringFn,
+) -> KernelResult<NullableCvoid> {
+    let string_key = unsafe { TryFromStringSlice::try_from_slice(&key) }?;
+    let Some(val) = map.values.get(string_key) else {
+        return Ok(None);
+    };
+    if !kind_out.is_null() {
+        let kind = CMetadataValueKind::from(val);
+        unsafe { *kind_out = kind };
+    }
+    let value = val.to_string();
+    Ok(allocate_fn(kernel_string_slice!(value)))
+}
+
+/// Visit all entries in a [`CMetadataMap`]. The callback is invoked once per entry with the key,
+/// the value's [`CMetadataValueKind`], and the value rendered to a string. The engine uses the
+/// kind to parse the string back into a typed value.
+///
+/// # Safety
+///
+/// The engine is responsible for providing a valid [`CMetadataMap`] pointer and callback.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn visit_metadata_map(
+    map: &CMetadataMap,
+    engine_context: NullableCvoid,
+    visitor: extern "C" fn(
+        engine_context: NullableCvoid,
+        key: KernelStringSlice,
+        kind: CMetadataValueKind,
+        value: KernelStringSlice,
+    ),
+) {
+    for (key, val) in &map.values {
+        let key = key.as_str();
+        let kind = CMetadataValueKind::from(val);
+        let value = val.to_string();
+        visitor(
+            engine_context,
+            kernel_string_slice!(key),
+            kind,
+            kernel_string_slice!(value),
+        );
+    }
+}
+
 /// Transformation expressions that need to be applied to each row `i` in ScanMetadata. You can use
 /// [`get_transform_for_row`] to get the transform for a particular row. If that returns an
 /// associated expression, it _must_ be applied to the data read from the file specified by the
@@ -568,7 +942,18 @@ pub struct CTransforms {
     transforms: Vec<Option<ExpressionRef>>,
 }
 
-#[no_mangle]
+impl CTransforms {
+    /// A [`CTransforms`] carrying no per-row transforms, so [`get_transform_for_row`] returns
+    /// `NULL` for every row. Used by scan paths (e.g. incremental scan) that never rewrite rows.
+    #[cfg(feature = "default-engine-base")]
+    pub(crate) fn empty() -> Self {
+        Self {
+            transforms: Vec::new(),
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
 /// Allow getting the transform for a particular row. If the requested row is outside the range of
 /// the passed `CTransforms` returns `NULL`, otherwise returns the element at the index of the
 /// specified row. See also [`CTransforms`] above.
@@ -590,26 +975,53 @@ pub unsafe extern "C" fn get_transform_for_row(
         .into()
 }
 
+/// Returns the number of rows removed by `dv_info`, or [`OptionalValue::None`] if there is no
+/// deletion vector. Reads descriptor metadata without loading the deletion vector.
+///
+/// A negative cardinality returns a deletion-vector error allocated by `error_allocators`.
+/// The caller owns the returned error and must free it.
+///
+/// # Safety
+///
+/// `error_allocators` must point to an initialized [`ErrorAllocators`] for this call. Its context
+/// and callbacks must remain valid for every use and support concurrent calls if shared across
+/// threads.
+///
+/// `dv_info` must be a valid pointer to a [`DvInfo`], borrowed for the duration of this call.
+/// When obtained from the `info` field of [`CDvInfo`], it is valid only during the scan callback.
+/// `error_allocators` must be a valid error allocator and copy any message it retains.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cardinality_from_dv(
+    dv_info: &DvInfo,
+    error_allocators: *const ErrorAllocators,
+) -> ExternResult<OptionalValue<u64>> {
+    let result = catch_panic(|| dv_info.cardinality().map(Into::into));
+    unsafe { result.into_extern_result(&*error_allocators) }
+}
+
 /// Get a selection vector out of a [`DvInfo`] struct
 ///
 /// # Safety
 /// Engine is responsible for providing valid pointers for each argument
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn selection_vector_from_dv(
     dv_info: &DvInfo,
     engine: Handle<SharedExternEngine>,
     root_url: KernelStringSlice,
 ) -> ExternResult<KernelBoolSlice> {
-    let engine = unsafe { engine.as_ref() };
-    let root_url = unsafe { unwrap_and_parse_path_as_url(root_url) };
-    selection_vector_from_dv_impl(dv_info, engine, root_url).into_extern_result(&engine)
+    let result = catch_panic(|| {
+        let engine = unsafe { engine.as_ref() };
+        let root_url = unsafe { unwrap_and_parse_path_as_url(root_url) };
+        selection_vector_from_dv_impl(dv_info, engine, root_url)
+    });
+    unsafe { result.into_extern_result(&engine.as_ref()) }
 }
 
 fn selection_vector_from_dv_impl(
     dv_info: &DvInfo,
     extern_engine: &dyn ExternEngine,
-    root_url: DeltaResult<Url>,
-) -> DeltaResult<KernelBoolSlice> {
+    root_url: KernelResult<Url>,
+) -> Result<KernelBoolSlice> {
     match dv_info.get_selection_vector(extern_engine.engine().as_ref(), &root_url?)? {
         Some(v) => Ok(v.into()),
         None => Ok(KernelBoolSlice::empty()),
@@ -620,22 +1032,25 @@ fn selection_vector_from_dv_impl(
 ///
 /// # Safety
 /// Engine is responsible for providing valid pointers for each argument
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn row_indexes_from_dv(
     dv_info: &DvInfo,
     engine: Handle<SharedExternEngine>,
     root_url: KernelStringSlice,
 ) -> ExternResult<KernelRowIndexArray> {
-    let engine = unsafe { engine.as_ref() };
-    let root_url = unsafe { unwrap_and_parse_path_as_url(root_url) };
-    row_indexes_from_dv_impl(dv_info, engine, root_url).into_extern_result(&engine)
+    let result = catch_panic(|| {
+        let engine = unsafe { engine.as_ref() };
+        let root_url = unsafe { unwrap_and_parse_path_as_url(root_url) };
+        row_indexes_from_dv_impl(dv_info, engine, root_url)
+    });
+    unsafe { result.into_extern_result(&engine.as_ref()) }
 }
 
 fn row_indexes_from_dv_impl(
     dv_info: &DvInfo,
     extern_engine: &dyn ExternEngine,
-    root_url: DeltaResult<Url>,
-) -> DeltaResult<KernelRowIndexArray> {
+    root_url: KernelResult<Url>,
+) -> Result<KernelRowIndexArray> {
     match dv_info.get_row_indexes(extern_engine.engine().as_ref(), &root_url?)? {
         Some(v) => Ok(v.into()),
         None => Ok(KernelRowIndexArray::empty()),
@@ -680,22 +1095,24 @@ struct ContextWrapper {
 ///
 /// # Safety
 /// engine is responsible for passing a valid [`SharedScanMetadata`].
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn visit_scan_metadata(
     scan_metadata: Handle<SharedScanMetadata>,
     engine: Handle<SharedExternEngine>,
     engine_context: NullableCvoid,
     callback: CScanCallback,
 ) -> ExternResult<bool> {
-    let scan_metadata = unsafe { scan_metadata.as_ref() };
-    let engine = unsafe { engine.as_ref() };
-    visit_scan_metadata_impl(scan_metadata, engine_context, callback).into_extern_result(&engine)
+    let result = catch_panic(|| {
+        let scan_metadata = unsafe { scan_metadata.as_ref() };
+        visit_scan_metadata_impl(scan_metadata, engine_context, callback)
+    });
+    unsafe { result.into_extern_result(&engine.as_ref()) }
 }
 fn visit_scan_metadata_impl(
     scan_metadata: &ScanMetadata,
     engine_context: NullableCvoid,
     callback: CScanCallback,
-) -> DeltaResult<bool> {
+) -> KernelResult<bool> {
     let context_wrapper = ContextWrapper {
         engine_context,
         callback,
@@ -744,24 +1161,26 @@ pub struct ScanMetadataArrowResult {
 /// `data` must be a valid [`SharedScanMetadataIterator`] handle.
 /// `engine` must be a valid [`SharedExternEngine`] handle.
 #[cfg(feature = "default-engine-base")]
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn scan_metadata_next_arrow(
     data: Handle<SharedScanMetadataIterator>,
     engine: Handle<SharedExternEngine>,
 ) -> ExternResult<*mut ScanMetadataArrowResult> {
-    let data = unsafe { data.as_ref() };
-    let engine = unsafe { engine.as_ref() };
-    scan_metadata_next_arrow_impl(data).into_extern_result(&engine)
+    let result = catch_panic(|| {
+        let data = unsafe { data.as_ref() };
+        scan_metadata_next_arrow_impl(data)
+    });
+    unsafe { result.into_extern_result(&engine.as_ref()) }
 }
 
 #[cfg(feature = "default-engine-base")]
 fn scan_metadata_next_arrow_impl(
     data: &ScanMetadataIterator,
-) -> DeltaResult<*mut ScanMetadataArrowResult> {
+) -> Result<*mut ScanMetadataArrowResult> {
     let mut iter = data
         .data
         .lock()
-        .map_err(|_| Error::generic("poisoned mutex"))?;
+        .map_err(|_| KernelError::generic("poisoned mutex"))?;
 
     match iter.next().transpose()? {
         Some(scan_metadata) => {
@@ -787,7 +1206,7 @@ fn scan_metadata_next_arrow_impl(
 /// `result` must be a valid pointer returned by [`scan_metadata_next_arrow`], or null.
 /// Must be called at most once per result.
 #[cfg(feature = "default-engine-base")]
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn free_scan_metadata_arrow_result(result: *mut ScanMetadataArrowResult) {
     if result.is_null() {
         return;
@@ -797,7 +1216,7 @@ pub unsafe extern "C" fn free_scan_metadata_arrow_result(result: *mut ScanMetada
         selection_vector,
         transforms,
     } = unsafe { *Box::from_raw(result) };
-    // KernelBoolSlice is a leaked Vec<bool>; reconstitute and drop to free
+    // KernelBoolSlice owns a Vec<bool> allocation; reconstitute and drop to free
     let _ = unsafe { selection_vector.into_vec() };
     // ArrowFFIData's FFI_ArrowArray/FFI_ArrowSchema have Drop impls that call
     // their release callbacks if non-null. If the consumer already imported the
@@ -811,25 +1230,167 @@ pub unsafe extern "C" fn free_scan_metadata_arrow_result(result: *mut ScanMetada
 mod scan_builder_tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-    use std::ffi::c_void;
+    use std::ffi::{c_char, c_void};
+    use std::sync::Arc;
 
-    use test_utils::{actions_to_string, TestAction};
+    use delta_kernel::metrics::MetricEvent;
+    use rstest::rstest;
+    use test_utils::{CapturingReporter, TestAction, actions_to_string};
+    #[cfg(feature = "geo-type-in-dev")]
+    use url::Url;
 
     use super::{
-        free_scan, free_scan_builder, scan_builder, scan_builder_build,
-        scan_builder_with_predicate, scan_builder_with_schema, scan_logical_schema,
-        EnginePredicate, EngineSchema,
+        EnginePredicate, EngineSchema, FfiStatsOptions, free_scan, free_scan_builder, scan_builder,
+        scan_builder_build, scan_builder_with_correlation_id, scan_builder_with_predicate,
+        scan_builder_with_schema, scan_builder_with_stats, scan_logical_schema, scan_snapshot,
     };
-    use crate::error::KernelError;
+    use crate::delta_types::{FfiColumnName, FfiColumnNameArray};
+    use crate::error::FFIKernelError;
     use crate::expressions::kernel_visitor::{
-        visit_expression_column, visit_expression_literal_int, visit_predicate_lt,
-        KernelExpressionVisitorState,
+        KernelExpressionVisitorState, visit_expression_column, visit_expression_literal_int,
+        visit_predicate_lt,
     };
-    use crate::ffi_test_utils::{allocate_err, ok_or_panic, recover_error, setup_snapshot};
+    #[cfg(feature = "geo-type-in-dev")]
+    use crate::ffi_test_utils::build_snapshot;
+    use crate::ffi_test_utils::{
+        TEST_ERROR_ALLOCATORS, assert_extern_result_error_with_message,
+        install_thread_local_metrics_reporter, ok_or_panic, recover_error, setup_snapshot,
+    };
     use crate::schema_visitor::{
-        visit_field_integer, visit_field_struct, KernelSchemaVisitorState,
+        KernelSchemaVisitorState, visit_field_integer, visit_field_struct,
     };
-    use crate::{free_engine, free_schema, free_snapshot, kernel_string_slice, ExternResult};
+    use crate::{
+        ExternResult, FfiSlice, KernelStringSlice, free_engine, free_schema, free_snapshot,
+        kernel_string_slice,
+    };
+    #[cfg(feature = "geo-type-in-dev")]
+    use crate::{
+        schema_visitor::{visit_field_geography, visit_field_geometry},
+        tests::get_default_engine,
+    };
+
+    #[rstest]
+    #[case::preserves_id(false, None)]
+    #[case::clears_id(true, None)]
+    #[case::invalid_utf8(false, Some(b"\xff".as_ptr().cast()))]
+    #[case::null_pointer(false, Some(std::ptr::null()))]
+    #[tokio::test]
+    async fn scan_builder_correlation_id_copies_input_and_consumes_builder_on_error(
+        #[case] clear: bool,
+        #[case] invalid_correlation_id_ptr: Option<*const c_char>,
+    ) {
+        let (engine, snapshot) = setup_snapshot(actions_to_string(vec![TestAction::Metadata]))
+            .await
+            .unwrap();
+        let snapshot_owner = unsafe { snapshot.clone_as_arc() };
+        let baseline = Arc::strong_count(&snapshot_owner);
+        let builder = unsafe { scan_builder(snapshot.shallow_copy()) };
+        assert_eq!(Arc::strong_count(&snapshot_owner), baseline + 1);
+        let initial_id = "initial-request";
+        let builder = unsafe {
+            ok_or_panic(scan_builder_with_correlation_id(
+                builder,
+                engine.shallow_copy(),
+                kernel_string_slice!(initial_id),
+            ))
+        };
+        let mut id = String::from("scan-request");
+        let correlation_id = match invalid_correlation_id_ptr {
+            Some(ptr) => KernelStringSlice { ptr, len: 1 },
+            None => kernel_string_slice!(id),
+        };
+        let result = unsafe {
+            scan_builder_with_correlation_id(builder, engine.shallow_copy(), correlation_id)
+        };
+        id.clear();
+        drop(id);
+        if let Some(correlation_id_ptr) = invalid_correlation_id_ptr {
+            let expected = if correlation_id_ptr.is_null() {
+                FFIKernelError::GenericError
+            } else {
+                FFIKernelError::Utf8Error
+            };
+            assert_extern_result_error_with_message(result, expected, None);
+        } else {
+            let builder = ok_or_panic(result);
+            let builder = if clear {
+                unsafe {
+                    ok_or_panic(scan_builder_with_correlation_id(
+                        builder,
+                        engine.shallow_copy(),
+                        KernelStringSlice {
+                            ptr: std::ptr::null(),
+                            len: 0,
+                        },
+                    ))
+                }
+            } else {
+                builder
+            };
+            let scan = unsafe { ok_or_panic(scan_builder_build(builder, engine.shallow_copy())) };
+            let reporter = Arc::new(CapturingReporter::default());
+            let _guard = install_thread_local_metrics_reporter(reporter.clone());
+            unsafe { scan.as_ref() }
+                .scan_metadata(unsafe { engine.as_ref() }.engine().as_ref())
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            let completions: Vec<_> = reporter
+                .events()
+                .into_iter()
+                .filter_map(|event| match event {
+                    MetricEvent::ScanMetadataCompleted(event) => Some(event),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(completions.len(), 1);
+            assert_eq!(
+                completions[0].ctx.correlation_id.as_deref(),
+                if clear { None } else { Some("scan-request") },
+            );
+            unsafe { free_scan(scan) };
+        }
+        assert_eq!(Arc::strong_count(&snapshot_owner), baseline);
+        unsafe {
+            free_snapshot(snapshot);
+            free_engine(engine);
+        }
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn scan_snapshot_handles_have_independent_lifetimes(
+        #[values(false, true)] release_scan_first: bool,
+    ) {
+        let (engine, source) = setup_snapshot(actions_to_string(vec![TestAction::Metadata]))
+            .await
+            .unwrap();
+        let builder = unsafe { scan_builder(source.shallow_copy()) };
+        let scan = unsafe { ok_or_panic(scan_builder_build(builder, engine.shallow_copy())) };
+        let first = unsafe { scan_snapshot(scan.shallow_copy()) };
+        let second = unsafe { scan_snapshot(scan.shallow_copy()) };
+        assert!(std::ptr::eq(unsafe { source.as_ref() }, unsafe {
+            first.as_ref()
+        }));
+        assert!(std::ptr::eq(unsafe { first.as_ref() }, unsafe {
+            second.as_ref()
+        }));
+        unsafe { free_snapshot(source) };
+        unsafe { free_snapshot(first) };
+
+        if release_scan_first {
+            unsafe { free_scan(scan) };
+            assert_eq!(unsafe { second.as_ref() }.version(), 0);
+            unsafe { free_snapshot(second) };
+        } else {
+            unsafe { free_snapshot(second) };
+            let schema = unsafe { scan_logical_schema(scan.shallow_copy()) };
+            assert_eq!(unsafe { schema.as_ref() }.fields().count(), 2);
+            unsafe { free_schema(schema) };
+            unsafe { free_scan(scan) };
+        }
+        unsafe { free_engine(engine) };
+    }
 
     /// Schema visitor that produces `{id: integer (nullable)}` -- a single-column projection of
     /// the standard test table schema.
@@ -843,7 +1404,8 @@ mod scan_builder_tests {
                 state,
                 kernel_string_slice!(id),
                 true,
-                allocate_err,
+                std::ptr::null(),
+                &TEST_ERROR_ALLOCATORS,
             ))
         };
         let field_ids = [id_field_id];
@@ -855,7 +1417,53 @@ mod scan_builder_tests {
                 field_ids.as_ptr(),
                 1,
                 false,
-                allocate_err,
+                std::ptr::null(),
+                &TEST_ERROR_ALLOCATORS,
+            ))
+        }
+    }
+
+    #[cfg(feature = "geo-type-in-dev")]
+    extern "C" fn visit_geo_schema(
+        _schema_ptr: *mut c_void,
+        state: &mut KernelSchemaVisitorState,
+    ) -> usize {
+        let geom = "geom";
+        let crs = "OGC:CRS84";
+        let geom_field_id = unsafe {
+            ok_or_panic(visit_field_geometry(
+                state,
+                kernel_string_slice!(geom),
+                kernel_string_slice!(crs),
+                true,
+                std::ptr::null(),
+                &TEST_ERROR_ALLOCATORS,
+            ))
+        };
+        let geog = "geog";
+        let algorithm = "spherical";
+        let geog_field_id = unsafe {
+            ok_or_panic(visit_field_geography(
+                state,
+                kernel_string_slice!(geog),
+                kernel_string_slice!(crs),
+                kernel_string_slice!(algorithm),
+                true,
+                std::ptr::null(),
+                &TEST_ERROR_ALLOCATORS,
+            ))
+        };
+        let field_ids = [geom_field_id, geog_field_id];
+        let schema = "schema";
+        unsafe {
+            ok_or_panic(visit_field_struct(
+                state,
+                kernel_string_slice!(schema),
+                field_ids.as_ptr(),
+                field_ids.len(),
+                false,
+                std::ptr::null(),
+                &TEST_ERROR_ALLOCATORS,
             ))
         }
     }
@@ -866,11 +1474,13 @@ mod scan_builder_tests {
         state: &mut KernelExpressionVisitorState,
     ) -> usize {
         let id = "id";
+        let parts = [kernel_string_slice!(id)];
         let col = unsafe {
             ok_or_panic(visit_expression_column(
                 state,
-                kernel_string_slice!(id),
-                allocate_err,
+                parts.as_ptr(),
+                parts.len(),
+                &TEST_ERROR_ALLOCATORS,
             ))
         };
         let lit = visit_expression_literal_int(state, 10);
@@ -951,6 +1561,40 @@ mod scan_builder_tests {
         unsafe { free_engine(engine) };
     }
 
+    #[cfg(feature = "geo-type-in-dev")]
+    #[test]
+    fn test_scan_builder_with_geo_schema() -> Result<(), Box<dyn std::error::Error>> {
+        let table_path = std::fs::canonicalize("../kernel/tests/data/table-with-geo/")?;
+        let table_root = Url::from_directory_path(&table_path)
+            .map_err(|()| delta_kernel::KernelError::generic("invalid table path"))?
+            .to_string();
+        let engine = get_default_engine(&table_root);
+        let snapshot =
+            unsafe { build_snapshot(kernel_string_slice!(table_root), engine.shallow_copy()) };
+        let builder = unsafe { scan_builder(snapshot.shallow_copy()) };
+        let schema_arg = EngineSchema {
+            schema: std::ptr::null_mut(),
+            visitor: visit_geo_schema,
+        };
+        let builder = unsafe {
+            ok_or_panic(scan_builder_with_schema(
+                builder,
+                engine.shallow_copy(),
+                &schema_arg,
+            ))
+        };
+        let scan = unsafe { ok_or_panic(scan_builder_build(builder, engine.shallow_copy())) };
+        let schema = unsafe { scan_logical_schema(scan.shallow_copy()) };
+        let schema_ref = unsafe { schema.as_ref() };
+        let table_schema = unsafe { snapshot.as_ref() }.schema();
+        assert_eq!(schema_ref, table_schema.as_ref());
+        unsafe { free_schema(schema) };
+        unsafe { free_scan(scan) };
+        unsafe { free_snapshot(snapshot) };
+        unsafe { free_engine(engine) };
+        Ok(())
+    }
+
     #[tokio::test]
     async fn test_scan_builder_with_predicate_and_schema() {
         let (engine, snapshot) = setup_snapshot(actions_to_string(vec![TestAction::Metadata]))
@@ -1003,7 +1647,8 @@ mod scan_builder_tests {
                 state,
                 kernel_string_slice!(bare_field),
                 true,
-                allocate_err,
+                std::ptr::null(),
+                &TEST_ERROR_ALLOCATORS,
             ))
         }
     }
@@ -1068,7 +1713,7 @@ mod scan_builder_tests {
         );
         if let ExternResult::Err(e) = result {
             let err = unsafe { recover_error(e) };
-            assert_eq!(err.etype, KernelError::SchemaError);
+            assert_eq!(err.etype, FFIKernelError::SchemaError);
         }
         unsafe { free_snapshot(snapshot) };
         unsafe { free_engine(engine) };
@@ -1085,6 +1730,251 @@ mod scan_builder_tests {
         unsafe { free_snapshot(snapshot) };
         unsafe { free_engine(engine) };
     }
+
+    fn column_stats_options(extra_indexed: bool, columns: FfiColumnNameArray) -> FfiStatsOptions {
+        if extra_indexed {
+            FfiStatsOptions::AllStructWithExtraIndexed(columns)
+        } else {
+            FfiStatsOptions::StructColumns(columns)
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::requested(false, vec!["s", "a.b"])]
+    #[case::extra_indexed(true, vec!["id", "s", "a.b"])]
+    #[tokio::test]
+    async fn column_stats_copy_paths_and_bypass_indexed_limit(
+        #[case] extra_indexed: bool,
+        #[case] expected_fields: Vec<&str>,
+    ) {
+        let field = |name: &str, data_type: serde_json::Value| serde_json::json!({"name": name, "type": data_type, "nullable": true, "metadata": {}});
+        let schema = serde_json::json!({"type": "struct", "fields": [
+            field("id", serde_json::json!("integer")),
+            field("s", serde_json::json!({"type": "struct", "fields": [
+                field("a", serde_json::json!("integer"))
+            ]})),
+            field("a.b", serde_json::json!("integer")),
+            field("unrequested", serde_json::json!("integer"))
+        ]});
+        let metadata = test_utils::METADATA
+            .lines()
+            .map(|line| {
+                let mut action: serde_json::Value = serde_json::from_str(line).unwrap();
+                if let Some(metadata) = action.get_mut("metaData") {
+                    metadata["schemaString"] = serde_json::json!(schema.to_string());
+                    metadata["configuration"] =
+                        serde_json::json!({"delta.dataSkippingNumIndexedCols": "1"});
+                }
+                action.to_string()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let (engine, snapshot) = setup_snapshot(metadata).await.unwrap();
+        let builder = unsafe { scan_builder(snapshot.shallow_copy()) };
+        let builder = unsafe {
+            ok_or_panic(scan_builder_with_stats(
+                builder,
+                engine.shallow_copy(),
+                &FfiStatsOptions::All,
+            ))
+        };
+        let builder = {
+            let names = [
+                vec![String::from("s"), String::from("a")],
+                vec![String::from("a.b")],
+            ];
+            let paths: Vec<Vec<_>> = names
+                .iter()
+                .map(|path| path.iter().map(|name| kernel_string_slice!(name)).collect())
+                .collect();
+            let columns: Vec<_> = paths
+                .iter()
+                .map(|path| FfiColumnName {
+                    path: unsafe { FfiSlice::new_unsafe(path) },
+                })
+                .collect();
+            let options = column_stats_options(extra_indexed, unsafe {
+                FfiColumnNameArray::new_unsafe(&columns)
+            });
+            unsafe {
+                ok_or_panic(scan_builder_with_stats(
+                    builder,
+                    engine.shallow_copy(),
+                    &options,
+                ))
+            }
+        };
+        let schemas = unsafe { builder.as_ref() }
+            .stats_output_schemas()
+            .unwrap()
+            .unwrap();
+        for name in ["minValues", "maxValues", "nullCount"] {
+            let field = schemas.logical.field(name).unwrap();
+            let delta_kernel::schema::DataType::Struct(fields) = field.data_type() else {
+                panic!("expected struct for {name}")
+            };
+            assert_eq!(fields.field_names().collect::<Vec<_>>(), expected_fields);
+            let delta_kernel::schema::DataType::Struct(nested) =
+                fields.field("s").unwrap().data_type()
+            else {
+                panic!("expected nested struct")
+            };
+            assert_eq!(nested.field_names().collect::<Vec<_>>(), vec!["a"]);
+        }
+        let scan = unsafe { ok_or_panic(scan_builder_build(builder, engine.shallow_copy())) };
+        unsafe {
+            free_scan(scan);
+            free_snapshot(snapshot);
+            free_engine(engine);
+        }
+    }
+
+    enum ColumnStatsInput {
+        Empty,
+        Missing,
+        NullColumns,
+        NullPath,
+        InvalidUtf8,
+    }
+
+    enum ColumnStatsExpected {
+        Fields(&'static [&'static str]),
+        SetterError(FFIKernelError),
+        BuildError(&'static str),
+    }
+
+    #[rstest::rstest]
+    #[case::requested_empty(false, ColumnStatsInput::Empty, ColumnStatsExpected::Fields(&[]))]
+    #[case::extra_empty(true, ColumnStatsInput::Empty, ColumnStatsExpected::Fields(&["id", "val"]))]
+    #[case::requested_missing(
+        false,
+        ColumnStatsInput::Missing,
+        ColumnStatsExpected::BuildError("DELTA_COLUMN_NOT_FOUND_IN_SCHEMA")
+    )]
+    #[case::extra_missing(true, ColumnStatsInput::Missing,
+        ColumnStatsExpected::Fields(&["id", "val"]))]
+    #[case::requested_null_columns(
+        false,
+        ColumnStatsInput::NullColumns,
+        ColumnStatsExpected::SetterError(FFIKernelError::GenericError)
+    )]
+    #[case::extra_null_columns(
+        true,
+        ColumnStatsInput::NullColumns,
+        ColumnStatsExpected::SetterError(FFIKernelError::GenericError)
+    )]
+    #[case::requested_null_path(
+        false,
+        ColumnStatsInput::NullPath,
+        ColumnStatsExpected::SetterError(FFIKernelError::GenericError)
+    )]
+    #[case::extra_null_path(
+        true,
+        ColumnStatsInput::NullPath,
+        ColumnStatsExpected::SetterError(FFIKernelError::GenericError)
+    )]
+    #[case::requested_invalid_utf8(
+        false,
+        ColumnStatsInput::InvalidUtf8,
+        ColumnStatsExpected::SetterError(FFIKernelError::Utf8Error)
+    )]
+    #[case::extra_invalid_utf8(
+        true,
+        ColumnStatsInput::InvalidUtf8,
+        ColumnStatsExpected::SetterError(FFIKernelError::Utf8Error)
+    )]
+    #[tokio::test]
+    async fn column_stats_inputs(
+        #[case] extra_indexed: bool,
+        #[case] input: ColumnStatsInput,
+        #[case] expected: ColumnStatsExpected,
+    ) {
+        // GIVEN: requested or extra statistics columns encoded as valid or malformed FFI arrays.
+        let (engine, snapshot) = setup_snapshot(test_utils::METADATA.to_string())
+            .await
+            .unwrap();
+        let invalid_utf8 = [0xffu8];
+        let missing_name = "missing";
+        let missing = [kernel_string_slice!(missing_name)];
+        let invalid_string = [crate::KernelStringSlice {
+            ptr: invalid_utf8.as_ptr().cast(),
+            len: 1,
+        }];
+        let path = match input {
+            ColumnStatsInput::NullPath => FfiSlice {
+                ptr: std::ptr::null(),
+                len: 1,
+            },
+            ColumnStatsInput::InvalidUtf8 => unsafe { FfiSlice::new_unsafe(&invalid_string) },
+            _ => unsafe { FfiSlice::new_unsafe(&missing) },
+        };
+        let columns = [FfiColumnName { path }];
+        let columns = match input {
+            ColumnStatsInput::Empty => FfiColumnNameArray {
+                ptr: std::ptr::null(),
+                len: 0,
+            },
+            ColumnStatsInput::NullColumns => FfiColumnNameArray {
+                ptr: std::ptr::null(),
+                len: 1,
+            },
+            _ => unsafe { FfiColumnNameArray::new_unsafe(&columns) },
+        };
+        let builder = unsafe { scan_builder(snapshot.shallow_copy()) };
+        let options = column_stats_options(extra_indexed, columns);
+        // WHEN: the scan builder receives those statistics options through FFI.
+        let result = unsafe { scan_builder_with_stats(builder, engine.shallow_copy(), &options) };
+        // THEN: malformed arrays fail at the setter. Valid input yields fields or a Delta build
+        // error.
+        match expected {
+            ColumnStatsExpected::SetterError(expected) => {
+                let ExternResult::Err(error) = result else {
+                    panic!("expected setter error")
+                };
+                assert_eq!(unsafe { recover_error(error) }.etype, expected);
+            }
+            expected => {
+                let builder = ok_or_panic(result);
+                let schemas = unsafe { builder.as_ref() }.stats_output_schemas();
+                match expected {
+                    ColumnStatsExpected::Fields(expected_fields) => {
+                        if expected_fields.is_empty() {
+                            assert!(schemas.unwrap().is_none());
+                        } else {
+                            let schemas = schemas.unwrap().unwrap();
+                            let delta_kernel::schema::DataType::Struct(fields) =
+                                schemas.logical.field("minValues").unwrap().data_type()
+                            else {
+                                panic!("expected struct")
+                            };
+                            assert_eq!(fields.field_names().collect::<Vec<_>>(), expected_fields);
+                        }
+                        let scan = unsafe {
+                            ok_or_panic(scan_builder_build(builder, engine.shallow_copy()))
+                        };
+                        unsafe { free_scan(scan) };
+                    }
+                    ColumnStatsExpected::BuildError(expected) => {
+                        assert!(schemas.is_err());
+                        let ExternResult::Err(error) =
+                            (unsafe { scan_builder_build(builder, engine.shallow_copy()) })
+                        else {
+                            panic!("expected build error")
+                        };
+                        assert_eq!(
+                            unsafe { recover_error(error) }.condition.as_deref(),
+                            Some(expected)
+                        );
+                    }
+                    ColumnStatsExpected::SetterError(_) => unreachable!(),
+                }
+            }
+        }
+        unsafe {
+            free_snapshot(snapshot);
+            free_engine(engine);
+        }
+    }
 }
 
 #[cfg(all(test, feature = "default-engine-base"))]
@@ -1092,13 +1982,18 @@ mod scan_metadata_arrow_tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
     use delta_kernel::arrow::array::ffi::from_ffi;
-    use delta_kernel::arrow::array::{RecordBatch, StructArray};
-    use test_utils::{actions_to_string, TestAction};
+    use delta_kernel::arrow::array::{
+        Array, Int32Array, Int64Array, RecordBatch, StringArray, StructArray,
+    };
+    use rstest::rstest;
+    use test_utils::{TestAction, actions_to_string};
 
     use super::{
-        free_scan, free_scan_metadata_arrow_result, free_scan_metadata_iter, get_transform_for_row,
-        scan_builder, scan_builder_build, scan_metadata_iter_init, scan_metadata_next_arrow_impl,
-        CTransforms, ScanMetadataArrowResult, SharedScan, SharedScanMetadataIterator,
+        CTransforms, FfiPartitionValuesOptions, FfiStatsOptions, ScanMetadataArrowResult,
+        SharedScan, SharedScanMetadataIterator, free_scan, free_scan_metadata_arrow_result,
+        free_scan_metadata_iter, get_transform_for_row, scan_builder, scan_builder_build,
+        scan_builder_with_partition_values, scan_builder_with_stats, scan_metadata_iter_init,
+        scan_metadata_next_arrow_impl,
     };
     use crate::engine_data::ArrowFFIData;
     use crate::ffi_test_utils::{ok_or_panic, setup_snapshot};
@@ -1134,12 +2029,22 @@ mod scan_metadata_arrow_tests {
             arrow_data,
             selection_vector,
             transforms,
-        } = *Box::from_raw(ptr);
+        } = *unsafe { Box::from_raw(ptr) };
         let ArrowFFIData { array, schema } = arrow_data;
-        let array_data = from_ffi(array, &schema).unwrap();
+        let array_data = unsafe { from_ffi(array, &schema) }.unwrap();
         let batch: RecordBatch = StructArray::from(array_data).into();
-        let sv = selection_vector.into_vec();
-        (batch, sv, Box::from_raw(transforms))
+        let sv = unsafe { selection_vector.into_vec() };
+        (batch, sv, unsafe { Box::from_raw(transforms) })
+    }
+
+    fn only_selected_row(selection_vector: &[bool]) -> usize {
+        let selected_rows = selection_vector
+            .iter()
+            .enumerate()
+            .filter_map(|(index, selected)| selected.then_some(index))
+            .collect::<Vec<_>>();
+        assert_eq!(selected_rows.len(), 1);
+        selected_rows[0]
     }
 
     #[tokio::test]
@@ -1194,10 +2099,185 @@ mod scan_metadata_arrow_tests {
         assert!(batch_schema.field_with_name("stats").is_ok());
         assert!(batch_schema.field_with_name("deletionVector").is_ok());
         assert!(batch_schema.field_with_name("fileConstantValues").is_ok());
+        assert!(batch_schema.field_with_name("stats_parsed").is_err());
+        assert!(
+            batch_schema
+                .field_with_name("partitionValues_parsed")
+                .is_err()
+        );
 
         // Selection vector length matches batch rows; exactly 1 row selected (the add file)
         assert_eq!(sv.len(), batch.num_rows());
         assert_eq!(sv.iter().filter(|&&v| v).count(), 1);
+
+        unsafe {
+            free_scan_metadata_iter(iter);
+            free_scan(scan);
+            free_snapshot(snapshot);
+            free_engine(engine);
+        }
+    }
+
+    #[rstest]
+    #[case::json_only(FfiStatsOptions::JsonOnly, false, true)]
+    #[case::all_struct(FfiStatsOptions::AllStruct, true, true)]
+    #[case::all(FfiStatsOptions::All, true, true)]
+    #[case::none(FfiStatsOptions::None, false, false)]
+    #[tokio::test]
+    async fn stats_options_control_arrow_metadata(
+        #[case] options: FfiStatsOptions,
+        #[case] expect_parsed: bool,
+        #[case] expect_json: bool,
+    ) {
+        let (engine, snapshot) = setup_snapshot(actions_to_string(vec![
+            TestAction::Metadata,
+            TestAction::Add("file1.parquet".into()),
+        ]))
+        .await
+        .unwrap();
+        let builder = unsafe { scan_builder(snapshot.shallow_copy()) };
+        let builder = unsafe {
+            ok_or_panic(scan_builder_with_stats(
+                builder,
+                engine.shallow_copy(),
+                &options,
+            ))
+        };
+        let scan = unsafe { ok_or_panic(scan_builder_build(builder, engine.shallow_copy())) };
+        let iter = unsafe {
+            ok_or_panic(scan_metadata_iter_init(
+                engine.shallow_copy(),
+                scan.shallow_copy(),
+            ))
+        };
+
+        let ptr = scan_metadata_next_arrow_impl(unsafe { iter.as_ref() }).unwrap();
+        assert!(!ptr.is_null());
+        let (batch, selection_vector, _transforms) = unsafe { import_arrow_result(ptr) };
+        let row = only_selected_row(&selection_vector);
+
+        // Verify schema columns match SCAN_ROW_SCHEMA.
+        let schema = batch.schema();
+        assert!(schema.field_with_name("stats").is_ok());
+        assert_eq!(
+            schema.field_with_name("stats_parsed").is_ok(),
+            expect_parsed
+        );
+
+        // Verify stats JSON is present if requested.
+        let stats_json = batch
+            .column_by_name("stats")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        assert_eq!(!stats_json.is_null(row), expect_json);
+
+        // Verify stats_parsed is present if requested.
+        let stats = batch.column_by_name("stats_parsed");
+        assert_eq!(stats.is_some(), expect_parsed);
+        if let Some(stats) = stats {
+            let stats = stats.as_any().downcast_ref::<StructArray>().unwrap();
+            assert!(!stats.is_null(row));
+
+            let num_records = stats
+                .column_by_name("numRecords")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            let min_values = stats
+                .column_by_name("minValues")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<StructArray>()
+                .unwrap();
+            let max_values = stats
+                .column_by_name("maxValues")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<StructArray>()
+                .unwrap();
+            let min_id = min_values
+                .column_by_name("id")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .unwrap();
+            let max_id = max_values
+                .column_by_name("id")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .unwrap();
+
+            assert_eq!(num_records.value(row), 2);
+            assert_eq!(min_id.value(row), 1);
+            assert_eq!(max_id.value(row), 3);
+        }
+
+        unsafe {
+            free_scan_metadata_iter(iter);
+            free_scan(scan);
+            free_snapshot(snapshot);
+            free_engine(engine);
+        }
+    }
+
+    #[rstest]
+    #[case::string_map_only(FfiPartitionValuesOptions::StringMapOnly, false)]
+    #[case::with_struct(FfiPartitionValuesOptions::WithStruct, true)]
+    #[tokio::test]
+    async fn partition_values_options_control_arrow_metadata(
+        #[case] options: FfiPartitionValuesOptions,
+        #[case] expect_parsed: bool,
+    ) {
+        let actions = format!(
+            "{}\n{}",
+            test_utils::METADATA_WITH_PARTITION_COLS,
+            r#"{"add":{"path":"val=a/file1.parquet","partitionValues":{"val":"a"},"size":262,"modificationTime":1587968586000,"dataChange":true}}"#
+        );
+        let (engine, snapshot) = setup_snapshot(actions).await.unwrap();
+        let builder = unsafe { scan_builder(snapshot.shallow_copy()) };
+        let builder = unsafe { scan_builder_with_partition_values(builder, options) };
+        let scan = unsafe { ok_or_panic(scan_builder_build(builder, engine.shallow_copy())) };
+        let iter = unsafe {
+            ok_or_panic(scan_metadata_iter_init(
+                engine.shallow_copy(),
+                scan.shallow_copy(),
+            ))
+        };
+
+        let ptr = scan_metadata_next_arrow_impl(unsafe { iter.as_ref() }).unwrap();
+        assert!(!ptr.is_null());
+        let (batch, selection_vector, _transforms) = unsafe { import_arrow_result(ptr) };
+        let row = only_selected_row(&selection_vector);
+
+        // Verify schema columns match SCAN_ROW_SCHEMA.
+        let schema = batch.schema();
+        assert!(schema.field_with_name("fileConstantValues").is_ok());
+        assert_eq!(
+            schema.field_with_name("partitionValues_parsed").is_ok(),
+            expect_parsed
+        );
+
+        // Verify partitionValues_parsed is present if requested.
+        let partition_values = batch.column_by_name("partitionValues_parsed");
+        assert_eq!(partition_values.is_some(), expect_parsed);
+        if let Some(partition_values) = partition_values {
+            let partition_values = partition_values
+                .as_any()
+                .downcast_ref::<StructArray>()
+                .unwrap();
+            assert!(!partition_values.is_null(row));
+            let val = partition_values
+                .column_by_name("val")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            assert_eq!(val.value(row), "a");
+        }
 
         unsafe {
             free_scan_metadata_iter(iter);
@@ -1342,8 +2422,186 @@ mod scan_metadata_arrow_tests {
 mod tests {
     use std::collections::HashMap;
     use std::ptr::NonNull;
+    use std::sync::Arc;
 
-    use crate::{KernelStringSlice, NullableCvoid, TryFromStringSlice};
+    use delta_kernel::actions::deletion_vector::{
+        DeletionVectorDescriptor, DeletionVectorStorageType,
+    };
+    use delta_kernel::object_store::local::LocalFileSystem;
+    use delta_kernel::scan::state::DvInfo;
+    use delta_kernel::schema::{MetadataKey, MetadataValue};
+    use rstest::rstest;
+    use test_utils::delta_kernel_default_engine::DefaultEngineBuilder;
+
+    use super::{cardinality_from_dv, row_indexes_from_dv, selection_vector_from_dv};
+    use crate::error::allocation::{DeltaErrorInfo, KernelErrorInfo};
+    use crate::error::{ErrorAllocators, ExternResult, FFIKernelError};
+    use crate::ffi_test_utils::{
+        TEST_ERROR_ALLOCATORS, assert_extern_result_error_contains, ok_or_panic,
+    };
+    use crate::{
+        KernelStringSlice, NullableCvoid, OptionalValue, TryFromStringSlice, engine_to_handle,
+        free_engine, kernel_string_slice,
+    };
+
+    struct CapturedDelta {
+        condition: String,
+        sql_state: Option<String>,
+        parameters: Vec<(String, String)>,
+    }
+
+    unsafe extern "C" fn capture_scan_delta(
+        _: *mut std::ffi::c_void,
+        info: *const DeltaErrorInfo,
+    ) -> *mut std::ffi::c_void {
+        let info = unsafe { &*info };
+        let captured = CapturedDelta {
+            condition: unsafe { info.condition.try_to_string().unwrap() },
+            sql_state: match &info.sql_state {
+                OptionalValue::Some(value) => Some(unsafe { value.try_to_string().unwrap() }),
+                OptionalValue::None => None,
+            },
+            parameters: unsafe { info.parameters.try_as_slice().unwrap() }
+                .iter()
+                .map(|entry| unsafe {
+                    (
+                        entry.key.try_to_string().unwrap(),
+                        entry.value.try_to_string().unwrap(),
+                    )
+                })
+                .collect(),
+        };
+        Box::into_raw(Box::new(captured)).cast()
+    }
+
+    unsafe extern "C" fn capture_scan_kernel(
+        _: *mut std::ffi::c_void,
+        _: *const KernelErrorInfo,
+    ) -> *mut std::ffi::c_void {
+        Box::into_raw(Box::new(CapturedDelta {
+            condition: "KERNEL".into(),
+            sql_state: None,
+            parameters: vec![],
+        }))
+        .cast()
+    }
+
+    #[rstest]
+    #[case::size("DELTA_DELETION_VECTOR_SIZE_MISMATCH", 0)]
+    #[case::checksum("DELTA_DELETION_VECTOR_CHECKSUM_MISMATCH", 1)]
+    fn dv_delta_errors_reach_ffi(
+        #[case] condition: &str,
+        #[case] failure: u8,
+        #[values(false, true)] row_indexes: bool,
+    ) {
+        // GIVEN: a DV with corrupted size or checksum and callbacks that capture its FFI error
+        // metadata.
+        let directory = tempfile::tempdir().unwrap();
+        let root = url::Url::from_directory_path(directory.path()).unwrap();
+        let descriptor = DeletionVectorDescriptor {
+            storage_type: DeletionVectorStorageType::PersistedRelative,
+            path_or_inline_dv: "vBn[lx{q8@P<9BNH/isA".into(),
+            offset: Some(1),
+            size_in_bytes: 36,
+            cardinality: 2,
+        };
+        let path = descriptor.absolute_path(&root).unwrap().unwrap();
+        let mut bytes = std::fs::read(
+            "../kernel/tests/data/table-with-dv-small/deletion_vector_61d16c75-6994-46b7-a15b-8b538852e50e.bin"
+        ).unwrap();
+        if failure == 0 {
+            bytes[1..5].copy_from_slice(&99_u32.to_be_bytes());
+        } else {
+            bytes[41] ^= 1;
+        }
+        std::fs::write(path.to_file_path().unwrap(), bytes).unwrap();
+        let allocators = ErrorAllocators {
+            allocate_delta_error: capture_scan_delta,
+            allocate_kernel_error: capture_scan_kernel,
+            ..TEST_ERROR_ALLOCATORS
+        };
+        let engine = engine_to_handle(
+            Arc::new(DefaultEngineBuilder::new(Arc::new(LocalFileSystem::new())).build()),
+            allocators,
+        );
+        let info = DvInfo::from(descriptor);
+        let root_string = root.as_str();
+        // WHEN: the connector requests row indexes or a selection vector through FFI.
+        let error = if row_indexes {
+            match unsafe {
+                row_indexes_from_dv(
+                    &info,
+                    engine.shallow_copy(),
+                    kernel_string_slice!(root_string),
+                )
+            } {
+                ExternResult::Err(error) => error,
+                _ => panic!("expected row-index failure"),
+            }
+        } else {
+            match unsafe {
+                selection_vector_from_dv(
+                    &info,
+                    engine.shallow_copy(),
+                    kernel_string_slice!(root_string),
+                )
+            } {
+                ExternResult::Err(error) => error,
+                _ => panic!("expected selection failure"),
+            }
+        };
+        // THEN: the Delta callback receives the expected condition, SQLSTATE, and parameters.
+        let error = unsafe { Box::from_raw(error.cast::<CapturedDelta>()) };
+        assert_eq!(error.condition, condition);
+        assert_eq!(
+            error.sql_state.as_deref(),
+            Some(if failure == 2 { "42K03" } else { "XXKDS" })
+        );
+        assert_eq!(
+            error.parameters,
+            if failure == 2 {
+                vec![("path".into(), path.to_string())]
+            } else {
+                vec![]
+            }
+        );
+        unsafe { free_engine(engine) };
+    }
+
+    #[rstest]
+    #[case::absent(None, Ok(None))]
+    #[case::empty(Some(0), Ok(Some(0)))]
+    #[case::present(Some(2), Ok(Some(2)))]
+    #[case::maximum(Some(i64::MAX), Ok(Some(i64::MAX as u64)))]
+    #[case::negative(Some(-1), Err("cardinality must be non-negative"))]
+    #[case::minimum(Some(i64::MIN), Err("cardinality must be non-negative"))]
+    fn test_cardinality_from_dv(
+        #[case] cardinality: Option<i64>,
+        #[case] expected: Result<Option<u64>, &str>,
+    ) {
+        let dv_info: DvInfo = cardinality
+            .map(|cardinality| {
+                DeletionVectorDescriptor {
+                    storage_type: DeletionVectorStorageType::Inline,
+                    path_or_inline_dv: String::new(),
+                    offset: None,
+                    size_in_bytes: 0,
+                    cardinality,
+                }
+                .into()
+            })
+            .unwrap_or_default();
+
+        let result = unsafe { cardinality_from_dv(&dv_info, &TEST_ERROR_ALLOCATORS) };
+        match expected {
+            Ok(expected) => assert_eq!(ok_or_panic(result), OptionalValue::from(expected)),
+            Err(message) => assert_extern_result_error_contains(
+                result,
+                FFIKernelError::DeletionVectorError,
+                message,
+            ),
+        }
+    }
 
     extern "C" fn visit_entry(
         engine_context: NullableCvoid,
@@ -1375,5 +2633,208 @@ mod tests {
         }
         let final_map: HashMap<String, String> = *unsafe { Box::from_raw(map_ptr) };
         assert_eq!(test_map, final_map);
+    }
+
+    #[cfg(feature = "declarative-plans")]
+    mod declarative_metadata_plan {
+        use std::ffi::c_void;
+
+        use delta_kernel::plans::proto::operation as proto_op;
+        use prost::Message as _;
+        use test_utils::{TestAction, actions_to_string};
+
+        use super::super::{
+            EnginePredicate, free_scan, scan_builder, scan_builder_build,
+            scan_builder_with_predicate, scan_declarative_metadata_plan,
+        };
+        use crate::error::EngineExecResult;
+        use crate::expressions::kernel_visitor::{
+            KernelExpressionVisitorState, visit_expression_literal_bool,
+        };
+        use crate::ffi_test_utils::{TEST_ERROR_ALLOCATORS, ok_or_panic, setup_snapshot};
+        use crate::handle::Handle;
+        use crate::plans::result::CPlanResult;
+        use crate::plans::{FfiPlanExecutorCapabilities, get_plan_based_engine, get_plan_executor};
+        use crate::{
+            KernelBytesSlice, NullableCvoid, OptionalValue, SharedExternEngine, free_engine,
+            free_snapshot,
+        };
+
+        extern "C" fn visit_false(
+            _predicate: *mut c_void,
+            state: &mut KernelExpressionVisitorState,
+        ) -> usize {
+            visit_expression_literal_bool(state, false)
+        }
+
+        extern "C" fn unreachable_executor(
+            _context: NullableCvoid,
+            _plan_proto: KernelBytesSlice,
+            _out: *mut EngineExecResult<CPlanResult>,
+        ) {
+            unreachable!("plan executor does not run: these tables have no checkpoint");
+        }
+
+        /// Wrap a fallback engine in a `PlanBasedEngine` so it exposes a `PlanExecutor`.
+        unsafe fn plan_based_engine(
+            fallback: &Handle<SharedExternEngine>,
+        ) -> Handle<SharedExternEngine> {
+            let executor = unsafe {
+                get_plan_executor(
+                    None,
+                    unreachable_executor,
+                    FfiPlanExecutorCapabilities::Full,
+                )
+            };
+            unsafe {
+                get_plan_based_engine(
+                    executor,
+                    OptionalValue::Some(fallback.shallow_copy()),
+                    &TEST_ERROR_ALLOCATORS,
+                )
+            }
+        }
+
+        #[tokio::test]
+        async fn returns_query_plan_bytes() {
+            let (engine, snapshot) = setup_snapshot(actions_to_string(vec![
+                TestAction::Metadata,
+                TestAction::Add("part-1.parquet".to_string()),
+            ]))
+            .await
+            .unwrap();
+
+            let builder = unsafe { scan_builder(snapshot.shallow_copy()) };
+            let scan = unsafe { ok_or_panic(scan_builder_build(builder, engine.shallow_copy())) };
+            let plan_engine = unsafe { plan_based_engine(&engine) };
+
+            let bytes = match ok_or_panic(unsafe {
+                scan_declarative_metadata_plan(scan.shallow_copy(), plan_engine.shallow_copy())
+            }) {
+                OptionalValue::Some(bytes) => unsafe { bytes.into_vec() },
+                OptionalValue::None => panic!("expected a plan for a scan with no static skip"),
+            };
+
+            let op = proto_op::Operation::decode(bytes.as_slice()).expect("decode succeeds");
+            assert!(
+                matches!(op.op, Some(proto_op::operation::Op::QueryPlan(_))),
+                "expected a QueryPlan operation",
+            );
+
+            unsafe { free_scan(scan) };
+            unsafe { free_snapshot(snapshot) };
+            unsafe { free_engine(plan_engine) };
+            unsafe { free_engine(engine) };
+        }
+
+        #[tokio::test]
+        async fn returns_none_when_statically_skipped() {
+            let (engine, snapshot) = setup_snapshot(actions_to_string(vec![
+                TestAction::Metadata,
+                TestAction::Add("part-1.parquet".to_string()),
+            ]))
+            .await
+            .unwrap();
+
+            let builder = unsafe { scan_builder(snapshot.shallow_copy()) };
+            let mut predicate = EnginePredicate {
+                predicate: std::ptr::null_mut(),
+                visitor: visit_false,
+            };
+            let builder = unsafe {
+                ok_or_panic(scan_builder_with_predicate(
+                    builder,
+                    engine.shallow_copy(),
+                    &mut predicate,
+                ))
+            };
+            let scan = unsafe { ok_or_panic(scan_builder_build(builder, engine.shallow_copy())) };
+            let plan_engine = unsafe { plan_based_engine(&engine) };
+
+            let result = unsafe {
+                scan_declarative_metadata_plan(scan.shallow_copy(), plan_engine.shallow_copy())
+            };
+            assert!(
+                matches!(ok_or_panic(result), OptionalValue::None),
+                "expected None for a statically-skipped scan",
+            );
+
+            unsafe { free_scan(scan) };
+            unsafe { free_snapshot(snapshot) };
+            unsafe { free_engine(plan_engine) };
+            unsafe { free_engine(engine) };
+        }
+    }
+
+    extern "C" fn visit_metadata_entry(
+        engine_context: NullableCvoid,
+        key: KernelStringSlice,
+        kind: super::CMetadataValueKind,
+        value: KernelStringSlice,
+    ) {
+        let map_ptr: *mut HashMap<String, (super::CMetadataValueKind, String)> =
+            engine_context.unwrap().as_ptr().cast();
+        let key = unsafe { String::try_from_slice(&key).unwrap() };
+        let value = unsafe { String::try_from_slice(&value).unwrap() };
+        unsafe {
+            (*map_ptr).insert(key, (kind, value));
+        }
+    }
+
+    #[test]
+    fn visit_metadata_map_maps_kind_and_renders_each_variant() {
+        use super::CMetadataValueKind::*;
+
+        // `Number` is i64-only, so a JSON number with a fractional part lands in `Other` -- cover
+        // both so the "parse as i64" contract for `MetadataNumber` stays honest.
+        let test_map: HashMap<MetadataKey, MetadataValue> = HashMap::from([
+            ("num".into(), MetadataValue::Number(-7)),
+            ("str".into(), MetadataValue::String("hi".into())),
+            ("bool".into(), MetadataValue::Boolean(true)),
+            (
+                "obj".into(),
+                MetadataValue::Other(serde_json::json!({"a": 1})),
+            ),
+            ("float".into(), MetadataValue::Other(serde_json::json!(1.5))),
+        ]);
+        let cmap: super::CMetadataMap = test_map.into();
+
+        let ctx: Box<HashMap<String, (super::CMetadataValueKind, String)>> = Box::default();
+        let ctx_ptr = Box::into_raw(ctx);
+        unsafe {
+            let ptr = NonNull::new_unchecked(ctx_ptr.cast());
+            super::visit_metadata_map(&cmap, Some(ptr), visit_metadata_entry);
+        }
+        let out = *unsafe { Box::from_raw(ctx_ptr) };
+
+        assert_eq!(out["num"], (MetadataNumber, "-7".to_string()));
+        assert_eq!(out["str"], (MetadataString, "hi".to_string()));
+        assert_eq!(out["bool"], (MetadataBoolean, "true".to_string()));
+        assert_eq!(out["obj"], (MetadataJson, "{\"a\":1}".to_string()));
+        assert_eq!(out["float"], (MetadataJson, "1.5".to_string()));
+    }
+
+    #[test]
+    fn visit_metadata_map_empty_never_invokes_callback() {
+        let cmap = super::CMetadataMap::default();
+        let ctx: Box<HashMap<String, (super::CMetadataValueKind, String)>> = Box::default();
+        let ctx_ptr = Box::into_raw(ctx);
+        unsafe {
+            let ptr = NonNull::new_unchecked(ctx_ptr.cast());
+            super::visit_metadata_map(&cmap, Some(ptr), visit_metadata_entry);
+        }
+        let out = *unsafe { Box::from_raw(ctx_ptr) };
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn metadata_value_kind_discriminants_are_stable() {
+        // These integers are the FFI ABI contract -- C consumers switch on them. Reordering the
+        // enum silently renumbers, so pin them here.
+        use super::CMetadataValueKind::*;
+        assert_eq!(MetadataNumber as i32, 0);
+        assert_eq!(MetadataString as i32, 1);
+        assert_eq!(MetadataBoolean as i32, 2);
+        assert_eq!(MetadataJson as i32, 3);
     }
 }

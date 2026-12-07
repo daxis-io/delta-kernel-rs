@@ -1,45 +1,59 @@
 //! Expression handling based on arrow-rs compute kernels.
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::fmt::Display;
 use std::sync::Arc;
 
+use chrono::Utc;
 use itertools::Itertools;
 use tracing::warn;
 
+use super::timestamp_timezone::TimestampTimezone;
 use crate::arrow::array::types::*;
 use crate::arrow::array::{
-    self as arrow_array, make_array, new_null_array, Array, ArrayBuilder, ArrayData, ArrayRef,
-    AsArray, BooleanArray, Datum, MapArray, MutableArrayData, NullBufferBuilder, RecordBatch,
-    StringArray, StructArray,
+    self as arrow_array, Array, ArrayBuilder, ArrayData, ArrayRef, AsArray, BooleanArray, Datum,
+    LargeStringBuilder, ListArray, MapArray, MutableArrayData, NullBufferBuilder, RecordBatch,
+    StringArray, StringArrayType, StringViewBuilder, StructArray, UInt32Array, make_array,
+    new_null_array,
 };
 use crate::arrow::buffer::{NullBuffer, OffsetBuffer};
+use crate::arrow::compute::kernels::cast_utils::{Parser, string_to_datetime};
 use crate::arrow::compute::kernels::cmp::{distinct, eq, gt, gt_eq, lt, lt_eq, neq, not_distinct};
 use crate::arrow::compute::kernels::comparison::in_list_utf8;
+use crate::arrow::compute::kernels::interleave::interleave;
+use crate::arrow::compute::kernels::length::length;
 use crate::arrow::compute::kernels::numeric::{add, div, mul, sub};
-use crate::arrow::compute::{and_kleene, cast, is_not_null, is_null, not, or_kleene};
+use crate::arrow::compute::{
+    CastOptions, and_kleene, can_cast_types, cast, cast_with_options, filter_record_batch,
+    is_not_null, is_null, not, or_kleene, take,
+};
 use crate::arrow::datatypes::{
     DataType as ArrowDataType, Field as ArrowField, Fields as ArrowFields, IntervalUnit,
     Schema as ArrowSchema, TimeUnit,
 };
 use crate::arrow::error::ArrowError;
-use crate::arrow::json::writer::{make_encoder, EncoderOptions};
 use crate::arrow::json::StructMode;
-use crate::engine::arrow_conversion::{TryFromKernel, TryIntoArrow};
+use crate::arrow::json::writer::{EncoderOptions, make_encoder};
+use crate::delta_kernel_derive::internal_api;
+use crate::engine::arrow_conversion::{LIST_ARRAY_ROOT, TryFromKernel, TryIntoArrow};
 use crate::engine::arrow_expression::opaque::{
     ArrowOpaqueExpressionOpAdaptor, ArrowOpaquePredicateOpAdaptor,
 };
-use crate::engine::arrow_utils::{parse_json_impl, prim_array_cmp};
-use crate::engine::ensure_data_types::{ensure_data_types, ValidationMode};
-use crate::error::{DeltaResult, Error};
+use crate::engine::arrow_utils::{list_type_with_element, parse_json_to_struct, prim_array_cmp};
+use crate::engine::ensure_data_types::{ValidationMode, ensure_data_types};
+use crate::error::{KernelError, KernelResult};
 use crate::expressions::{
-    BinaryExpression, BinaryExpressionOp, BinaryPredicate, BinaryPredicateOp, Expression,
-    ExpressionRef, JunctionPredicate, JunctionPredicateOp, OpaqueExpression, OpaquePredicate,
-    Predicate, Scalar, Transform, UnaryExpression, UnaryExpressionOp, UnaryPredicate,
-    UnaryPredicateOp, VariadicExpression, VariadicExpressionOp,
+    BinaryExpression, BinaryExpressionOp, BinaryPredicate, BinaryPredicateOp, CaseWhenExpression,
+    CastExpression, CastMode, Expression, ExpressionRef, ExpressionStructPatch, JunctionPredicate,
+    JunctionPredicateOp, MumblingBitmapContainsPredicate, OpaqueExpression, OpaquePredicate,
+    Predicate, Scalar, UnaryExpression, UnaryExpressionOp, UnaryPredicate, UnaryPredicateOp,
+    VariadicExpression, VariadicExpressionOp,
 };
 use crate::schema::{DataType, PrimitiveType, StructField, StructType};
+use crate::uri_reference::{scheme_len, uri_encode_location};
 
-pub(super) trait ProvidesColumnByName {
+#[internal_api]
+pub(crate) trait ProvidesColumnByName {
     fn schema_fields(&self) -> &ArrowFields;
     fn column_by_name(&self, name: &str) -> Option<&ArrayRef>;
 }
@@ -77,22 +91,32 @@ impl ProvidesColumnByName for StructArray {
 // }
 // ```
 // The path ["b", "d", "f"] would retrieve the int64 column while ["a", "b"] would produce an error.
-pub(super) fn extract_column(
-    mut parent: &dyn ProvidesColumnByName,
+#[internal_api]
+pub(crate) fn extract_column(
+    parent: &dyn ProvidesColumnByName,
     col: &[impl AsRef<str>],
-) -> DeltaResult<ArrayRef> {
+) -> KernelResult<ArrayRef> {
+    Ok(extract_column_ref(parent, col)?.clone())
+}
+
+/// Like [`extract_column`], but returns a borrowed [`ArrayRef`] reference.
+#[internal_api]
+pub(crate) fn extract_column_ref<'a>(
+    mut parent: &'a dyn ProvidesColumnByName,
+    col: &[impl AsRef<str>],
+) -> KernelResult<&'a ArrayRef> {
     let mut field_names = col.iter();
-    let Some(field_name) = field_names.next() else {
-        return Err(ArrowError::SchemaError("Empty column path".to_string()))?;
+    let mut field_name = match field_names.next() {
+        Some(name) => name.as_ref(),
+        None => return Err(ArrowError::SchemaError("Empty column path".to_string()))?,
     };
-    let mut field_name = field_name.as_ref();
     loop {
         let child = parent
             .column_by_name(field_name)
             .ok_or_else(|| ArrowError::SchemaError(format!("No such field: {field_name}")))?;
         field_name = match field_names.next() {
             Some(name) => name.as_ref(),
-            None => return Ok(child.clone()),
+            None => return Ok(child),
         };
         parent = child
             .as_any()
@@ -107,9 +131,9 @@ fn evaluate_struct_expression(
     batch: &RecordBatch,
     output_schema: &StructType,
     nullability_predicate: Option<&ExpressionRef>,
-) -> DeltaResult<ArrayRef> {
+) -> KernelResult<ArrayRef> {
     if fields.len() != output_schema.num_fields() {
-        return Err(Error::generic(format!(
+        return Err(KernelError::generic(format!(
             "Struct expression field count mismatch: {} fields in expression but {} in schema",
             fields.len(),
             output_schema.num_fields()
@@ -138,7 +162,9 @@ fn evaluate_struct_expression(
         let bool_array = predicate_array
             .as_any()
             .downcast_ref::<BooleanArray>()
-            .ok_or_else(|| Error::generic("Nullability predicate must evaluate to boolean"))?;
+            .ok_or_else(|| {
+                KernelError::generic("Nullability predicate must evaluate to boolean")
+            })?;
         let values = bool_array.values();
         let combined = match bool_array.nulls() {
             Some(nulls) => values & nulls.inner(),
@@ -148,17 +174,23 @@ fn evaluate_struct_expression(
     } else {
         None
     };
-    let data = StructArray::try_new(output_fields.into(), output_cols, null_buffer)?;
+    // Empty structs have no child arrays from which Arrow can infer the batch length.
+    let data = StructArray::try_new_with_length(
+        output_fields.into(),
+        output_cols,
+        null_buffer,
+        batch.num_rows(),
+    )?;
     Ok(Arc::new(data))
 }
 
-/// Evaluates a transform expression by building expressions in input schema order
-fn evaluate_transform_expression(
-    transform: &Transform,
+/// Evaluates a struct patch expression by building expressions in input schema order.
+fn evaluate_struct_patch_expression(
+    patch: &ExpressionStructPatch,
     batch: &RecordBatch,
     output_schema: &StructType,
-) -> DeltaResult<ArrayRef> {
-    let mut used_field_transforms = 0;
+) -> KernelResult<ArrayRef> {
+    let mut used_field_patches = 0;
 
     // Collect output columns directly to avoid creating intermediate Expr::Column instances.
     let mut output_cols = Vec::with_capacity(output_schema.num_fields());
@@ -169,32 +201,25 @@ fn evaluate_transform_expression(
         output_schema_iter
             .next()
             .map(|field| field.data_type())
-            .ok_or_else(|| Error::generic("Too few fields in output schema"))
+            .ok_or_else(|| KernelError::generic("Too few fields in output schema"))
     };
 
     // Handle prepends (insertions before any field)
-    for expr in &transform.prepended_fields {
+    for expr in &patch.prepended_fields {
         output_cols.push(evaluate_expression(expr, batch, Some(next_output_type()?))?);
     }
 
     // Extract the input path, if any
-    let source_array = transform
+    let source_array = patch
         .input_path()
         .map(|path| extract_column(batch, path))
         .transpose()?;
-
-    // For nested transforms, get the source struct's null bitmap to preserve null rows
-    let source_null_buffer = source_array.as_ref().and_then(|arr| {
-        arr.as_any()
-            .downcast_ref::<StructArray>()
-            .and_then(|s| s.nulls().cloned())
-    });
 
     let source_data: &dyn ProvidesColumnByName = match source_array {
         Some(ref array) => array
             .as_any()
             .downcast_ref::<StructArray>()
-            .ok_or_else(|| Error::generic("Input path must point to a struct"))?,
+            .ok_or_else(|| KernelError::generic("Input path must point to a struct"))?,
         None => batch,
     };
 
@@ -202,40 +227,44 @@ fn evaluate_transform_expression(
     for input_field in source_data.schema_fields() {
         let field_name: &str = input_field.name();
 
-        // Any field that isn't replaced passes through unchanged
-        let field_transform = transform.field_transforms.get(field_name);
-        if !field_transform.is_some_and(|t| t.is_replace) {
+        let field_patch = patch.field_patches.get(field_name);
+        if field_patch.is_none_or(|patch| patch.keep_input) {
             output_cols.push(extract_column(source_data, &[field_name])?);
             let _ = next_output_type()?; // consume and discard the output schema field
         }
 
-        // Process any insertions that come after this field
-        if let Some(field_transform) = field_transform {
-            for expr in &field_transform.exprs {
+        // Process any insertions that come at or after this field's output position.
+        if let Some(field_patch) = field_patch {
+            for expr in &field_patch.insertions {
                 output_cols.push(evaluate_expression(expr, batch, Some(next_output_type()?))?);
             }
-            used_field_transforms += 1;
+            used_field_patches += 1;
         }
     }
 
-    // Verify that all non-optional field transforms were used
-    let required_count = transform
-        .field_transforms
+    // Verify that all non-optional field patches were used
+    let required_count = patch
+        .field_patches
         .values()
         .filter(|ft| !ft.optional)
         .count();
-    if used_field_transforms < required_count {
-        return Err(Error::generic(
-            "Some non-optional field transforms reference invalid input field names",
+    if used_field_patches < required_count {
+        return Err(KernelError::generic(
+            "Some non-optional field patches reference invalid input field names",
         ));
+    }
+
+    // Handle appends (insertions after all input fields and field-specific insertions)
+    for expr in &patch.appended_fields {
+        output_cols.push(evaluate_expression(expr, batch, Some(next_output_type()?))?);
     }
 
     // Verify we consumed all output schema fields
     if output_schema_iter.next().is_some() {
-        return Err(Error::generic("Too many fields in output schema"));
+        return Err(KernelError::generic("Too many fields in output schema"));
     }
 
-    // Build the final struct, preserving null bitmap for nested transforms
+    // Build the final struct, preserving null bitmap for nested patches
     let output_fields: Vec<ArrowField> = output_cols
         .iter()
         .zip(output_schema.fields())
@@ -243,10 +272,18 @@ fn evaluate_transform_expression(
             ArrowField::new(
                 output_field.name(),
                 output_col.data_type().clone(),
-                output_col.is_nullable(),
+                output_field.nullable,
             )
         })
         .collect();
+
+    // For nested patches, get the source struct's null bitmap to preserve null rows
+    let source_null_buffer = source_array.as_ref().and_then(|arr| {
+        arr.as_any()
+            .downcast_ref::<StructArray>()
+            .and_then(|s| s.nulls().cloned())
+    });
+
     let data = StructArray::try_new(output_fields.into(), output_cols, source_null_buffer)?;
     Ok(Arc::new(data))
 }
@@ -256,7 +293,7 @@ pub fn evaluate_expression(
     expression: &Expression,
     batch: &RecordBatch,
     result_type: Option<&DataType>,
-) -> DeltaResult<ArrayRef> {
+) -> KernelResult<ArrayRef> {
     use BinaryExpressionOp::*;
     use Expression::*;
     use UnaryExpressionOp::*;
@@ -269,36 +306,58 @@ pub fn evaluate_expression(
         (Struct(fields, nullability), Some(DataType::Struct(output_schema))) => {
             evaluate_struct_expression(fields, batch, output_schema, nullability.as_ref())
         }
-        (Struct(..), dt) => Err(Error::Generic(format!(
+        (Struct(..), dt) => Err(KernelError::Generic(format!(
             "Struct expression expects a DataType::Struct result, but got {dt:?}"
         ))),
-        (Transform(transform), Some(DataType::Struct(output_schema))) => {
-            evaluate_transform_expression(transform, batch, output_schema)
+        (StructPatch(patch), Some(DataType::Struct(output_schema))) => {
+            evaluate_struct_patch_expression(patch, batch, output_schema)
         }
-        (Transform(_), _) => Err(Error::generic(
-            "Data type is required to evaluate transform expressions",
+        (StructPatch(_), _) => Err(KernelError::generic(
+            "Data type is required to evaluate struct patch expressions",
         )),
         (Predicate(pred), None | Some(&DataType::BOOLEAN)) => {
             let result = evaluate_predicate(pred, batch, false)?;
             Ok(Arc::new(result))
         }
-        (Predicate(_), Some(data_type)) => Err(Error::generic(format!(
+        (Predicate(_), Some(data_type)) => Err(KernelError::generic(format!(
             "Predicate evaluation produces boolean output, but caller expects {data_type:?}"
         ))),
-        (Unary(UnaryExpression { op: ToJson, expr }), result_type) => match result_type {
-            None | Some(&DataType::STRING) => {
-                let input = evaluate_expression(expr, batch, None)?;
-                Ok(to_json(&input)?)
+        (Unary(UnaryExpression { op, expr }), result_type) => {
+            let output_type = match op {
+                ToJson { .. } | UriEncodeFileLocation => DataType::STRING,
+                MapLen => DataType::INTEGER,
+            };
+            if let Some(expected) = result_type
+                && *expected != output_type
+            {
+                return Err(KernelError::invalid_expression(format!(
+                    "{op} operator produces {output_type}, but caller expects {expected}"
+                )));
             }
-            Some(data_type) => Err(Error::generic(format!(
-                "ToJson operator requires STRING output, but got {data_type:?}"
-            ))),
-        },
+            let input = evaluate_expression(expr, batch, None)?;
+            match op {
+                ToJson {
+                    full_precision_timestamps,
+                } => {
+                    let formats = if *full_precision_timestamps {
+                        STATS_TIMESTAMP_MICROS_FORMATS
+                    } else {
+                        STATS_TIMESTAMP_MILLIS_FORMATS
+                    };
+                    Ok(to_json_with_timestamp_formats(&input, formats)?)
+                }
+                UriEncodeFileLocation => map_changed_strings(&input, op, uri_encode_location),
+                MapLen => {
+                    as_map_array(&input, "MapLen")?;
+                    Ok(length(&input)?)
+                }
+            }
+        }
         (Binary(BinaryExpression { op, left, right }), _) => {
             let left_arr = evaluate_expression(left.as_ref(), batch, None)?;
             let right_arr = evaluate_expression(right.as_ref(), batch, None)?;
 
-            type Operation = fn(&dyn Datum, &dyn Datum) -> Result<ArrayRef, ArrowError>;
+            type Operation = fn(&dyn Datum, &dyn Datum) -> KernelResult<ArrayRef, ArrowError>;
             let eval: Operation = match op {
                 Plus => add,
                 Minus => sub,
@@ -331,54 +390,250 @@ pub fn evaluate_expression(
             // Coalesce accumulated arrays
             Ok(coalesce_arrays(&arrays, result_type)?)
         }
+        (Variadic(VariadicExpression { op: Array, exprs }), result_type) => {
+            evaluate_array_expression(exprs, batch, result_type)
+        }
         (Opaque(OpaqueExpression { op, exprs }), _) => {
             match op
                 .any_ref()
                 .downcast_ref::<ArrowOpaqueExpressionOpAdaptor>()
             {
                 Some(op) => op.eval_expr(exprs, batch, result_type),
-                None => Err(Error::unsupported(format!(
+                None => Err(KernelError::unsupported(format!(
                     "Unsupported opaque expression: {op:?}"
                 ))),
             }
         }
         (ParseJson(p), _) => {
-            // Evaluate the JSON string expression
             let json_arr = evaluate_expression(&p.json_expr, batch, Some(&DataType::STRING))?;
-            let json_strings =
-                json_arr
-                    .as_any()
-                    .downcast_ref::<StringArray>()
-                    .ok_or_else(|| {
-                        Error::generic("ParseJson input must evaluate to a STRING column")
-                    })?;
-
-            // Convert kernel schema to Arrow schema and parse
-            let arrow_schema = Arc::new(ArrowSchema::try_from_kernel(p.output_schema.as_ref())?);
-            match parse_json_impl(json_strings, arrow_schema.clone()) {
-                Ok(batch) => Ok(Arc::new(StructArray::from(batch)) as ArrayRef),
+            // Coarser backstop for genuinely malformed JSON (incomplete records, unmatched
+            // braces, etc.). Cell-level type-parse failures in failure-prone leaves
+            // (Timestamp/Date/Decimal) are handled inside `parse_json_to_struct` itself, which
+            // converts them to per-cell NULL rather than failing the batch.
+            match parse_json_to_struct(json_arr.as_ref(), p.output_schema.clone()) {
+                Ok(parsed) => Ok(Arc::new(parsed) as ArrayRef),
                 Err(e) => {
                     warn!(
                         "Failed to parse JSON stats as {}: {e}. Using null stats.",
                         p.output_schema,
                     );
+                    let arrow_schema = ArrowSchema::try_from_kernel(p.output_schema.as_ref())?;
                     Ok(new_null_array(
                         &ArrowDataType::Struct(arrow_schema.fields().clone()),
-                        json_strings.len(),
+                        json_arr.len(),
                     ))
                 }
             }
         }
         (MapToStruct(m), Some(DataType::Struct(output_schema))) => {
             let map_arr = evaluate_expression(&m.map_expr, batch, None)?;
-            let result = evaluate_map_to_struct(&map_arr, output_schema)?;
+            let timestamp_timezone = TimestampTimezone::try_from_options(&m.options)?;
+            let result = evaluate_map_to_struct(&map_arr, output_schema, timestamp_timezone)?;
             Ok(Arc::new(result) as ArrayRef)
         }
-        (MapToStruct(_), dt) => Err(Error::Generic(format!(
+        (MapToStruct(_), dt) => Err(KernelError::Generic(format!(
             "MapToStruct expression requires a DataType::Struct result type, but got {dt:?}"
         ))),
-        (Unknown(name), _) => Err(Error::unsupported(format!("Unknown expression: {name:?}"))),
+        (Cast(c), result_type) => {
+            let input = evaluate_expression(&c.expr, batch, None)?;
+            let output = evaluate_cast(c, &input)?;
+            validate_array_type(output, result_type)
+        }
+        (CaseWhen(case_when), result_type) => evaluate_case_when(case_when, batch, result_type),
+        (Unknown(name), _) => Err(KernelError::unsupported(format!(
+            "Unknown expression: {name:?}"
+        ))),
     }
+}
+
+/// Evaluate an `ARRAY(e0, e1, ..., eN-1)` constructor expression into an Arrow `ListArray`.
+///
+/// Each input expression produces one column of length M (rows in the batch); the output
+/// is an `Array<element_type>` column of length M where row i holds
+/// `[arr_0[i], ..., arr_{N-1}[i]]`. The element type is inferred from the inputs (which must
+/// all evaluate to the same Arrow element type); at least one input is required.
+///
+/// When provided, `result_type` must be a [`DataType::Array`]. Its element type is forwarded
+/// to the children as a schema hint (struct/nested-array elements need their schema to
+/// evaluate, the same way a bare struct expression does), and when it declares the element
+/// field non-nullable, no input may contain nulls. See [`VariadicExpressionOp::Array`] for
+/// the expression contract.
+fn evaluate_array_expression(
+    exprs: &[Expression],
+    batch: &RecordBatch,
+    result_type: Option<&DataType>,
+) -> KernelResult<ArrayRef> {
+    let num_rows = batch.num_rows();
+
+    let array_type = match result_type {
+        Some(DataType::Array(arr_ty)) => Some(arr_ty.as_ref()),
+        Some(other) => {
+            return Err(KernelError::generic(format!(
+                "Array expression requires a DataType::Array result type, but got {other:?}"
+            )));
+        }
+        None => None,
+    };
+    let element_kernel_type = array_type.map(|a| a.element_type());
+    let contains_null = array_type.is_none_or(|a| a.contains_null());
+
+    let element_arrays: Vec<ArrayRef> = exprs
+        .iter()
+        .map(|expr| evaluate_expression(expr, batch, element_kernel_type))
+        .try_collect()?;
+
+    let element_type = element_arrays
+        .first()
+        .ok_or_else(|| KernelError::generic("Array expression requires at least one element"))?
+        .data_type()
+        .clone();
+    // Single pass over the evaluated inputs: every input must evaluate to the shared element
+    // type, and (when the element field is declared non-nullable) must not contain nulls --
+    // otherwise the output's field metadata would lie about the values it holds.
+    for (i, arr) in element_arrays.iter().enumerate() {
+        if arr.data_type() != &element_type {
+            return Err(KernelError::generic(format!(
+                "Array expression inputs must share the same element type; input 0 evaluates \
+                 to {element_type:?} but input {i} evaluates to {:?}",
+                arr.data_type()
+            )));
+        }
+        if !contains_null && arr.null_count() > 0 {
+            return Err(KernelError::generic(format!(
+                "Array expression declares non-nullable elements (result_type contains_null \
+                 is false) but input {i} contains {} null value(s)",
+                arr.null_count()
+            )));
+        }
+    }
+
+    let n = element_arrays.len();
+    // Build the flat values buffer in row-major order: row r is [arr_0[r], ..., arr_{n-1}[r]].
+    // `MutableArrayData` is type-erased (works for any element type) and avoids the
+    // (num_rows * n)-sized indices buffer that `arrow_select::interleave` would require.
+    let array_data: Vec<ArrayData> = element_arrays.iter().map(|a| a.to_data()).collect();
+    let total_len = num_rows.checked_mul(n).ok_or_else(|| {
+        KernelError::generic(format!(
+            "Array expression length overflows usize: num_rows={num_rows} * inputs={n}"
+        ))
+    })?;
+    let mut mutable = MutableArrayData::new(array_data.iter().collect(), false, total_len);
+    for row in 0..num_rows {
+        for col in 0..n {
+            mutable.try_extend(col, row, row + 1)?;
+        }
+    }
+    let values = make_array(mutable.freeze());
+
+    // Every row's list has exactly `n` elements. `from_lengths` builds `[0, n, 2n, ..., M*n]`
+    // but panics on i32 overflow, so guard first (`LargeListArray` would be needed beyond
+    // i32::MAX). `total_len == num_rows * n` was overflow-checked as usize above.
+    i32::try_from(total_len).map_err(|_| {
+        KernelError::generic(format!(
+            "Array expression offsets overflow i32: num_rows={num_rows} * inputs={n}; \
+             LargeListArray would be required"
+        ))
+    })?;
+    let offsets = OffsetBuffer::<i32>::from_lengths(std::iter::repeat_n(n, num_rows));
+    let field = Arc::new(ArrowField::new(
+        LIST_ARRAY_ROOT,
+        element_type,
+        contains_null,
+    ));
+    let list = ListArray::try_new(field, offsets, values, None)?;
+    // Validate the assembled array's element type against the caller-declared result type,
+    // consistent with the other expression arms. (Element nullability is enforced above, since
+    // `validate_array_type` runs in TypesAndNames mode where nullability checks are a no-op.)
+    validate_array_type(Arc::new(list), result_type)
+}
+
+fn evaluate_case_when(
+    case_when: &CaseWhenExpression,
+    batch: &RecordBatch,
+    result_type: Option<&DataType>,
+) -> KernelResult<ArrayRef> {
+    let mut remaining_batch = batch.clone();
+    let mut remaining_rows: Vec<_> = (0..batch.num_rows()).collect();
+    // arrays holds each evaluated branch's results. For each original row, output_row_sources
+    // stores (array_index, row_index), identifying its value in arrays[array_index] at row_index.
+    // interleave uses this mapping to restore the original row order.
+    let mut arrays: Vec<ArrayRef> = Vec::new();
+    let mut output_row_sources = vec![(0, 0); batch.num_rows()];
+    let mut append_result =
+        |expr: &Expression, input: &RecordBatch, output_rows: &mut dyn Iterator<Item = usize>| {
+            let values = evaluate_expression(expr, input, result_type)?;
+            if values.len() != input.num_rows() && values.len() != 1 {
+                return Err(KernelError::internal_error(format!(
+                    "CASE WHEN result has {} rows, expected {} or 1",
+                    values.len(),
+                    input.num_rows(),
+                )));
+            }
+            let array_index = arrays.len();
+            let is_scalar = values.len() == 1;
+            arrays.push(values);
+            // Scalar results, like literal-only IN, use source row 0 for every output row.
+            for (row, original_row) in output_rows.enumerate() {
+                output_row_sources[original_row] = (array_index, if is_scalar { 0 } else { row });
+            }
+            Ok(())
+        };
+
+    for (condition, result) in &case_when.branches {
+        if remaining_rows.is_empty() {
+            break;
+        }
+        let condition = evaluate_predicate(condition, &remaining_batch, false)?;
+        if condition.true_count() == 0 {
+            continue;
+        }
+        // Literal-only IN predicates return one value for the whole batch. A singleton reaching
+        // this point is TRUE, so broadcast it to all remaining rows.
+        let selected = if condition.len() == 1 {
+            BooleanArray::from_iter(std::iter::repeat_n(Some(true), remaining_rows.len()))
+        } else {
+            BooleanArray::from_iter(condition.iter().map(|value| Some(value == Some(true))))
+        };
+        let selected_batch = filter_record_batch(&remaining_batch, &selected)?;
+        let mut selected_rows = remaining_rows
+            .iter()
+            .enumerate()
+            .filter_map(|(row, &original_row)| selected.value(row).then_some(original_row));
+        append_result(result, &selected_batch, &mut selected_rows)?;
+
+        // Later conditions and results see only rows not selected by an earlier WHEN.
+        // For example, remaining_rows = [2, 5, 8] and selected = [false, true, false]
+        // leaves [2, 8]: original row 5 was handled by this WHEN.
+        remaining_rows = remaining_rows
+            .into_iter()
+            .enumerate()
+            .filter_map(|(row, original_row)| (!selected.value(row)).then_some(original_row))
+            .collect();
+        if !remaining_rows.is_empty() {
+            remaining_batch = filter_record_batch(&remaining_batch, &not(&selected)?)?;
+        }
+    }
+
+    // Empty batches still evaluate ELSE to establish the result type.
+    if batch.num_rows() == 0 || !remaining_rows.is_empty() {
+        append_result(
+            &case_when.else_expr,
+            &remaining_batch,
+            &mut remaining_rows.iter().copied(),
+        )?;
+    }
+
+    if arrays.len() == 1 && arrays[0].len() == batch.num_rows() {
+        return validate_array_type(arrays.remove(0), result_type);
+    }
+    let data_type = arrays[0].data_type();
+    if arrays.iter().any(|values| values.data_type() != data_type) {
+        return Err(KernelError::generic(
+            "CASE WHEN branches must have the same type",
+        ));
+    }
+    let values = arrays.iter().map(|array| array.as_ref()).collect_vec();
+    validate_array_type(interleave(&values, &output_row_sources)?, result_type)
 }
 
 /// Direction for casting between Arrow view and non-view string/binary types.
@@ -386,6 +641,32 @@ pub fn evaluate_expression(
 enum ViewCast {
     ToView,
     ToNonView,
+}
+
+/// Casts `input` to `cast_expr.target`, following its [`CastMode`].
+fn evaluate_cast(cast_expr: &CastExpression, input: &ArrayRef) -> KernelResult<ArrayRef> {
+    let target = ArrowDataType::try_from_kernel(&cast_expr.target)?;
+    match cast_expr.options.mode() {
+        // Arrow errors (rather than nulls per-value) on a type pair it cannot cast; degrade
+        // that to an all-NULL column so an unsupported cast keeps the file.
+        CastMode::Safe if !can_cast_types(input.data_type(), &target) => {
+            Ok(new_null_array(&target, input.len()))
+        }
+        CastMode::Safe => Ok(cast(input, &target)?),
+        CastMode::Strict => {
+            let options = CastOptions {
+                safe: false,
+                ..Default::default()
+            };
+            cast_with_options(input, &target, &options).map_err(|err| {
+                KernelError::invalid_expression(format!(
+                    "Strict cast of {} to {} failed: {err}",
+                    input.data_type(),
+                    cast_expr.target
+                ))
+            })
+        }
+    }
 }
 
 /// Casts list element types between view and non-view string/binary variants.
@@ -404,7 +685,7 @@ fn cast_list_elements(
     vals: &Arc<dyn Array>,
     field: &Arc<ArrowField>,
     dir: ViewCast,
-) -> DeltaResult<Arc<dyn Array>> {
+) -> KernelResult<Arc<dyn Array>> {
     let to_type = match dir {
         ViewCast::ToView => match field.data_type() {
             ArrowDataType::Utf8 | ArrowDataType::LargeUtf8 => ArrowDataType::Utf8View,
@@ -428,22 +709,13 @@ fn cast_list_elements(
         },
     };
     let new_field = Arc::new(field.as_ref().clone().with_data_type(to_type));
-    let container = match (vals.data_type(), dir) {
-        (ArrowDataType::List(_), _) => ArrowDataType::List(new_field),
-        (ArrowDataType::LargeList(_), _) => ArrowDataType::LargeList(new_field),
-        (ArrowDataType::ListView(_), ViewCast::ToView) => ArrowDataType::ListView(new_field),
-        (ArrowDataType::ListView(_), ViewCast::ToNonView) => ArrowDataType::List(new_field),
-        (ArrowDataType::LargeListView(_), ViewCast::ToView) => {
-            ArrowDataType::LargeListView(new_field)
+    let container = list_type_with_element(vals.data_type(), new_field)?;
+    let container = match (container, dir) {
+        (ArrowDataType::ListView(field), ViewCast::ToNonView) => ArrowDataType::List(field),
+        (ArrowDataType::LargeListView(field), ViewCast::ToNonView) => {
+            ArrowDataType::LargeList(field)
         }
-        (ArrowDataType::LargeListView(_), ViewCast::ToNonView) => {
-            ArrowDataType::LargeList(new_field)
-        }
-        (dt, _) => {
-            return Err(Error::generic(format!(
-                "cast_list_elements: expected a list type, got {dt:?}"
-            )))
-        }
+        (container, _) => container,
     };
     Ok(cast(vals, &container)?)
 }
@@ -451,7 +723,7 @@ fn cast_list_elements(
 /// This function converts ArrowView types to their non-view type equivalents. This is used for
 /// [`evaluate_predicate`] conversion, currently does not support nested conversion. This only
 /// supports limited conversions (see code for exactly which).
-fn arrow_convert_to_non_view_type(vals: Arc<dyn Array>) -> DeltaResult<Arc<dyn Array>> {
+fn arrow_convert_to_non_view_type(vals: Arc<dyn Array>) -> KernelResult<Arc<dyn Array>> {
     match vals.data_type() {
         ArrowDataType::List(field) => cast_list_elements(&vals, field, ViewCast::ToNonView),
         ArrowDataType::LargeList(field) => cast_list_elements(&vals, field, ViewCast::ToNonView),
@@ -465,10 +737,111 @@ fn arrow_convert_to_non_view_type(vals: Arc<dyn Array>) -> DeltaResult<Arc<dyn A
     }
 }
 
-/// This function converts  Arrow types to their Arrow view type equivalents. This is used for
-/// [`evaluate_predicate`] conversion, currently does not support nested conversion. This only
-/// supports limited conversions (see code for exactly which).
-fn arrow_convert_to_view_type(vals: Arc<dyn Array>) -> DeltaResult<Arc<dyn Array>> {
+/// Returns, for each row, whether the row's map contains the row's key.
+///
+/// `map` and `key` are columns with the same number of rows. Row `i` of the result is true when
+/// map `i` has key `i`, false otherwise, and NULL when the map or the key is NULL. For example,
+/// maps `[{a: 1, b: 2}, {a: 1}, NULL]` with keys `["b", "z", "a"]` give `[true, false, NULL]`.
+fn map_has_key(map: &ArrayRef, key: &ArrayRef) -> KernelResult<BooleanArray> {
+    let map = as_map_array(map, "MapHasKey")?;
+    check_map_has_key_inputs(map, key)?;
+
+    // Give every map entry the key of its row, so one comparison covers all entries.
+    let offsets = map.value_offsets();
+    let first_entry = offsets[0] as usize;
+    let entries_in_row = |row: usize| (offsets[row + 1] - offsets[row]) as usize;
+    let row_of_each_entry: UInt32Array = (0..map.len())
+        .flat_map(|row| std::iter::repeat_n(row as u32, entries_in_row(row)))
+        .collect();
+    // View layouts share their bytes, so `take` repeats each key without copying it per entry.
+    let entry_keys =
+        arrow_convert_to_view_type(map.keys().slice(first_entry, row_of_each_entry.len()))?;
+    let key = arrow_convert_to_view_type(key.clone())?;
+    let key_for_each_entry = take(key.as_ref(), &row_of_each_entry, None)?;
+
+    // Compare all entries at once, then check each row for at least one match.
+    let entry_matches = eq(&entry_keys, &key_for_each_entry)?;
+    let has_key = (0..map.len()).map(|row| {
+        if map.is_null(row) || key.is_null(row) {
+            return None;
+        }
+        let row_start = offsets[row] as usize - first_entry;
+        let row_matches = entry_matches.slice(row_start, entries_in_row(row));
+        Some(row_matches.true_count() > 0)
+    });
+    Ok(has_key.collect())
+}
+
+/// Checks that `map_has_key` can compare `key` with the keys of `map`.
+///
+/// `key` must have one row per map row and the same type as the map keys. String and binary keys
+/// may use a different Arrow layout than the map keys, such as `Utf8` against `Utf8View`. Maps
+/// with nested key types are rejected.
+fn check_map_has_key_inputs(map: &MapArray, key: &ArrayRef) -> KernelResult<()> {
+    if key.len() != map.len() {
+        return Err(KernelError::invalid_expression(format!(
+            "MapHasKey requires one key per map row, but got {} keys for {} rows",
+            key.len(),
+            map.len()
+        )));
+    }
+    let map_key_type = map.keys().data_type();
+    if map_key_type.is_nested() {
+        return Err(KernelError::invalid_expression(format!(
+            "MapHasKey does not support nested map key type {map_key_type:?}"
+        )));
+    }
+    if key.data_type() != map_key_type && !is_layout_only_difference(key.data_type(), map_key_type)
+    {
+        return Err(KernelError::invalid_expression(format!(
+            "MapHasKey requires a key of the map key type {map_key_type:?}, but got {:?}",
+            key.data_type()
+        )));
+    }
+    Ok(())
+}
+
+/// When the operand types differ, converts string and binary operands, including list elements, to
+/// view layouts. Casting a non-view layout to a view layout is faster than the reverse.
+fn align_comparison_operands(
+    left: ArrayRef,
+    right: ArrayRef,
+) -> KernelResult<(ArrayRef, ArrayRef)> {
+    if left.data_type() == right.data_type() {
+        return Ok((left, right));
+    }
+    Ok((
+        arrow_convert_to_view_type(left)?,
+        arrow_convert_to_view_type(right)?,
+    ))
+}
+
+/// True when both types are string layouts or both are binary layouts. A cast between them keeps
+/// every value.
+fn is_layout_only_difference(a: &ArrowDataType, b: &ArrowDataType) -> bool {
+    use ArrowDataType::*;
+    matches!(
+        (a, b),
+        (Utf8 | LargeUtf8 | Utf8View, Utf8 | LargeUtf8 | Utf8View)
+            | (
+                Binary | LargeBinary | BinaryView,
+                Binary | LargeBinary | BinaryView
+            )
+    )
+}
+
+fn as_map_array<'a>(array: &'a ArrayRef, op: &str) -> KernelResult<&'a MapArray> {
+    array.as_map_opt().ok_or_else(|| {
+        KernelError::invalid_expression(format!(
+            "{op} requires a map input, but got {:?}",
+            array.data_type()
+        ))
+    })
+}
+
+/// Converts Arrow string/binary arrays and their list elements to view representations.
+/// Other nested types are preserved.
+fn arrow_convert_to_view_type(vals: Arc<dyn Array>) -> KernelResult<Arc<dyn Array>> {
     match vals.data_type() {
         ArrowDataType::List(field) => cast_list_elements(&vals, field, ViewCast::ToView),
         ArrowDataType::LargeList(field) => cast_list_elements(&vals, field, ViewCast::ToView),
@@ -489,7 +862,7 @@ pub fn evaluate_predicate(
     predicate: &Predicate,
     batch: &RecordBatch,
     inverted: bool,
-) -> DeltaResult<BooleanArray> {
+) -> KernelResult<BooleanArray> {
     use BinaryPredicateOp::*;
     use Predicate::*;
 
@@ -507,17 +880,19 @@ pub fn evaluate_predicate(
             let arr = evaluate_expression(expr, batch, Some(&DataType::BOOLEAN))?;
             match arr.as_any().downcast_ref::<BooleanArray>() {
                 Some(arr) => Ok(maybe_inverted(Cow::Borrowed(arr))?),
-                None => Err(Error::generic("expected boolean array")),
+                None => Err(KernelError::generic("expected boolean array")),
             }
         }
         Not(pred) => evaluate_predicate(pred, batch, !inverted),
         Unary(UnaryPredicate { op, expr }) => {
             let arr = evaluate_expression(expr.as_ref(), batch, None)?;
-            let eval_op_fn = match (op, inverted) {
-                (UnaryPredicateOp::IsNull, false) => is_null,
-                (UnaryPredicateOp::IsNull, true) => is_not_null,
-            };
-            Ok(eval_op_fn(&arr)?)
+            match (op, inverted) {
+                (UnaryPredicateOp::IsNull, false) => Ok(is_null(&arr)?),
+                (UnaryPredicateOp::IsNull, true) => Ok(is_not_null(&arr)?),
+                (UnaryPredicateOp::HasUriScheme, _) => {
+                    Ok(maybe_inverted(Cow::Owned(has_uri_scheme(&arr)?))?)
+                }
+            }
         }
         Binary(BinaryPredicate { op, left, right }) => {
             let (left, right) = (left.as_ref(), right.as_ref());
@@ -532,13 +907,12 @@ pub fn evaluate_predicate(
 
                     let right = evaluate_expression(right, batch, None)?;
                     let right = arrow_convert_to_non_view_type(right)?;
-                    if let Some(string_arr) = left.as_string_opt::<i32>() {
-                        if let Some(list_arr) = right.as_list_opt::<i32>() {
-                            if list_arr.value_type() == ArrowDataType::Utf8 {
-                                let result = in_list_utf8(string_arr, list_arr)?;
-                                return Ok(result);
-                            }
-                        }
+                    if let Some(string_arr) = left.as_string_opt::<i32>()
+                        && let Some(list_arr) = right.as_list_opt::<i32>()
+                        && list_arr.value_type() == ArrowDataType::Utf8
+                    {
+                        let result = in_list_utf8(string_arr, list_arr)?;
+                        return Ok(result);
                     }
 
                     use ArrowDataType::*;
@@ -577,10 +951,13 @@ pub fn evaluate_predicate(
                     }
                 }
                 (Expression::Literal(lit), Expression::Literal(Scalar::Array(ad))) => {
-                    let exists = ad.array_elements().contains(lit);
+                    // Logical (SQL) equality, so a NULL never matches another NULL. Struct, array,
+                    // and map elements/needles are unsupported: `logical_eq` returns `false` for
+                    // them, so they never match, not even a structurally identical value.
+                    let exists = ad.array_elements().iter().any(|e| lit.logical_eq(e));
                     Ok(BooleanArray::from(vec![exists]))
                 }
-                (l, r) => Err(Error::invalid_expression(format!(
+                (l, r) => Err(KernelError::invalid_expression(format!(
                     "Invalid right value for (NOT) IN comparison, left is: {l} right is: {r}"
                 ))),
             };
@@ -595,23 +972,17 @@ pub fn evaluate_predicate(
                 (Distinct, false) => distinct,
                 (Distinct, true) => not_distinct,
                 (In, _) => return Ok(maybe_inverted(Cow::Owned(eval_in()?))?),
+                (MapHasKey, _) => {
+                    let map = evaluate_expression(left, batch, None)?;
+                    let key = evaluate_expression(right, batch, None)?;
+                    return Ok(maybe_inverted(Cow::Owned(map_has_key(&map, &key)?))?);
+                }
             };
 
             let left = evaluate_expression(left, batch, None)?;
             let right = evaluate_expression(right, batch, None)?;
 
-            // If the types differ (e.g. one side is a view type and the other is not),
-            // normalize both to view types since benchamrking results show that casting from
-            // non-view to view type is faster than casting from view type to non-view
-            // type.
-            let (left, right) = if left.data_type() == right.data_type() {
-                (left, right)
-            } else {
-                (
-                    arrow_convert_to_view_type(left)?,
-                    arrow_convert_to_view_type(right)?,
-                )
-            };
+            let (left, right) = align_comparison_operands(left, right)?;
             Ok(eval_fn(&left, &right)?)
         }
         Junction(JunctionPredicate { op, preds }) => {
@@ -622,7 +993,8 @@ pub fn evaluate_predicate(
             // In case of an empty junction, we return a default value of TRUE (FALSE) for AND (OR),
             // as a "hidden" extra child: AND(TRUE, ...) = AND(...) and OR(FALSE, ...) = OR(...).
             use JunctionPredicateOp::*;
-            type Operation = fn(&BooleanArray, &BooleanArray) -> Result<BooleanArray, ArrowError>;
+            type Operation =
+                fn(&BooleanArray, &BooleanArray) -> KernelResult<BooleanArray, ArrowError>;
             let (reducer, default): (Operation, _) = match (op, inverted) {
                 (And, false) | (Or, true) => (and_kleene, true),
                 (Or, false) | (And, true) => (or_kleene, false),
@@ -633,20 +1005,169 @@ pub fn evaluate_predicate(
                 .reduce(|l, r| Ok(reducer(&l?, &r?)?))
                 .unwrap_or_else(|| Ok(BooleanArray::from(vec![default; batch.num_rows()])))
         }
+        MumblingBitmapContains(pred) => {
+            let contains = evaluate_mumbling_bitmap_contains(pred, batch)?;
+            Ok(if inverted { not(&contains)? } else { contains })
+        }
         Opaque(OpaquePredicate { op, exprs }) => {
             match op.any_ref().downcast_ref::<ArrowOpaquePredicateOpAdaptor>() {
                 Some(op) => op.eval_pred(exprs, batch, inverted),
-                None => Err(Error::unsupported(format!(
+                None => Err(KernelError::unsupported(format!(
                     "Unsupported opaque predicate: {op:?}"
                 ))),
             }
         }
-        Unknown(name) => Err(Error::unsupported(format!("Unknown predicate: {name:?}"))),
+        Unknown(name) => Err(KernelError::unsupported(format!(
+            "Unknown predicate: {name:?}"
+        ))),
     }
 }
 
-/// Converts a StructArray to JSON-encoded strings
-pub fn to_json(input: &dyn Datum) -> Result<ArrayRef, ArrowError> {
+/// Applies `f` to every non-NULL row of a string array, keeping NULLs and the input's string
+/// representation. Returns `input` itself when `f` borrows every row unchanged. Other array types
+/// are an error naming `op`.
+fn map_changed_strings(
+    input: &ArrayRef,
+    op: impl Display,
+    f: impl for<'r> Fn(&'r str) -> Cow<'r, str>,
+) -> KernelResult<ArrayRef> {
+    let mapped = match input.data_type() {
+        ArrowDataType::Utf8 => {
+            let rows = input.as_string::<i32>();
+            let builder = || LargeStringBuilder::with_capacity(rows.len(), rows.values().len());
+            // Large offsets keep the build from overflowing; the cast back to Utf8 then returns an
+            // error where building a Utf8 array directly would panic.
+            replay_changed_rows(rows, builder, f)
+                .map(|mapped| cast(&mapped, &ArrowDataType::Utf8))
+                .transpose()?
+        }
+        ArrowDataType::LargeUtf8 => {
+            let rows = input.as_string::<i64>();
+            let builder = || LargeStringBuilder::with_capacity(rows.len(), rows.values().len());
+            replay_changed_rows(rows, builder, f)
+        }
+        ArrowDataType::Utf8View => {
+            let rows = input.as_string_view();
+            replay_changed_rows(rows, || StringViewBuilder::with_capacity(rows.len()), f)
+        }
+        other => {
+            return Err(KernelError::invalid_expression(format!(
+                "{op} requires a string input, got {other}"
+            )));
+        }
+    };
+    Ok(mapped.unwrap_or_else(|| input.clone()))
+}
+
+/// `rows` with `f` applied, built with a builder from `make_builder`, or `None` when `f` borrows
+/// every row unchanged. Finding the first changed row costs one call of `f` per earlier row and
+/// allocates nothing; the rows before it are then copied as they are.
+fn replay_changed_rows<'a, B>(
+    rows: impl StringArrayType<'a>,
+    make_builder: impl FnOnce() -> B,
+    f: impl Fn(&'a str) -> Cow<'a, str>,
+) -> Option<ArrayRef>
+where
+    B: ArrayBuilder + Extend<Option<Cow<'a, str>>>,
+{
+    let first_changed = rows
+        .iter()
+        .position(|row| row.is_some_and(|row| matches!(f(row), Cow::Owned(_))))?;
+    let mut builder = make_builder();
+    builder.extend(
+        rows.iter()
+            .take(first_changed)
+            .map(|row| row.map(Cow::Borrowed)),
+    );
+    builder.extend(rows.iter().skip(first_changed).map(|row| row.map(&f)));
+    Some(builder.finish())
+}
+
+/// Evaluates [`UnaryPredicateOp::HasUriScheme`] over any string representation.
+fn has_uri_scheme(input: &ArrayRef) -> KernelResult<BooleanArray> {
+    let has_scheme = map_string_rows(input, "HasUriScheme", |r| scheme_len(r).is_some())?;
+    Ok(BooleanArray::from(has_scheme))
+}
+
+/// Applies `f` to every non-NULL row of a string array of any representation, keeping NULLs.
+/// Other array types are an error naming `op`.
+fn map_string_rows<'a, T>(
+    input: &'a ArrayRef,
+    op: impl Display,
+    f: impl FnMut(&'a str) -> T,
+) -> KernelResult<Vec<Option<T>>> {
+    fn map_rows<'a, T>(
+        rows: impl StringArrayType<'a>,
+        mut f: impl FnMut(&'a str) -> T,
+    ) -> Vec<Option<T>> {
+        rows.iter().map(|row| row.map(&mut f)).collect()
+    }
+    match input.data_type() {
+        ArrowDataType::Utf8 => Ok(map_rows(input.as_string::<i32>(), f)),
+        ArrowDataType::LargeUtf8 => Ok(map_rows(input.as_string::<i64>(), f)),
+        ArrowDataType::Utf8View => Ok(map_rows(input.as_string_view(), f)),
+        other => Err(KernelError::invalid_expression(format!(
+            "{op} requires a string input, got {other}"
+        ))),
+    }
+}
+
+/// Evaluates [`MumblingBitmapContainsPredicate`] for each row of `batch`.
+fn evaluate_mumbling_bitmap_contains(
+    pred: &MumblingBitmapContainsPredicate,
+    batch: &RecordBatch,
+) -> KernelResult<BooleanArray> {
+    let value_array = evaluate_expression(pred.value(), batch, Some(&DataType::LONG))?;
+    let values = value_array.as_primitive_opt::<Int64Type>().ok_or_else(|| {
+        KernelError::invalid_expression(format!(
+            "MUMBLING_BITMAP_CONTAINS value must be LONG, got {}",
+            value_array.data_type()
+        ))
+    })?;
+    let bitmap = pred.bitmap();
+    let contains = |value: i64| u32::try_from(value).is_ok_and(|pos| bitmap.contains(pos));
+    Ok(values.iter().map(|value| value.map(contains)).collect())
+}
+
+/// `chrono` formats for `TIMESTAMP_NTZ` and `TIMESTAMP` values in JSON stats.
+struct TimestampFormats {
+    ntz: &'static str,
+    tz: &'static str,
+}
+
+/// The timestamp encoding [`UnaryExpressionOp::ToJson`] requires by default.
+///
+/// `%.3f` truncates rather than rounds, and floors below the epoch. Reader subtracts .000999
+/// from the query value before comparing it to the max stat so it doesn't skip the wrong files.
+///
+/// The `Z` is literal rather than `%:z`, which spells a zero offset `+00:00`. Both are valid ISO
+/// 8601, but every Delta writer emits `Z` (including this crate's own partition-value
+/// serialization), so matching it keeps stats parseable by readers that accept only that form.
+/// Hardcoding it is safe because a Delta `TIMESTAMP` stat is always UTC: `arrow_conversion` accepts
+/// a timezone-annotated array only when the annotation is UTC.
+const STATS_TIMESTAMP_MILLIS_FORMATS: TimestampFormats = TimestampFormats {
+    ntz: "%Y-%m-%dT%H:%M:%S%.3f",
+    tz: "%Y-%m-%dT%H:%M:%S%.3fZ",
+};
+
+/// The timestamp encoding [`UnaryExpressionOp::ToJson`] requires with `full_precision_timestamps`:
+/// the same as
+/// [`STATS_TIMESTAMP_MILLIS_FORMATS`], but with every microsecond digit.
+const STATS_TIMESTAMP_MICROS_FORMATS: TimestampFormats = TimestampFormats {
+    ntz: "%Y-%m-%dT%H:%M:%S%.6f",
+    tz: "%Y-%m-%dT%H:%M:%S%.6fZ",
+};
+
+/// Converts a StructArray to JSON-encoded strings, as [`UnaryExpressionOp::TO_JSON`] does.
+#[internal_api]
+pub(crate) fn to_json(input: &dyn Datum) -> KernelResult<ArrayRef, ArrowError> {
+    to_json_with_timestamp_formats(input, STATS_TIMESTAMP_MILLIS_FORMATS)
+}
+
+fn to_json_with_timestamp_formats(
+    input: &dyn Datum,
+    timestamp_formats: TimestampFormats,
+) -> KernelResult<ArrayRef, ArrowError> {
     let (array_ref, _is_scalar) = input.get();
     match array_ref.data_type() {
         ArrowDataType::Struct(_) => {
@@ -668,7 +1189,10 @@ pub fn to_json(input: &dyn Datum) -> Result<ArrayRef, ArrowError> {
                 struct_array.fields().iter().cloned().collect_vec(),
                 true,
             ));
-            let options = EncoderOptions::default().with_struct_mode(StructMode::ObjectOnly);
+            let options = EncoderOptions::default()
+                .with_struct_mode(StructMode::ObjectOnly)
+                .with_timestamp_format(timestamp_formats.ntz.to_string())
+                .with_timestamp_tz_format(timestamp_formats.tz.to_string());
             let mut encoder = make_encoder(&field, struct_array, &options)?;
 
             // Pre-allocate the various buffers
@@ -728,10 +1252,10 @@ pub fn to_json(input: &dyn Datum) -> Result<ArrayRef, ArrowError> {
 /// - **Mismatched row counts**: Not all arrays have the same number of rows.
 /// - **Mismatched data types**: Not all arrays have exactly the same data type.
 /// - **Invalid result type**: If `result_type` is provided but doesn't match the arrays' data type.
-pub fn coalesce_arrays(
+fn coalesce_arrays(
     arrays: &[ArrayRef],
     result_type: Option<&DataType>,
-) -> Result<ArrayRef, ArrowError> {
+) -> KernelResult<ArrayRef, ArrowError> {
     let Some((first, rest)) = arrays.split_first() else {
         return Err(ArrowError::InvalidArgumentError(
             "The default engine currently does not support empty COALESCE statements".into(),
@@ -782,40 +1306,79 @@ pub fn coalesce_arrays(
     for row in 0..first.len() {
         // Find first non-null value for this row
         match arrays.iter().enumerate().find(|(_, arr)| arr.is_valid(row)) {
-            Some((array_idx, _)) => mutable.extend(array_idx, row, row + 1),
-            None => mutable.extend_nulls(1),
-        }
+            Some((array_idx, _)) => mutable.try_extend(array_idx, row, row + 1)?,
+            None => mutable.try_extend_nulls(1)?,
+        };
     }
 
     Ok(make_array(mutable.freeze()))
 }
 
+/// Parses one raw partition-value string into its target [`Scalar`], or `None` for a null value.
+///
+/// An empty string casts via [`PrimitiveType::empty_string_partition_cast`].
+/// `timestamp_timezone` applies only to `TIMESTAMP` values without an embedded offset or named
+/// timezone; it does not affect `DATE` or `TIMESTAMP_NTZ`.
+fn parse_partition_scalar(
+    prim: &PrimitiveType,
+    raw: &str,
+    timestamp_timezone: TimestampTimezone,
+) -> KernelResult<Option<Scalar>> {
+    if raw.is_empty() {
+        return Ok(prim.empty_string_partition_cast());
+    }
+    match prim {
+        PrimitiveType::Date => {
+            let days = Date32Type::parse(raw).ok_or_else(|| {
+                KernelError::ParseError(raw.to_string(), DataType::Primitive(prim.clone()))
+            })?;
+            return Ok(Some(Scalar::Date(days)));
+        }
+        PrimitiveType::Timestamp => {
+            let micros = timestamp_timezone.parse_timestamp(raw).ok_or_else(|| {
+                KernelError::ParseError(raw.to_string(), DataType::Primitive(prim.clone()))
+            })?;
+            return Ok(Some(Scalar::Timestamp(micros)));
+        }
+        PrimitiveType::TimestampNtz => {
+            let micros = string_to_datetime(&Utc, raw)
+                .map_err(|_| {
+                    KernelError::ParseError(raw.to_string(), DataType::Primitive(prim.clone()))
+                })?
+                .timestamp_micros();
+            return Ok(Some(Scalar::TimestampNtz(micros)));
+        }
+        _ => {}
+    }
+    let scalar = prim.parse_scalar(raw)?;
+    Ok((!matches!(scalar, Scalar::Null(_))).then_some(scalar))
+}
+
 /// Evaluates `MAP_TO_STRUCT(map_col, output_schema)`: extracts keys from a `Map<String, String>`
-/// and parses each value into its target type using Delta's partition value serialization rules,
-/// producing a `StructArray`.
+/// and parses each value into its target type, producing a `StructArray`. An empty-string value
+/// casts via [`PrimitiveType::empty_string_partition_cast`].
+/// `timestamp_timezone` controls `TIMESTAMP` values without an embedded offset or named timezone.
 ///
 /// - Missing keys produce null values
 /// - Parse errors are propagated (indicating a broken table)
-/// - Duplicate map keys are resolved by taking the rightmost entry
+/// - Duplicate keys are invalid input and their result is undefined
 fn evaluate_map_to_struct(
     map_arr: &ArrayRef,
     output_schema: &StructType,
-) -> DeltaResult<StructArray> {
-    let map_array = map_arr
-        .as_any()
-        .downcast_ref::<MapArray>()
-        .ok_or_else(|| Error::generic("MapToStruct requires a MapArray as input"))?;
+    timestamp_timezone: TimestampTimezone,
+) -> KernelResult<StructArray> {
+    let map_array = as_map_array(map_arr, "MapToStruct")?;
 
     let map_keys = map_array
         .keys()
         .as_any()
         .downcast_ref::<StringArray>()
-        .ok_or_else(|| Error::generic("MapToStruct requires maps with string keys"))?;
+        .ok_or_else(|| KernelError::generic("MapToStruct requires maps with string keys"))?;
     let map_values = map_array
         .values()
         .as_any()
         .downcast_ref::<StringArray>()
-        .ok_or_else(|| Error::generic("MapToStruct requires maps with string values"))?;
+        .ok_or_else(|| KernelError::generic("MapToStruct requires maps with string values"))?;
 
     let num_rows = map_array.len();
     let fields: Vec<&StructField> = output_schema.fields().collect();
@@ -827,7 +1390,7 @@ fn evaluate_map_to_struct(
         let prim = match field.data_type() {
             DataType::Primitive(p) => p,
             other => {
-                return Err(Error::generic(format!(
+                return Err(KernelError::generic(format!(
                     "MapToStruct only supports primitive target types, got {other:?}"
                 )));
             }
@@ -880,8 +1443,10 @@ fn evaluate_map_to_struct(
             // and where the value is non-null.
             if entry_idx >= entry_start && map_values.is_valid(entry_idx as usize) {
                 let raw = map_values.value(entry_idx as usize);
-                let scalar = target_types[i].parse_scalar(raw)?;
-                scalar.append_to(builder, 1)?;
+                match parse_partition_scalar(target_types[i], raw, timestamp_timezone)? {
+                    Some(scalar) => scalar.append_to(builder, 1)?,
+                    None => Scalar::append_null(builder, field.data_type(), 1)?,
+                }
             } else {
                 Scalar::append_null(builder, field.data_type(), 1)?;
             }
@@ -913,7 +1478,7 @@ fn evaluate_map_to_struct(
     )?)
 }
 
-fn validate_array_type(array: ArrayRef, expected: Option<&DataType>) -> DeltaResult<ArrayRef> {
+fn validate_array_type(array: ArrayRef, expected: Option<&DataType>) -> KernelResult<ArrayRef> {
     if let Some(expected) = expected {
         ensure_data_types(expected, array.data_type(), ValidationMode::TypesAndNames)?;
     }
@@ -926,19 +1491,30 @@ mod tests {
 
     use rstest::rstest;
 
+    use super::super::expected_timestamp_micros;
     use super::*;
     use crate::arrow::array::{
-        ArrayRef, BooleanArray, Int32Array, Int64Array, MapBuilder, StringArray, StringBuilder,
-        StructArray,
+        ArrayData as ArrowArrayData, ArrayRef, BinaryArray, BooleanArray, Date32Array,
+        DictionaryArray, Float32Array, Float64Array, Int32Array, Int64Array, LargeStringArray,
+        ListArray, MapBuilder, StringArray, StringBuilder, StringViewArray, StructArray,
+        TimestampMicrosecondArray, TimestampMillisecondArray,
     };
+    use crate::arrow::buffer::{OffsetBuffer, ScalarBuffer};
     use crate::arrow::datatypes::{
-        DataType as ArrowDataType, Field as ArrowField, Schema as ArrowSchema,
+        DataType as ArrowDataType, Field as ArrowField, Fields, Schema as ArrowSchema,
+        TimestampMicrosecondType,
     };
+    use crate::engine::arrow_conversion::TryIntoKernel;
     use crate::expressions::{
-        column_expr, column_expr_ref, BinaryExpressionOp, Expression as Expr, Transform,
+        ArrayData, BinaryExpressionOp, BinaryPredicateOp, Expression as Expr,
+        ExpressionStructPatchBuilder, JunctionPredicateOp, MapData, MapToStructOptions,
+        Predicate as Pred, StructData, col, column_expr_ref, column_pred, expr, lit, null_lit,
     };
-    use crate::schema::{DataType, StructField, StructType};
-    use crate::utils::test_utils::assert_result_error_with_message;
+    use crate::mumbling::tests::encode_positions;
+    use crate::schema::{
+        ArrayType, DataType, MapType, SchemaRef, StructField, StructType, schema, schema_ref,
+    };
+    use crate::unit_test_utils::assert_result_error_with_message;
 
     fn create_test_batch() -> RecordBatch {
         let schema = ArrowSchema::new(vec![
@@ -1002,23 +1578,19 @@ mod tests {
     fn test_identity_transforms() {
         let batch = create_test_batch();
 
-        // Test 1: Empty transform (identity) - should be exactly equal to input
-        let transform = Transform::new_top_level();
-        let output_schema = StructType::new_unchecked(vec![
-            StructField::new("a", DataType::INTEGER, false),
-            StructField::new("b", DataType::INTEGER, false),
-            StructField::new("c", DataType::INTEGER, false),
-        ]);
+        // Test 1: Empty patch (identity) - should be exactly equal to input
+        let patch = ExpressionStructPatchBuilder::new();
+        let output_schema = schema! {
+            not_null "a": INTEGER,
+            not_null "b": INTEGER,
+            not_null "c": INTEGER,
+        };
 
-        let expr = Expr::Transform(transform);
-        let result = evaluate_expression(
-            &expr,
-            &batch,
-            Some(&DataType::Struct(Box::new(output_schema))),
-        )
-        .unwrap();
+        let expr = Expr::struct_patch(patch).unwrap();
+        let result =
+            evaluate_expression(&expr, &batch, Some(&DataType::from(output_schema))).unwrap();
 
-        // For identity transform, output should be identical to input
+        // For empty patch, output should be identical to input
         let struct_result = result.as_any().downcast_ref::<StructArray>().unwrap();
 
         // Compare each column directly with original batch columns
@@ -1028,18 +1600,18 @@ mod tests {
 
         // Test 2: Nested path identity (struct relocation without modification)
         let nested_batch = create_nested_test_batch();
-        let transform_nested = Transform::new_nested(["nested"]);
+        let nested_patch = ExpressionStructPatchBuilder::new_nested(["nested"]);
 
-        let nested_output_schema = StructType::new_unchecked(vec![
-            StructField::new("x", DataType::INTEGER, false),
-            StructField::new("y", DataType::INTEGER, false),
-        ]);
+        let nested_output_schema = schema! {
+            not_null "x": INTEGER,
+            not_null "y": INTEGER,
+        };
 
-        let expr_nested = Expr::Transform(transform_nested);
+        let expr_nested = Expr::struct_patch(nested_patch).unwrap();
         let result_nested = evaluate_expression(
             &expr_nested,
             &nested_batch,
-            Some(&DataType::Struct(Box::new(nested_output_schema))),
+            Some(&DataType::from(nested_output_schema)),
         )
         .unwrap();
 
@@ -1068,37 +1640,35 @@ mod tests {
     fn test_field_operations_and_multiple_insertions() {
         let batch = create_test_batch();
 
-        let transform = Transform::new_top_level()
-            .with_replaced_field("a", column_expr_ref!("b"))
-            .with_dropped_field("b")
-            .with_inserted_field(None::<&str>, Expr::literal(1).into())
-            .with_inserted_field(None::<&str>, Expr::literal(2).into())
-            .with_inserted_field(None::<&str>, column_expr_ref!("c"))
-            .with_inserted_field(Some("c"), Expr::literal(42).into())
-            .with_inserted_field(Some("c"), column_expr_ref!("a"))
-            .with_inserted_field(Some("c"), Expr::literal(99).into());
+        let patch = ExpressionStructPatchBuilder::new()
+            .replace("a", col!("b"))
+            .drop("b")
+            .prepend(lit(1))
+            .prepend(lit(2))
+            .prepend(col!("c"))
+            .insert_after("c", lit(42))
+            .insert_after("c", col!("a"))
+            .insert_after("c", lit(99))
+            .append(lit(7));
 
-        let output_schema = StructType::new_unchecked(vec![
-            StructField::new("pre1", DataType::INTEGER, false), // prepend 1
-            StructField::new("pre2", DataType::INTEGER, false), // prepend 2
-            StructField::new("pre3", DataType::INTEGER, false), // prepend 3 (column c)
-            StructField::new("a", DataType::INTEGER, false),    // replaced with column b
-            StructField::new("c", DataType::INTEGER, false),    // passed through
-            StructField::new("after_c1", DataType::INTEGER, false), // first insertion after c
-            StructField::new("after_c2", DataType::INTEGER, false), // second insertion after c
-            StructField::new("after_c3", DataType::INTEGER, false), // third insertion after c
-        ]);
+        let output_schema = schema! {
+            not_null "pre1": INTEGER,
+            not_null "pre2": INTEGER,
+            not_null "pre3": INTEGER,
+            not_null "a": INTEGER,
+            not_null "c": INTEGER,
+            not_null "after_c1": INTEGER,
+            not_null "after_c2": INTEGER,
+            not_null "after_c3": INTEGER,
+            not_null "append1": INTEGER,
+        };
 
-        let expr = Expr::Transform(transform);
-        let result = evaluate_expression(
-            &expr,
-            &batch,
-            Some(&DataType::Struct(Box::new(output_schema))),
-        )
-        .unwrap();
+        let expr = Expr::struct_patch(patch).unwrap();
+        let result =
+            evaluate_expression(&expr, &batch, Some(&DataType::from(output_schema))).unwrap();
 
         let struct_result = result.as_any().downcast_ref::<StructArray>().unwrap();
-        assert_eq!(struct_result.num_columns(), 8);
+        assert_eq!(struct_result.num_columns(), 9);
         assert_eq!(struct_result.len(), 3);
 
         // Verify multiple prepends (in order)
@@ -1116,6 +1686,35 @@ mod tests {
         validate_i32_column(struct_result, 5, &[42, 42, 42]);
         validate_i32_column(struct_result, 6, &[1, 2, 3]); // original column a
         validate_i32_column(struct_result, 7, &[99, 99, 99]);
+
+        // Verify true appends come after field-specific insertions
+        validate_i32_column(struct_result, 8, &[7, 7, 7]);
+    }
+
+    #[test]
+    fn test_replacement_position_is_independent_of_registration_order() {
+        let batch = create_test_batch();
+
+        let patch = ExpressionStructPatchBuilder::new()
+            .insert_after("a", lit(42))
+            .replace("a", col!("b"));
+
+        let output_schema = schema! {
+            not_null "a": INTEGER,
+            not_null "after_a": INTEGER,
+            not_null "b": INTEGER,
+            not_null "c": INTEGER,
+        };
+
+        let expr = Expr::struct_patch(patch).unwrap();
+        let result =
+            evaluate_expression(&expr, &batch, Some(&DataType::from(output_schema))).unwrap();
+
+        let struct_result = result.as_any().downcast_ref::<StructArray>().unwrap();
+        validate_i32_column(struct_result, 0, &[10, 20, 30]); // replacement column b
+        validate_i32_column(struct_result, 1, &[42, 42, 42]); // insertion after replacement
+        validate_i32_column(struct_result, 2, &[10, 20, 30]); // original column b
+        validate_i32_column(struct_result, 3, &[100, 200, 300]); // original column c
     }
 
     #[test]
@@ -1123,18 +1722,18 @@ mod tests {
         let nested_batch = create_nested_test_batch();
 
         // Test 1: Simple struct relocation (copy nested struct to top level unchanged)
-        let transform_copy = Transform::new_nested(["nested"]);
+        let copy_patch = ExpressionStructPatchBuilder::new_nested(["nested"]);
 
-        let copy_output_schema = StructType::new_unchecked(vec![
-            StructField::new("x", DataType::INTEGER, false),
-            StructField::new("y", DataType::INTEGER, false),
-        ]);
+        let copy_output_schema = schema! {
+            not_null "x": INTEGER,
+            not_null "y": INTEGER,
+        };
 
-        let expr_copy = Expr::Transform(transform_copy);
+        let expr_copy = Expr::struct_patch(copy_patch).unwrap();
         let result_copy = evaluate_expression(
             &expr_copy,
             &nested_batch,
-            Some(&DataType::Struct(Box::new(copy_output_schema))),
+            Some(&DataType::from(copy_output_schema)),
         )
         .unwrap();
 
@@ -1155,21 +1754,21 @@ mod tests {
         }
 
         // Test 2: Modify nested struct and relocate it
-        let transform_modify = Transform::new_nested(["nested"])
-            .with_replaced_field("x".to_string(), Expr::literal(777).into())
-            .with_inserted_field(Some("y"), Expr::literal(555).into());
+        let modify_patch = ExpressionStructPatchBuilder::new_nested(["nested"])
+            .replace("x", lit(777))
+            .insert_after("y", lit(555));
 
-        let modify_output_schema = StructType::new_unchecked(vec![
-            StructField::new("x", DataType::INTEGER, false), // replaced with literal 777
-            StructField::new("y", DataType::INTEGER, false), // passed through
-            StructField::new("new_field", DataType::INTEGER, false), // inserted after y
-        ]);
+        let modify_output_schema = schema! {
+            not_null "x": INTEGER,
+            not_null "y": INTEGER,
+            not_null "new_field": INTEGER,
+        };
 
-        let expr_modify = Expr::Transform(transform_modify);
+        let expr_modify = Expr::struct_patch(modify_patch).unwrap();
         let result_modify = evaluate_expression(
             &expr_modify,
             &nested_batch,
-            Some(&DataType::Struct(Box::new(modify_output_schema))),
+            Some(&DataType::from(modify_output_schema)),
         )
         .unwrap();
 
@@ -1195,106 +1794,118 @@ mod tests {
         let batch = create_test_batch();
 
         // Test unused replacement keys
-        let transform =
-            Transform::new_top_level().with_replaced_field("missing", Expr::literal(1).into());
-        let output_schema = StructType::new_unchecked(vec![
-            StructField::not_null("a", DataType::INTEGER),
-            StructField::not_null("b", DataType::INTEGER),
-            StructField::not_null("c", DataType::INTEGER),
-        ]);
+        let patch = ExpressionStructPatchBuilder::new().replace("missing", lit(1));
+        let output_schema = schema! {
+            not_null "a": INTEGER,
+            not_null "b": INTEGER,
+            not_null "c": INTEGER,
+        };
 
-        let expr = Expr::Transform(transform);
-        let result = evaluate_expression(
-            &expr,
-            &batch,
-            Some(&DataType::Struct(Box::new(output_schema.clone()))),
+        let expr = Expr::struct_patch(patch).unwrap();
+        let result =
+            evaluate_expression(&expr, &batch, Some(&DataType::from(output_schema.clone())));
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("reference invalid input field names")
         );
-        assert!(result
-            .unwrap_err()
-            .to_string()
-            .contains("reference invalid input field names"));
 
         // Test unused insertion keys
-        let transform2 = Transform::new_top_level()
-            .with_inserted_field(Some("nonexistent"), Expr::literal(1).into());
+        let insertion_patch =
+            ExpressionStructPatchBuilder::new().insert_after("nonexistent", lit(1));
 
-        let expr2 = Expr::Transform(transform2);
-        let result2 = evaluate_expression(
-            &expr2,
-            &batch,
-            Some(&DataType::Struct(Box::new(output_schema.clone()))),
-        );
+        let expr2 = Expr::struct_patch(insertion_patch).unwrap();
+        let result2 =
+            evaluate_expression(&expr2, &batch, Some(&DataType::from(output_schema.clone())));
         assert!(result2.is_err());
-        assert!(result2
-            .unwrap_err()
-            .to_string()
-            .contains("reference invalid input field names"));
+        assert!(
+            result2
+                .unwrap_err()
+                .to_string()
+                .contains("reference invalid input field names")
+        );
 
         // Test column count mismatch -- too many output schema fields
-        let transform3 = Transform::new_top_level().with_dropped_field("a");
+        let drop_patch = ExpressionStructPatchBuilder::new().drop("a");
 
-        let wrong_output_schema = StructType::new_unchecked(vec![
-            StructField::not_null("a", DataType::INTEGER), // expects a field that was dropped
-            StructField::not_null("b", DataType::INTEGER),
-            StructField::not_null("c", DataType::INTEGER),
-        ]);
+        let wrong_output_schema = schema! {
+            not_null "a": INTEGER,
+            not_null "b": INTEGER,
+            not_null "c": INTEGER,
+        };
 
-        let expr3 = Expr::Transform(transform3);
-        let result3 = evaluate_expression(
-            &expr3,
-            &batch,
-            Some(&DataType::Struct(Box::new(wrong_output_schema))),
-        );
+        let expr3 = Expr::struct_patch(drop_patch).unwrap();
+        let result3 =
+            evaluate_expression(&expr3, &batch, Some(&DataType::from(wrong_output_schema)));
         assert!(result3.is_err());
-        assert!(result3
-            .unwrap_err()
-            .to_string()
-            .contains("Too many fields in output schema"));
+        assert!(
+            result3
+                .unwrap_err()
+                .to_string()
+                .contains("Too many fields in output schema")
+        );
 
         // Test column count mismatch -- too few output schema fields
-        let transform3 = Transform::new_top_level().with_dropped_field("a");
+        let drop_patch = ExpressionStructPatchBuilder::new().drop("a");
 
-        let wrong_output_schema =
-            StructType::new_unchecked(vec![StructField::not_null("c", DataType::INTEGER)]);
+        let wrong_output_schema = schema! { not_null "c": INTEGER };
 
-        let expr3 = Expr::Transform(transform3);
-        let result3 = evaluate_expression(
-            &expr3,
-            &batch,
-            Some(&DataType::Struct(Box::new(wrong_output_schema))),
-        );
+        let expr3 = Expr::struct_patch(drop_patch).unwrap();
+        let result3 =
+            evaluate_expression(&expr3, &batch, Some(&DataType::from(wrong_output_schema)));
         assert!(result3.is_err());
-        assert!(result3
-            .unwrap_err()
-            .to_string()
-            .contains("Too few fields in output schema"));
+        assert!(
+            result3
+                .unwrap_err()
+                .to_string()
+                .contains("Too few fields in output schema")
+        );
 
         // Test missing output schema
-        let transform4 = Transform::new_top_level();
-        let expr4 = Expr::Transform(transform4);
+        let patch = ExpressionStructPatchBuilder::new();
+        let expr4 = Expr::struct_patch(patch).unwrap();
         let result4 = evaluate_expression(&expr4, &batch, None);
         assert!(result4.is_err());
-        assert!(result4
-            .unwrap_err()
-            .to_string()
-            .contains("Data type is required"));
+        assert!(
+            result4
+                .unwrap_err()
+                .to_string()
+                .contains("Data type is required")
+        );
+    }
+
+    #[test]
+    fn test_replacement_occupies_field_position() {
+        let batch = create_test_batch();
+        let output_schema = schema! {
+            not_null "a": INTEGER,
+            not_null "b": INTEGER,
+            not_null "c": INTEGER,
+        };
+
+        let patch = ExpressionStructPatchBuilder::new().replace("a", lit(1));
+        let expr = Expr::struct_patch(patch).unwrap();
+        let result =
+            evaluate_expression(&expr, &batch, Some(&DataType::from(output_schema.clone())))
+                .unwrap();
+        let result = result.as_any().downcast_ref::<StructArray>().unwrap();
+        validate_i32_column(result, 0, &[1, 1, 1]);
+        validate_i32_column(result, 1, &[10, 20, 30]);
+        validate_i32_column(result, 2, &[100, 200, 300]);
     }
 
     #[test]
     fn test_drop_field_if_exists_present() {
         let batch = create_test_batch();
-        let transform = Transform::new_top_level().with_dropped_field_if_exists("a");
-        let output_schema = StructType::new_unchecked(vec![
-            StructField::not_null("b", DataType::INTEGER),
-            StructField::not_null("c", DataType::INTEGER),
-        ]);
-        let expr = Expr::Transform(transform);
-        let result = evaluate_expression(
-            &expr,
-            &batch,
-            Some(&DataType::Struct(Box::new(output_schema))),
-        )
-        .unwrap();
+        let patch = ExpressionStructPatchBuilder::new().drop_if_exists("a");
+        let output_schema = schema! {
+            not_null "b": INTEGER,
+            not_null "c": INTEGER,
+        };
+        let expr = Expr::struct_patch(patch).unwrap();
+        let result =
+            evaluate_expression(&expr, &batch, Some(&DataType::from(output_schema))).unwrap();
         let result = result.as_any().downcast_ref::<StructArray>().unwrap();
         validate_i32_column(result, 0, &[10, 20, 30]);
         validate_i32_column(result, 1, &[100, 200, 300]);
@@ -1303,19 +1914,15 @@ mod tests {
     #[test]
     fn test_drop_field_if_exists_missing() {
         let batch = create_test_batch();
-        let transform = Transform::new_top_level().with_dropped_field_if_exists("nonexistent");
-        let output_schema = StructType::new_unchecked(vec![
-            StructField::not_null("a", DataType::INTEGER),
-            StructField::not_null("b", DataType::INTEGER),
-            StructField::not_null("c", DataType::INTEGER),
-        ]);
-        let expr = Expr::Transform(transform);
-        let result = evaluate_expression(
-            &expr,
-            &batch,
-            Some(&DataType::Struct(Box::new(output_schema))),
-        )
-        .unwrap();
+        let patch = ExpressionStructPatchBuilder::new().drop_if_exists("nonexistent");
+        let output_schema = schema! {
+            not_null "a": INTEGER,
+            not_null "b": INTEGER,
+            not_null "c": INTEGER,
+        };
+        let expr = Expr::struct_patch(patch).unwrap();
+        let result =
+            evaluate_expression(&expr, &batch, Some(&DataType::from(output_schema))).unwrap();
         let result = result.as_any().downcast_ref::<StructArray>().unwrap();
         validate_i32_column(result, 0, &[1, 2, 3]);
         validate_i32_column(result, 1, &[10, 20, 30]);
@@ -1325,22 +1932,20 @@ mod tests {
     #[test]
     fn test_drop_field_non_optional_missing_still_errors() {
         let batch = create_test_batch();
-        let transform = Transform::new_top_level().with_dropped_field("nonexistent");
-        let output_schema = StructType::new_unchecked(vec![
-            StructField::not_null("a", DataType::INTEGER),
-            StructField::not_null("b", DataType::INTEGER),
-            StructField::not_null("c", DataType::INTEGER),
-        ]);
-        let expr = Expr::Transform(transform);
-        let result = evaluate_expression(
-            &expr,
-            &batch,
-            Some(&DataType::Struct(Box::new(output_schema))),
+        let patch = ExpressionStructPatchBuilder::new().drop("nonexistent");
+        let output_schema = schema! {
+            not_null "a": INTEGER,
+            not_null "b": INTEGER,
+            not_null "c": INTEGER,
+        };
+        let expr = Expr::struct_patch(patch).unwrap();
+        let result = evaluate_expression(&expr, &batch, Some(&DataType::from(output_schema)));
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("reference invalid input field names")
         );
-        assert!(result
-            .unwrap_err()
-            .to_string()
-            .contains("reference invalid input field names"));
     }
 
     #[test]
@@ -1351,11 +1956,11 @@ mod tests {
             (
                 "too many schema fields",
                 Expr::struct_from([column_expr_ref!("a"), column_expr_ref!("b")]),
-                StructType::new_unchecked(vec![
-                    StructField::not_null("a", DataType::INTEGER),
-                    StructField::not_null("b", DataType::INTEGER),
-                    StructField::not_null("c", DataType::INTEGER),
-                ]),
+                schema! {
+                    not_null "a": INTEGER,
+                    not_null "b": INTEGER,
+                    not_null "c": INTEGER,
+                },
             ),
             (
                 "too few schema fields",
@@ -1364,16 +1969,15 @@ mod tests {
                     column_expr_ref!("b"),
                     column_expr_ref!("c"),
                 ]),
-                StructType::new_unchecked(vec![
-                    StructField::not_null("a", DataType::INTEGER),
-                    StructField::not_null("b", DataType::INTEGER),
-                ]),
+                schema! {
+                    not_null "a": INTEGER,
+                    not_null "b": INTEGER,
+                },
             ),
         ];
 
         for (name, expr, schema) in test_cases {
-            let result =
-                evaluate_expression(&expr, &batch, Some(&DataType::Struct(Box::new(schema))));
+            let result = evaluate_expression(&expr, &batch, Some(&DataType::from(schema)));
             assert!(result.is_err(), "Test case '{name}' should fail");
             assert!(
                 result
@@ -1540,10 +2144,7 @@ mod tests {
         // Create coalesce expression with column that has no nulls, followed by
         // a reference to a non-existent column. If short-circuit works, the
         // non-existent column is never evaluated and no error occurs.
-        let expr = Expression::coalesce([
-            Expression::column(["a"]),
-            Expression::column(["nonexistent"]), // Would fail if evaluated
-        ]);
+        let expr = expr!(coalesce(col("a"), col("nonexistent")));
 
         // Should return column "a" directly (short-circuit skips evaluating "nonexistent")
         let result = evaluate_expression(&expr, &batch, Some(&DataType::INTEGER)).unwrap();
@@ -1568,11 +2169,7 @@ mod tests {
 
         // Create coalesce expression: a has nulls, b has none, c doesn't exist.
         // Short-circuit should stop after evaluating b.
-        let expr = Expression::coalesce([
-            Expression::column(["a"]),
-            Expression::column(["b"]),
-            Expression::column(["nonexistent"]), // Would fail if evaluated
-        ]);
+        let expr = expr!(coalesce(col("a"), col("b"), col("nonexistent")));
 
         // Should coalesce a and b, never evaluate "nonexistent"
         let result = evaluate_expression(&expr, &batch, Some(&DataType::INTEGER)).unwrap();
@@ -1591,7 +2188,7 @@ mod tests {
         let a_values = Int32Array::from(vec![1, 2, 3]); // No nulls - would short-circuit
         let batch = RecordBatch::try_new(Arc::new(schema), vec![Arc::new(a_values)]).unwrap();
 
-        let expr = Expression::coalesce([Expression::column(["a"])]);
+        let expr = expr!(coalesce(col("a")));
 
         // Request STRING type but array is INT32 - should fail even with short-circuit
         let result = evaluate_expression(&expr, &batch, Some(&DataType::STRING));
@@ -1599,57 +2196,38 @@ mod tests {
     }
 
     #[test]
-    fn test_nested_transforms() {
+    fn test_nested_patches() {
         let nested_batch = create_nested_test_batch();
 
-        // Simple nested transform - replace a field in the nested struct
-        let nested_transform =
-            Transform::new_nested(["nested"]).with_replaced_field("x", Expr::literal(999).into());
+        let patch = ExpressionStructPatchBuilder::new().replace_at(["nested"], "x", lit(999));
 
-        let outer_transform = Transform::new_top_level()
-            .with_inserted_field(Some("a"), Expr::Transform(nested_transform).into());
+        let output_schema = schema! {
+            not_null "a": INTEGER,
+            not_null "nested": {
+                not_null "x": INTEGER,
+                not_null "y": INTEGER,
+            },
+        };
 
-        let nested_output_schema = StructType::new_unchecked(vec![
-            StructField::not_null("x", DataType::INTEGER),
-            StructField::not_null("y", DataType::INTEGER),
-        ]);
-        let output_schema = StructType::new_unchecked(vec![
-            StructField::not_null("a", DataType::INTEGER),
-            StructField::not_null("transformed", nested_output_schema.clone()),
-            StructField::not_null("nested", nested_output_schema),
-        ]);
-
-        let expr = Expr::Transform(outer_transform);
-        let result = evaluate_expression(
-            &expr,
-            &nested_batch,
-            Some(&DataType::Struct(Box::new(output_schema))),
-        )
-        .unwrap();
+        let expr = Expr::struct_patch(patch).unwrap();
+        let result =
+            evaluate_expression(&expr, &nested_batch, Some(&DataType::from(output_schema)))
+                .unwrap();
 
         let struct_result = result.as_any().downcast_ref::<StructArray>().unwrap();
-        assert_eq!(struct_result.num_columns(), 3);
+        assert_eq!(struct_result.num_columns(), 2);
         assert_eq!(struct_result.len(), 3);
 
         // Verify original field 'a' (should be [100, 200, 300])
         validate_i32_column(struct_result, 0, &[100, 200, 300]);
 
-        // Verify nested transform replaced 'x' with literal 999 and passed through 'y' unchanged.
+        // Verify nested patch replaced 'x' with literal 999 and passed through 'y' unchanged.
         let nested_struct_result = struct_result
             .column(1)
             .as_any()
             .downcast_ref::<StructArray>()
             .unwrap();
         validate_i32_column(nested_struct_result, 0, &[999, 999, 999]);
-        validate_i32_column(nested_struct_result, 1, &[10, 20, 30]);
-
-        // Verify nested transform passed both 'x' and 'y' unchanged.
-        let nested_struct_result = struct_result
-            .column(2)
-            .as_any()
-            .downcast_ref::<StructArray>()
-            .unwrap();
-        validate_i32_column(nested_struct_result, 0, &[1, 2, 3]);
         validate_i32_column(nested_struct_result, 1, &[10, 20, 30]);
     }
 
@@ -1658,11 +2236,11 @@ mod tests {
         let batch = create_test_batch();
 
         // Valid: literal matches expected type
-        let result = evaluate_expression(&Expr::literal(42), &batch, Some(&DataType::INTEGER));
+        let result = evaluate_expression(&lit(42), &batch, Some(&DataType::INTEGER));
         assert!(result.is_ok());
 
         // Error: literal type mismatch
-        let result = evaluate_expression(&Expr::literal(42), &batch, Some(&DataType::STRING));
+        let result = evaluate_expression(&lit(42), &batch, Some(&DataType::STRING));
         assert_result_error_with_message(result, "Incorrect datatype");
     }
 
@@ -1682,11 +2260,7 @@ mod tests {
     #[test]
     fn test_binary_type_validation() {
         let batch = create_test_batch();
-        let add_expr = Expr::binary(
-            BinaryExpressionOp::Plus,
-            Expr::column(["a"]),
-            Expr::column(["b"]),
-        );
+        let add_expr = Expr::binary(BinaryExpressionOp::Plus, col!("a"), col!("b"));
 
         // Valid: binary result matches expected type
         let result = evaluate_expression(&add_expr, &batch, Some(&DataType::INTEGER));
@@ -1695,6 +2269,620 @@ mod tests {
         // Error: binary result type mismatch
         let result = evaluate_expression(&add_expr, &batch, Some(&DataType::STRING));
         assert_result_error_with_message(result, "Incorrect datatype");
+    }
+
+    #[rstest]
+    #[case::float_double(lit(6_f32), lit(2_f64), DataType::DOUBLE)]
+    #[case::double_float(lit(6_f64), lit(2_f32), DataType::DOUBLE)]
+    #[case::integer_long(lit(6_i32), lit(2_i64), DataType::LONG)]
+    #[case::long_integer(lit(6_i64), lit(2_i32), DataType::LONG)]
+    fn test_arithmetic_rejects_mixed_numeric_types(
+        #[case] left: Expr,
+        #[case] right: Expr,
+        #[case] common_type: DataType,
+        #[values(
+            BinaryExpressionOp::Plus,
+            BinaryExpressionOp::Minus,
+            BinaryExpressionOp::Multiply,
+            BinaryExpressionOp::Divide
+        )]
+        op: BinaryExpressionOp,
+        #[values(false, true)] declare_result_type: bool,
+    ) {
+        let batch = create_test_batch();
+        let expr = Expr::binary(op, left, right);
+        // A requested result type validates the output; it does not cast either operand.
+        let result_type = declare_result_type.then_some(&common_type);
+        assert_result_error_with_message(
+            evaluate_expression(&expr, &batch, result_type),
+            "Invalid arithmetic operation",
+        );
+    }
+
+    fn numeric_type_batch() -> RecordBatch {
+        RecordBatch::try_from_iter([
+            (
+                "f32",
+                Arc::new(Float32Array::from(vec![
+                    Some(6.0),
+                    None,
+                    Some(2.0),
+                    Some(-2.0),
+                ])) as ArrayRef,
+            ),
+            (
+                "f64",
+                Arc::new(Float64Array::from(vec![
+                    Some(6.0),
+                    None,
+                    Some(2.0),
+                    Some(-2.0),
+                ])),
+            ),
+            (
+                "i32",
+                Arc::new(Int32Array::from(vec![Some(6), None, Some(2), Some(-2)])),
+            ),
+            (
+                "i64",
+                Arc::new(Int64Array::from(vec![Some(6), None, Some(2), Some(-2)])),
+            ),
+        ])
+        .unwrap()
+    }
+
+    #[rstest]
+    #[case::float(col!("f32"), lit(2_f32), DataType::FLOAT)]
+    #[case::double(col!("f64"), lit(2_f64), DataType::DOUBLE)]
+    #[case::integer(col!("i32"), lit(2_i32), DataType::INTEGER)]
+    #[case::long(col!("i64"), lit(2_i64), DataType::LONG)]
+    #[case::float_to_double(Expr::cast(col!("f32"), DataType::DOUBLE), lit(2_f64), DataType::DOUBLE)]
+    #[case::integer_to_long(Expr::cast(col!("i32"), DataType::LONG), lit(2_i64), DataType::LONG)]
+    fn test_numeric_arithmetic_same_types_and_explicit_casts(
+        #[case] left: Expr,
+        #[case] right: Expr,
+        #[case] result_type: DataType,
+    ) {
+        let batch = numeric_type_batch();
+        let arrow_type = (&result_type).try_into_arrow().unwrap();
+        for (op, first, third, last) in [
+            (BinaryExpressionOp::Plus, 8.0, 4.0, 0.0),
+            (BinaryExpressionOp::Minus, 4.0, 0.0, -4.0),
+            (BinaryExpressionOp::Multiply, 12.0, 4.0, -4.0),
+            (BinaryExpressionOp::Divide, 3.0, 1.0, -1.0),
+        ] {
+            let expr = Expr::binary(op, left.clone(), right.clone());
+            let result = evaluate_expression(&expr, &batch, Some(&result_type)).unwrap();
+            let expected = Float64Array::from(vec![Some(first), None, Some(third), Some(last)]);
+            let expected = cast(&expected, &arrow_type).unwrap();
+            assert_eq!(result.as_ref(), expected.as_ref(), "{expr}");
+        }
+    }
+
+    #[rstest]
+    #[case::float_double(lit(6_f32), lit(2_f64))]
+    #[case::double_float(lit(6_f64), lit(2_f32))]
+    #[case::integer_long(lit(6_i32), lit(2_i64))]
+    #[case::long_integer(lit(6_i64), lit(2_i32))]
+    fn test_comparison_rejects_mixed_numeric_types(
+        #[case] left: Expr,
+        #[case] right: Expr,
+        #[values(
+            BinaryPredicateOp::Equal,
+            BinaryPredicateOp::LessThan,
+            BinaryPredicateOp::GreaterThan
+        )]
+        op: BinaryPredicateOp,
+    ) {
+        let batch = create_test_batch();
+        let pred = Pred::binary(op, left, right);
+        assert_result_error_with_message(
+            evaluate_predicate(&pred, &batch, false),
+            "Invalid comparison operation",
+        );
+    }
+
+    #[rstest]
+    #[case::float(col!("f32"), lit(2_f32))]
+    #[case::double(col!("f64"), lit(2_f64))]
+    #[case::integer(col!("i32"), lit(2_i32))]
+    #[case::long(col!("i64"), lit(2_i64))]
+    #[case::float_to_double(Expr::cast(col!("f32"), DataType::DOUBLE), lit(2_f64))]
+    #[case::integer_to_long(Expr::cast(col!("i32"), DataType::LONG), lit(2_i64))]
+    fn test_numeric_comparison_same_types_and_explicit_casts(
+        #[case] left: Expr,
+        #[case] right: Expr,
+    ) {
+        let batch = numeric_type_batch();
+        for (op, first, third, last) in [
+            (BinaryPredicateOp::Equal, false, true, false),
+            (BinaryPredicateOp::LessThan, false, false, true),
+            (BinaryPredicateOp::GreaterThan, true, false, false),
+        ] {
+            let pred = Pred::binary(op, left.clone(), right.clone());
+            let result = evaluate_predicate(&pred, &batch, false).unwrap();
+            let expected = BooleanArray::from(vec![Some(first), None, Some(third), Some(last)]);
+            assert_eq!(result, expected, "{pred}");
+        }
+    }
+
+    fn divide(left: Expr, right: Expr) -> Expr {
+        Expr::binary(BinaryExpressionOp::Divide, left, right)
+    }
+
+    #[rstest]
+    #[case::equal_non_null(Some(1), Some(1), false)]
+    #[case::unequal_non_null(Some(1), Some(2), true)]
+    #[case::both_null(None, None, false)]
+    #[case::left_null(None, Some(1), true)]
+    #[case::right_null(Some(1), None, true)]
+    fn test_distinct_is_null_safe(
+        #[case] left: Option<i32>,
+        #[case] right: Option<i32>,
+        #[case] expected: bool,
+    ) {
+        let schema = ArrowSchema::new(vec![
+            ArrowField::new("l", ArrowDataType::Int32, true),
+            ArrowField::new("r", ArrowDataType::Int32, true),
+        ]);
+        let batch = RecordBatch::try_new(
+            Arc::new(schema),
+            vec![
+                Arc::new(Int32Array::from(vec![left])),
+                Arc::new(Int32Array::from(vec![right])),
+            ],
+        )
+        .unwrap();
+
+        let pred = Pred::from_expr(expr!(distinct(col("l"), col("r"))));
+        let result = evaluate_predicate(&pred, &batch, false).unwrap();
+        assert_eq!(result.null_count(), 0);
+        assert_eq!(result.value(0), expected);
+    }
+
+    /// The two element sources `IN` accepts, both holding `elements`: a literal `Array` scalar
+    /// and a single-row `list` column. The batch also carries an `n` column (always `1`) so the
+    /// needle can be a column in the operand-shape rejection test.
+    fn in_element_sources(elements: &[Option<i32>]) -> (Expr, Expr, RecordBatch) {
+        let scalars = elements
+            .iter()
+            .map(|e| e.map_or(Scalar::Null(DataType::INTEGER), Scalar::Integer));
+        let literal = Expr::Literal(Scalar::Array(
+            ArrayData::try_new(ArrayType::new(DataType::INTEGER, true), scalars).unwrap(),
+        ));
+
+        let item = Arc::new(ArrowField::new("item", ArrowDataType::Int32, true));
+        let list = ListArray::new(
+            Arc::clone(&item),
+            OffsetBuffer::new(ScalarBuffer::from(vec![0i32, elements.len() as i32])),
+            Arc::new(Int32Array::from(elements.to_vec())),
+            None,
+        );
+        let schema = ArrowSchema::new(vec![
+            ArrowField::new("n", ArrowDataType::Int32, true),
+            ArrowField::new("list", ArrowDataType::List(item), true),
+        ]);
+        let batch = RecordBatch::try_new(
+            Arc::new(schema),
+            vec![Arc::new(Int32Array::from(vec![1])), Arc::new(list)],
+        )
+        .unwrap();
+        (literal, col!("list"), batch)
+    }
+
+    /// NULL never matches because logical equality treats it as incomparable, including to itself.
+    #[rstest]
+    #[case::present(Some(2), &[Some(1), Some(2)], true)]
+    #[case::absent(Some(9), &[Some(1), Some(2)], false)]
+    #[case::null_needle(None, &[Some(1), Some(2)], false)]
+    #[case::null_needle_with_null_element(None, &[Some(1), None], false)]
+    #[case::null_needle_with_only_null_element(None, &[None], false)]
+    #[case::present_alongside_null_element(Some(1), &[Some(1), None], true)]
+    #[case::absent_alongside_null_element(Some(9), &[Some(1), None], false)]
+    fn test_in_membership_never_nulls(
+        #[case] needle: Option<i32>,
+        #[case] elements: &[Option<i32>],
+        #[case] expected: bool,
+    ) {
+        let (literal_source, column_source, batch) = in_element_sources(elements);
+        let needle = match needle {
+            Some(n) => lit(n),
+            None => null_lit(DataType::INTEGER),
+        };
+        for elements in [literal_source, column_source] {
+            let pred = Pred::binary(BinaryPredicateOp::In, needle.clone(), elements);
+            let result = evaluate_predicate(&pred, &batch, false).unwrap();
+            assert_eq!(result.null_count(), 0);
+            assert_eq!(result.value(0), expected);
+
+            // `IN` never produces NULL, so `NOT IN` is always its exact complement.
+            let result = evaluate_predicate(&Pred::not(pred), &batch, false).unwrap();
+            assert_eq!(result.null_count(), 0);
+            assert_eq!(result.value(0), !expected);
+        }
+    }
+
+    /// Nested elements (struct, array, map) have no logical comparison, See
+    /// [`Scalar::logical_partial_cmp`].
+    #[rstest]
+    #[case::struct_element(Scalar::Struct(
+        StructData::try_new(
+            schema_ref! { nullable "a": INTEGER },
+            vec![Scalar::Integer(1)],
+        )
+        .unwrap(),
+    ))]
+    #[case::array_element(Scalar::Array(
+        ArrayData::try_new(ArrayType::new(DataType::INTEGER, true), vec![1, 2]).unwrap(),
+    ))]
+    #[case::map_element(Scalar::Map(
+        MapData::try_new(
+            MapType::new(DataType::STRING, DataType::INTEGER, false),
+            vec![("k", 1)],
+        )
+        .unwrap(),
+    ))]
+    fn test_in_nested_element_never_matches(#[case] needle: Scalar) {
+        // A single-element literal array holding a structurally identical copy of the needle.
+        let elements = ArrayData::try_new(
+            ArrayType::new(needle.data_type(), true),
+            vec![needle.clone()],
+        )
+        .unwrap();
+
+        let (_, _, batch) = in_element_sources(&[Some(1)]);
+        let pred = Pred::binary(
+            BinaryPredicateOp::In,
+            Expr::Literal(needle),
+            Expr::Literal(Scalar::Array(elements)),
+        );
+        let result = evaluate_predicate(&pred, &batch, false).unwrap();
+        assert_eq!(result.null_count(), 0);
+        assert!(!result.value(0));
+    }
+
+    /// Only a literal left operand is supported, so a column needle is rejected regardless of where
+    /// the elements come from, as is a right operand that holds no elements at all.
+    #[rstest]
+    #[case::column_in_literal_array(in_element_sources(&[Some(1), Some(2)]).0)]
+    #[case::column_in_column(in_element_sources(&[Some(1), Some(2)]).1)]
+    #[case::non_array_right_operand(lit(1))]
+    fn test_in_rejects_unsupported_operand_shapes(#[case] right: Expr) {
+        let (.., batch) = in_element_sources(&[Some(1), Some(2)]);
+        let pred = Pred::binary(BinaryPredicateOp::In, col!("n"), right);
+        assert_result_error_with_message(
+            evaluate_predicate(&pred, &batch, false),
+            "Invalid right value for (NOT) IN comparison",
+        );
+    }
+
+    fn bitmap_values_batch() -> RecordBatch {
+        let positions = Int64Array::from(vec![
+            Some(0),
+            Some(1),
+            Some(2),
+            None,
+            Some(-1),
+            Some(1 << 33),
+        ]);
+        RecordBatch::try_from_iter([("pos", Arc::new(positions) as ArrayRef)]).unwrap()
+    }
+
+    fn bitmap_lookup(positions: &[u32], value: Expr) -> Pred {
+        Pred::try_mumbling_bitmap_contains(encode_positions(positions), value).unwrap()
+    }
+
+    /// NULL values stay NULL; values no bitmap can hold are never contained.
+    #[rstest]
+    #[case::contains_one(
+        false,
+        &[Some(false), Some(true), Some(false), None, Some(false), Some(false)]
+    )]
+    #[case::inverted(true, &[Some(true), Some(false), Some(true), None, Some(true), Some(true)])]
+    fn test_mumbling_bitmap_contains(#[case] inverted: bool, #[case] expected: &[Option<bool>]) {
+        let pred = bitmap_lookup(&[1], col!("pos"));
+        let result = evaluate_predicate(&pred, &bitmap_values_batch(), inverted).unwrap();
+        assert_eq!(result, BooleanArray::from(expected.to_vec()));
+    }
+
+    /// The largest position a bitmap can hold is found; positions beyond it are never contained.
+    #[rstest]
+    #[case::max_position_set(&[2_097_151], &[Some(true), Some(false), Some(false)])]
+    #[case::empty_bitmap(&[], &[Some(false); 3])]
+    fn test_mumbling_bitmap_contains_range_edges(
+        #[case] positions: &[u32],
+        #[case] expected: &[Option<bool>],
+    ) {
+        let values = Int64Array::from(vec![2_097_151, 2_097_152, i64::from(u32::MAX)]);
+        let batch = RecordBatch::try_from_iter([("pos", Arc::new(values) as ArrayRef)]).unwrap();
+        let pred = bitmap_lookup(positions, col!("pos"));
+        let result = evaluate_predicate(&pred, &batch, false).unwrap();
+        assert_eq!(result, BooleanArray::from(expected.to_vec()));
+    }
+
+    #[test]
+    fn test_mumbling_bitmap_contains_rejects_non_long_value() {
+        assert_result_error_with_message(
+            evaluate_predicate(
+                &bitmap_lookup(&[1], lit(1i32)),
+                &bitmap_values_batch(),
+                false,
+            ),
+            "value must be LONG",
+        );
+    }
+
+    #[rstest]
+    #[case::is_null(false, &[false, true])]
+    #[case::is_not_null(true, &[true, false])]
+    fn test_is_null_never_yields_null(#[case] inverted: bool, #[case] expected: &[bool]) {
+        let schema = ArrowSchema::new(vec![ArrowField::new("n", ArrowDataType::Int32, true)]);
+        let batch = RecordBatch::try_new(
+            Arc::new(schema),
+            vec![Arc::new(Int32Array::from(vec![Some(1), None]))],
+        )
+        .unwrap();
+
+        let pred = Pred::from_expr(expr!(is_null(col("n"))));
+        let result = evaluate_predicate(&pred, &batch, inverted).unwrap();
+        assert_eq!(result.null_count(), 0);
+        assert_eq!(result.values().iter().collect::<Vec<_>>(), expected);
+    }
+
+    /// Builds a string array of each representation kernel reads as STRING.
+    type MakeStringArray = fn(Vec<Option<&'static str>>) -> ArrayRef;
+    const STRING_ARRAYS: [MakeStringArray; 3] = [
+        |l| Arc::new(StringArray::from(l)),
+        |l| Arc::new(LargeStringArray::from(l)),
+        |l| Arc::new(StringViewArray::from(l)),
+    ];
+
+    /// The output keeps the input's representation. Rows before the first one needing encoding
+    /// are copied as they are. A slice whose preceding row needs encoding is read only within its
+    /// bounds.
+    #[rstest]
+    #[case::mixed(
+        &[
+            Some("data/a.parquet"),
+            None,
+            Some("data/a b.parquet"),
+            Some("s3://bucket/a#1.parquet"),
+            Some("s3://bucket/b.parquet"),
+            None,
+        ],
+        &[
+            Some("data/a.parquet"),
+            None,
+            Some("data/a%20b.parquet"),
+            Some("s3://bucket/a%231.parquet"),
+            Some("s3://bucket/b.parquet"),
+            None,
+        ],
+    )]
+    #[case::only_a_lone_escape_changes(
+        &[Some("data/a.parquet"), None, Some(" ")],
+        &[Some("data/a.parquet"), None, Some("%20")],
+    )]
+    fn test_uri_encode_file_location(
+        #[case] locations: &[Option<&'static str>],
+        #[case] expected: &[Option<&'static str>],
+        #[values(0, 1, 2)] representation: usize,
+        #[values(None, Some(&DataType::STRING))] result_type: Option<&'static DataType>,
+        #[values(false, true)] sliced: bool,
+    ) {
+        let make_array = STRING_ARRAYS[representation];
+        let input = if sliced {
+            let rows = [Some("a b.parquet")]
+                .into_iter()
+                .chain(locations.iter().copied());
+            make_array(rows.collect()).slice(1, locations.len())
+        } else {
+            make_array(locations.to_vec())
+        };
+        let batch = RecordBatch::try_from_iter([("l", input.clone())]).unwrap();
+        let expr = Expr::unary(UnaryExpressionOp::UriEncodeFileLocation, col!("l"));
+        let result = evaluate_expression(&expr, &batch, result_type).unwrap();
+        assert_eq!(result.data_type(), input.data_type());
+        let result = cast(&result, &ArrowDataType::Utf8).unwrap();
+        assert_eq!(
+            result.as_string::<i32>(),
+            &StringArray::from(expected.to_vec())
+        );
+    }
+
+    /// An input with nothing to encode is returned as is. A slice is checked only within its
+    /// bounds, so a row before it that needs encoding does not matter.
+    #[rstest]
+    fn test_uri_encode_file_location_returns_unchanged_input(
+        #[values(0, 1, 2)] representation: usize,
+        #[values(false, true)] sliced: bool,
+    ) {
+        let unchanged = [Some("data/a.parquet"), None, Some("s3://bucket/a.parquet")];
+        let make_array = STRING_ARRAYS[representation];
+        let input = if sliced {
+            make_array([Some("a b.parquet")].into_iter().chain(unchanged).collect()).slice(1, 3)
+        } else {
+            make_array(unchanged.to_vec())
+        };
+        let batch = RecordBatch::try_from_iter([("l", input.clone())]).unwrap();
+        let expr = Expr::unary(UnaryExpressionOp::UriEncodeFileLocation, col!("l"));
+        let result = evaluate_expression(&expr, &batch, None).unwrap();
+        assert!(Arc::ptr_eq(&result, &input));
+    }
+
+    #[test]
+    fn test_uri_encode_file_location_rejects_non_string_input() {
+        let batch =
+            RecordBatch::try_from_iter([("n", Arc::new(Int32Array::from(vec![1])) as ArrayRef)])
+                .unwrap();
+        let expr = Expr::unary(UnaryExpressionOp::UriEncodeFileLocation, col!("n"));
+        let err = evaluate_expression(&expr, &batch, None).unwrap_err();
+        assert!(
+            matches!(err, KernelError::InvalidExpressionEvaluation(_)),
+            "{err}"
+        );
+    }
+
+    #[rstest]
+    fn test_unary_expression_rejects_non_string_output(
+        #[values(UnaryExpressionOp::TO_JSON, UnaryExpressionOp::UriEncodeFileLocation)]
+        op: UnaryExpressionOp,
+    ) {
+        let batch =
+            RecordBatch::try_from_iter([("s", Arc::new(StringArray::from(vec!["a"])) as ArrayRef)])
+                .unwrap();
+        let expr = Expr::unary(op, col!("s"));
+        let err = evaluate_expression(&expr, &batch, Some(&DataType::INTEGER)).unwrap_err();
+        assert!(
+            matches!(err, KernelError::InvalidExpressionEvaluation(_)),
+            "{err}"
+        );
+    }
+
+    /// Each reference paired with whether it has a URI scheme.
+    const HAS_URI_SCHEME_CASES: &[(Option<&str>, Option<bool>)] = &[
+        (Some("s3://bucket/a.parquet"), Some(true)),
+        (
+            Some("abfss://c@a.dfs.core.windows.net/t/a b.parquet"),
+            Some(true),
+        ),
+        (Some("C:/data"), Some(true)),
+        (Some("x+y.z-1:rest"), Some(true)),
+        (Some("data/a.parquet"), Some(false)),
+        (Some("data/a:b.parquet"), Some(false)),
+        (Some("1abc:/a"), Some(false)),
+        (Some(":a"), Some(false)),
+        (Some(""), Some(false)),
+        (None, None),
+    ];
+
+    #[rstest]
+    fn test_has_uri_scheme(
+        #[values(
+            |r| Arc::new(StringArray::from(r)) as ArrayRef,
+            |r| Arc::new(LargeStringArray::from(r)) as ArrayRef,
+            |r| Arc::new(StringViewArray::from(r)) as ArrayRef
+        )]
+        make_array: fn(Vec<Option<&'static str>>) -> ArrayRef,
+        #[values(false, true)] inverted: bool,
+    ) {
+        let references = HAS_URI_SCHEME_CASES.iter().map(|(r, _)| *r).collect();
+        let batch = RecordBatch::try_from_iter([("r", make_array(references))]).unwrap();
+        let result =
+            evaluate_predicate(&Pred::has_uri_scheme(col!("r")), &batch, inverted).unwrap();
+        let expected: BooleanArray = HAS_URI_SCHEME_CASES
+            .iter()
+            .map(|(_, has_scheme)| has_scheme.map(|h| h != inverted))
+            .collect();
+        assert_eq!(result, expected);
+    }
+
+    #[test]
+    fn test_has_uri_scheme_rejects_non_string_input() {
+        let batch =
+            RecordBatch::try_from_iter([("n", Arc::new(Int32Array::from(vec![1])) as ArrayRef)])
+                .unwrap();
+        let err = evaluate_predicate(&Pred::has_uri_scheme(col!("n")), &batch, false).unwrap_err();
+        assert!(
+            matches!(err, KernelError::InvalidExpressionEvaluation(_)),
+            "{err}"
+        );
+    }
+
+    #[rstest]
+    #[case::and_false_beats_null(JunctionPredicateOp::And, Some(false), None, Some(false))]
+    #[case::and_null_left_false_right(JunctionPredicateOp::And, None, Some(false), Some(false))]
+    #[case::and_true_with_null_is_null(JunctionPredicateOp::And, Some(true), None, None)]
+    #[case::and_both_null_is_null(JunctionPredicateOp::And, None, None, None)]
+    #[case::or_true_beats_null(JunctionPredicateOp::Or, Some(true), None, Some(true))]
+    #[case::or_null_left_true_right(JunctionPredicateOp::Or, None, Some(true), Some(true))]
+    #[case::or_false_with_null_is_null(JunctionPredicateOp::Or, Some(false), None, None)]
+    #[case::or_both_null_is_null(JunctionPredicateOp::Or, None, None, None)]
+    fn test_junction_uses_kleene_logic(
+        #[case] op: JunctionPredicateOp,
+        #[case] left: Option<bool>,
+        #[case] right: Option<bool>,
+        #[case] expected: Option<bool>,
+    ) {
+        let schema = ArrowSchema::new(vec![ArrowField::new("x", ArrowDataType::Int32, false)]);
+        let batch =
+            RecordBatch::try_new(Arc::new(schema), vec![Arc::new(Int32Array::from(vec![1]))])
+                .unwrap();
+
+        let operand = |v: Option<bool>| match v {
+            Some(b) => Pred::literal(b),
+            None => Pred::NULL,
+        };
+        let pred = Pred::junction(op, [operand(left), operand(right)]);
+
+        let result = evaluate_predicate(&pred, &batch, false).unwrap();
+        let actual = result.is_valid(0).then(|| result.value(0));
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn test_divide_integer_truncates_and_rejects_zero_divisor() {
+        let schema = ArrowSchema::new(vec![
+            ArrowField::new("n", ArrowDataType::Int32, false),
+            ArrowField::new("d", ArrowDataType::Int32, false),
+            ArrowField::new("zero", ArrowDataType::Int32, false),
+        ]);
+        let batch = RecordBatch::try_new(
+            Arc::new(schema),
+            vec![
+                Arc::new(Int32Array::from(vec![7])),
+                Arc::new(Int32Array::from(vec![2])),
+                Arc::new(Int32Array::from(vec![0])),
+            ],
+        )
+        .unwrap();
+
+        let quotient = evaluate_expression(
+            &divide(col!("n"), col!("d")),
+            &batch,
+            Some(&DataType::INTEGER),
+        )
+        .unwrap();
+        assert_eq!(
+            quotient.as_any().downcast_ref::<Int32Array>().unwrap(),
+            &Int32Array::from(vec![3])
+        );
+
+        let result = evaluate_expression(
+            &divide(col!("n"), col!("zero")),
+            &batch,
+            Some(&DataType::INTEGER),
+        );
+        assert_result_error_with_message(result, "Divide by zero");
+    }
+
+    #[test]
+    fn test_divide_float_by_zero_yields_infinity_and_nan() {
+        let schema = ArrowSchema::new(vec![
+            ArrowField::new("n", ArrowDataType::Float64, false),
+            ArrowField::new("zero", ArrowDataType::Float64, false),
+        ]);
+        let batch = RecordBatch::try_new(
+            Arc::new(schema),
+            vec![
+                Arc::new(Float64Array::from(vec![7.0])),
+                Arc::new(Float64Array::from(vec![0.0])),
+            ],
+        )
+        .unwrap();
+
+        let eval = |expr| {
+            let array = evaluate_expression(&expr, &batch, Some(&DataType::DOUBLE)).unwrap();
+            assert_eq!(array.null_count(), 0);
+            array
+                .as_any()
+                .downcast_ref::<Float64Array>()
+                .unwrap()
+                .value(0)
+        };
+
+        assert!(eval(divide(col!("n"), col!("zero"))).is_infinite());
+        assert!(eval(divide(col!("zero"), col!("zero"))).is_nan());
     }
 
     fn create_json_batch() -> RecordBatch {
@@ -1707,17 +2895,284 @@ mod tests {
         RecordBatch::try_new(Arc::new(schema), vec![Arc::new(json_strings)]).unwrap()
     }
 
+    #[rstest]
+    #[case::keeps_on_true(Some(true), false)]
+    #[case::nulls_on_false(Some(false), true)]
+    #[case::nulls_on_null(None, true)]
+    fn test_struct_nullability_predicate_keeps_only_true_rows(
+        #[case] predicate: Option<bool>,
+        #[case] expect_null_struct: bool,
+    ) {
+        let schema = ArrowSchema::new(vec![
+            ArrowField::new("v", ArrowDataType::Int32, true),
+            ArrowField::new("p", ArrowDataType::Boolean, true),
+        ]);
+        let batch = RecordBatch::try_new(
+            Arc::new(schema),
+            vec![
+                Arc::new(Int32Array::from(vec![1])),
+                Arc::new(BooleanArray::from(vec![predicate])),
+            ],
+        )
+        .unwrap();
+
+        let output_type = DataType::from(schema! { nullable "v": INTEGER });
+        let expr = Expr::struct_with_nullability_from(
+            [Arc::new(col!("v"))],
+            Arc::new(Expr::from_pred(Pred::from_expr(col!("p")))),
+        );
+
+        let result = evaluate_expression(&expr, &batch, Some(&output_type)).unwrap();
+        let result = result.as_any().downcast_ref::<StructArray>().unwrap();
+        assert_eq!(result.is_null(0), expect_null_struct);
+    }
+
+    /// Delta truncates timestamp stats down to milliseconds, so `ToJson` must emit exactly three
+    /// fractional digits, floored: a max stat above the true value lets readers prune a file that
+    /// still holds a matching row. `full_precision_timestamps` keeps all six microsecond digits.
+    /// `Timestamp` carries a `Z` suffix, `TimestampNtz` none.
+    #[rstest]
+    // Sub-millisecond digits are dropped, not rounded (.298677 -> .298).
+    #[case::micros_dropped(
+        1_783_007_755_298_677,
+        "2026-07-02T15:55:55.298",
+        "2026-07-02T15:55:55.298677"
+    )]
+    // A value that would carry to the next second if the formatter rounded instead of truncating.
+    #[case::no_round_up(
+        1_783_007_755_999_900,
+        "2026-07-02T15:55:55.999",
+        "2026-07-02T15:55:55.999900"
+    )]
+    // Pre-epoch: -1500us must floor to -2ms (.998), not truncate toward zero to -1ms (.999).
+    #[case::pre_epoch_floors(-1_500, "1969-12-31T23:59:59.998", "1969-12-31T23:59:59.998500")]
+    // Whole milliseconds keep their trailing zeros rather than collapsing to fewer digits.
+    #[case::exact_millis(
+        1_783_007_755_000_000,
+        "2026-07-02T15:55:55.000",
+        "2026-07-02T15:55:55.000000"
+    )]
+    fn test_to_json_timestamp_precision(
+        #[case] micros: i64,
+        #[case] expected_millis: &str,
+        #[case] expected_micros: &str,
+        #[values(None, Some("UTC"))] timezone: Option<&str>,
+        #[values(false, true)] full_precision_timestamps: bool,
+    ) {
+        let array = TimestampMicrosecondArray::from(vec![micros]);
+        let array: ArrayRef = match timezone {
+            Some(tz) => Arc::new(array.with_timezone(tz)),
+            None => Arc::new(array),
+        };
+        let field = ArrowField::new("ts", array.data_type().clone(), true);
+        let value = StructArray::from(vec![(Arc::new(field), array)]);
+
+        let expected = if full_precision_timestamps {
+            expected_micros
+        } else {
+            expected_millis
+        };
+        // A UTC-annotated array renders the protocol's `Z` suffix; NTZ has no offset at all.
+        let suffix = if timezone.is_some() { "Z" } else { "" };
+        assert_eq!(
+            to_json_string(full_precision_timestamps, value),
+            format!(r#"{{"ts":"{expected}{suffix}"}}"#)
+        );
+    }
+
+    /// A Delta `TIMESTAMP` stat is always UTC, so every spelling of the UTC annotation must render
+    /// the same literal `Z` form rather than a numeric offset a strict reader would reject. Nested
+    /// too, since arrow applies the format per array at any depth.
+    #[rstest]
+    fn test_to_json_renders_utc_timestamps_with_a_z_suffix(
+        #[values("UTC", "Etc/UTC", "+00:00")] timezone: &str,
+    ) {
+        let expected = "2026-07-02T15:55:55.298Z";
+        let ts = Arc::new(
+            TimestampMicrosecondArray::from(vec![1_783_007_755_298_677i64]).with_timezone(timezone),
+        ) as ArrayRef;
+        let leaf = ArrowField::new("ts", ts.data_type().clone(), true);
+        let inner = StructArray::from(vec![(Arc::new(leaf), ts)]);
+
+        let nested_field = ArrowField::new("minValues", inner.data_type().clone(), true);
+        let outer = StructArray::from(vec![(
+            Arc::new(nested_field),
+            Arc::new(inner.clone()) as ArrayRef,
+        )]);
+
+        for (value, expected) in [
+            (inner, format!(r#"{{"ts":"{expected}"}}"#)),
+            (outer, format!(r#"{{"minValues":{{"ts":"{expected}"}}}}"#)),
+        ] {
+            assert_eq!(
+                to_json_string(false, value),
+                expected,
+                "timezone {timezone}"
+            );
+        }
+    }
+
+    /// `ParseJson` recovers what `ToJson` wrote with `full_precision_timestamps` exactly, and
+    /// recovers its default output only down to the millisecond.
+    #[rstest]
+    #[case::full_precision(true, 1_783_007_755_298_677)]
+    #[case::millis(false, 1_783_007_755_298_000)]
+    fn test_parse_json_round_trips_timestamp_json(
+        #[case] full_precision_timestamps: bool,
+        #[case] expected_micros: i64,
+    ) {
+        let micros = 1_783_007_755_298_677;
+        let ts = Arc::new(TimestampMicrosecondArray::from(vec![micros]).with_timezone("UTC"))
+            as ArrayRef;
+        let ntz = Arc::new(TimestampMicrosecondArray::from(vec![micros])) as ArrayRef;
+        let value = StructArray::from(vec![
+            (
+                Arc::new(ArrowField::new("ts", ts.data_type().clone(), true)),
+                ts,
+            ),
+            (
+                Arc::new(ArrowField::new("ntz", ntz.data_type().clone(), true)),
+                ntz,
+            ),
+        ]);
+        let schema = ArrowSchema::new(vec![ArrowField::new("s", value.data_type().clone(), true)]);
+        let batch = RecordBatch::try_new(Arc::new(schema), vec![Arc::new(value)]).unwrap();
+
+        let output_schema = schema_ref! {
+            nullable "ts": TIMESTAMP,
+            nullable "ntz": TIMESTAMP_NTZ,
+        };
+        let op = UnaryExpressionOp::ToJson {
+            full_precision_timestamps,
+        };
+        let expr = Expr::parse_json(Expr::unary(op, col!("s")), output_schema);
+        let result = evaluate_expression(&expr, &batch, None).unwrap();
+        let result = result.as_struct();
+        for name in ["ts", "ntz"] {
+            let parsed = result
+                .column_by_name(name)
+                .unwrap()
+                .as_primitive::<TimestampMicrosecondType>();
+            assert_eq!(parsed.value(0), expected_micros, "{name}");
+        }
+    }
+
+    #[rstest]
+    #[case::non_string_output(Some(&DataType::INTEGER), "but caller expects integer")]
+    #[case::non_struct_input(Some(&DataType::STRING), "TO_JSON can only be applied to struct")]
+    fn test_to_json_rejects_invalid_types(
+        #[case] result_type: Option<&DataType>,
+        #[case] expected_error: &str,
+        #[values(false, true)] full_precision_timestamps: bool,
+    ) {
+        let op = UnaryExpressionOp::ToJson {
+            full_precision_timestamps,
+        };
+        let expr = Expr::unary(op, col!("a"));
+        let result = evaluate_expression(&expr, &create_test_batch(), result_type);
+        assert_result_error_with_message(result, expected_error);
+    }
+
+    /// Evaluates `ToJson` over a one-column batch wrapping `value` and returns the encoded row.
+    fn to_json_string(full_precision_timestamps: bool, value: StructArray) -> String {
+        let schema = ArrowSchema::new(vec![ArrowField::new("s", value.data_type().clone(), true)]);
+        let batch = RecordBatch::try_new(Arc::new(schema), vec![Arc::new(value)]).unwrap();
+        let op = UnaryExpressionOp::ToJson {
+            full_precision_timestamps,
+        };
+        let expr = Expr::unary(op, col!("s"));
+        let result = evaluate_expression(&expr, &batch, Some(&DataType::STRING)).unwrap();
+        let result = result.as_any().downcast_ref::<StringArray>().unwrap();
+        result.value(0).to_string()
+    }
+
+    /// Base64 would render `0xABCD` as `q80=`.
+    #[test]
+    fn test_to_json_encodes_binary_as_hex_and_nests_structs_and_arrays() {
+        let item = Arc::new(ArrowField::new("item", ArrowDataType::Int32, true));
+        let list = ListArray::new(
+            Arc::clone(&item),
+            OffsetBuffer::new(ScalarBuffer::from(vec![0i32, 2])),
+            Arc::new(Int32Array::from(vec![1, 2])),
+            None,
+        );
+        let inner = Fields::from(vec![Arc::new(ArrowField::new(
+            "z",
+            ArrowDataType::Int32,
+            true,
+        ))]);
+        let nested = StructArray::new(
+            inner.clone(),
+            vec![Arc::new(Int32Array::from(vec![7]))],
+            None,
+        );
+        let fields = Fields::from(vec![
+            Arc::new(ArrowField::new("b", ArrowDataType::Binary, true)),
+            Arc::new(ArrowField::new("l", ArrowDataType::List(item), true)),
+            Arc::new(ArrowField::new("n", ArrowDataType::Struct(inner), true)),
+        ]);
+        let value = StructArray::new(
+            fields.clone(),
+            vec![
+                Arc::new(BinaryArray::from(vec![&[0xABu8, 0xCDu8][..]])),
+                Arc::new(list),
+                Arc::new(nested),
+            ],
+            None,
+        );
+        let schema = ArrowSchema::new(vec![ArrowField::new(
+            "s",
+            ArrowDataType::Struct(fields),
+            true,
+        )]);
+        let batch = RecordBatch::try_new(Arc::new(schema), vec![Arc::new(value)]).unwrap();
+
+        let expr = Expr::unary(UnaryExpressionOp::TO_JSON, col!("s"));
+        let result = evaluate_expression(&expr, &batch, Some(&DataType::STRING)).unwrap();
+        let result = result.as_any().downcast_ref::<StringArray>().unwrap();
+        assert_eq!(result.value(0), r#"{"b":"abcd","l":[1,2],"n":{"z":7}}"#);
+    }
+
+    /// An empty string is not valid JSON, so it does not parse to an empty struct.
+    ///
+    /// Nulling the whole batch for one unparseable row is a limitation rather than a guarantee: the
+    /// `arrow-json` error names no row, so the fallback can only blanket the array it was given,
+    /// discarding stats from rows that parsed fine.
+    #[rstest]
+    #[case::empty_string(vec![Some("")], 1)]
+    #[case::malformed(vec![Some("{not json")], 1)]
+    #[case::one_bad_input_nulls_whole_batch(vec![Some(""), Some(r#"{"a":1}"#)], 2)]
+    fn test_parse_json_permissively_nulls_unparseable_batches(
+        #[case] input: Vec<Option<&str>>,
+        #[case] expected_null_count: usize,
+    ) {
+        let output_schema = schema_ref! {
+            nullable "a": LONG,
+        };
+        let schema = ArrowSchema::new(vec![ArrowField::new("s", ArrowDataType::Utf8, true)]);
+        let batch = RecordBatch::try_new(
+            Arc::new(schema),
+            vec![Arc::new(StringArray::from(input.clone()))],
+        )
+        .unwrap();
+
+        let expr = Expr::parse_json(col!("s"), output_schema);
+        let result = evaluate_expression(&expr, &batch, None).expect("parses permissively");
+        assert_eq!(result.len(), input.len());
+        assert_eq!(result.null_count(), expected_null_count);
+    }
+
     #[test]
     fn test_parse_json_basic() {
         let batch = create_json_batch();
 
         // Define the output schema for parsing
-        let output_schema = Arc::new(StructType::new_unchecked(vec![
-            StructField::new("a", DataType::LONG, true),
-            StructField::new("b", DataType::STRING, true),
-        ]));
+        let output_schema = schema_ref! {
+            nullable "a": LONG,
+            nullable "b": STRING,
+        };
 
-        let expr = Expr::parse_json(column_expr!("json_col"), output_schema);
+        let expr = Expr::parse_json(col!("json_col"), output_schema);
         let result = evaluate_expression(&expr, &batch, None).unwrap();
 
         let struct_result = result.as_any().downcast_ref::<StructArray>().unwrap();
@@ -1743,6 +3198,81 @@ mod tests {
         assert_eq!(b_col.value(2), "test");
     }
 
+    #[rstest]
+    fn test_extract_variant_column_preserves_binary_representation(
+        #[values(
+            ArrowDataType::Binary,
+            ArrowDataType::LargeBinary,
+            ArrowDataType::BinaryView
+        )]
+        binary_type: ArrowDataType,
+    ) {
+        let metadata = cast(
+            &BinaryArray::from(vec![&[0x01, 0x00, 0x00][..]]),
+            &binary_type,
+        )
+        .unwrap();
+        let value = cast(&BinaryArray::from(vec![&[0x0C, 0x01][..]]), &binary_type).unwrap();
+        let fields: Fields = vec![
+            ArrowField::new("metadata", binary_type.clone(), false),
+            ArrowField::new("value", binary_type, false),
+        ]
+        .into();
+        let variant_arrow_type = ArrowDataType::Struct(fields.clone());
+        let variant = StructArray::try_new(fields, vec![metadata, value], None).unwrap();
+        let schema = ArrowSchema::new(vec![ArrowField::new("v", variant_arrow_type.clone(), true)]);
+        let batch = RecordBatch::try_new(Arc::new(schema), vec![Arc::new(variant)]).unwrap();
+
+        let result =
+            evaluate_expression(&col!("v"), &batch, Some(&DataType::unshredded_variant())).unwrap();
+
+        assert_eq!(result.data_type(), &variant_arrow_type);
+    }
+
+    #[test]
+    fn test_parse_json_large_string_array() {
+        // See issue#1923: parse_json should handle LargeStringArray (64-bit offsets)
+        let schema = ArrowSchema::new(vec![ArrowField::new(
+            "json_col",
+            ArrowDataType::LargeUtf8,
+            true,
+        )]);
+        let json_strings = LargeStringArray::from(vec![
+            Some(r#"{"a": 1, "b": "hello"}"#),
+            Some(r#"{"a": 2, "b": "world"}"#),
+            Some(r#"{"a": 3, "b": "test"}"#),
+        ]);
+        let batch = RecordBatch::try_new(Arc::new(schema), vec![Arc::new(json_strings)]).unwrap();
+
+        let output_schema = schema_ref! {
+            nullable "a": LONG,
+            nullable "b": STRING,
+        };
+
+        let expr = Expr::parse_json(col!("json_col"), output_schema);
+        let result = evaluate_expression(&expr, &batch, None).unwrap();
+
+        let struct_result = result.as_any().downcast_ref::<StructArray>().unwrap();
+        assert_eq!(struct_result.num_columns(), 2);
+        assert_eq!(struct_result.len(), 3);
+
+        let a_col = struct_result
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        assert_eq!(a_col.values(), &[1, 2, 3]);
+
+        let b_col = struct_result
+            .column(1)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        assert_eq!(b_col.value(0), "hello");
+        assert_eq!(b_col.value(1), "world");
+        assert_eq!(b_col.value(2), "test");
+    }
+
     #[test]
     fn test_parse_json_nested_struct() {
         let schema = ArrowSchema::new(vec![ArrowField::new("json_col", ArrowDataType::Utf8, true)]);
@@ -1753,16 +3283,15 @@ mod tests {
         let batch = RecordBatch::try_new(Arc::new(schema), vec![Arc::new(json_strings)]).unwrap();
 
         // Define nested output schema
-        let inner_schema = StructType::new_unchecked(vec![
-            StructField::new("x", DataType::LONG, true),
-            StructField::new("y", DataType::LONG, true),
-        ]);
-        let output_schema = Arc::new(StructType::new_unchecked(vec![
-            StructField::new("outer", DataType::LONG, true),
-            StructField::new("inner", DataType::Struct(Box::new(inner_schema)), true),
-        ]));
+        let output_schema = schema_ref! {
+            nullable "outer": LONG,
+            nullable "inner": {
+                nullable "x": LONG,
+                nullable "y": LONG,
+            },
+        };
 
-        let expr = Expr::parse_json(column_expr!("json_col"), output_schema);
+        let expr = Expr::parse_json(col!("json_col"), output_schema);
         let result = evaluate_expression(&expr, &batch, None).unwrap();
 
         let struct_result = result.as_any().downcast_ref::<StructArray>().unwrap();
@@ -1797,36 +3326,109 @@ mod tests {
         assert_eq!(y_col.values(), &[2, 4]);
     }
 
-    #[test]
-    fn test_parse_json_with_nulls() {
-        let schema = ArrowSchema::new(vec![ArrowField::new("json_col", ArrowDataType::Utf8, true)]);
-        // NULL JSON strings are treated as empty objects {}
-        let json_strings = StringArray::from(vec![Some(r#"{"a": 1}"#), None, Some(r#"{"a": 3}"#)]);
-        let batch = RecordBatch::try_new(Arc::new(schema), vec![Arc::new(json_strings)]).unwrap();
-
-        let output_schema = Arc::new(StructType::new_unchecked(vec![StructField::new(
-            "a",
-            DataType::LONG,
-            true,
-        )]));
-
-        let expr = Expr::parse_json(column_expr!("json_col"), output_schema);
+    #[rstest]
+    fn test_parse_json_preserves_null_inputs(
+        #[values(ArrowDataType::Utf8, ArrowDataType::LargeUtf8, ArrowDataType::Utf8View)]
+        input_type: ArrowDataType,
+        #[values(0, 1)] offset: usize,
+    ) {
+        let json_strings = StringArray::from(vec![
+            Some(r#"{"a":1}"#),
+            None,
+            Some("{}"),
+            Some(r#"{"a":null}"#),
+            Some(r#"{"a":3}"#),
+            None,
+        ]);
+        let json_strings = cast(&json_strings, &input_type).unwrap().slice(offset, 5);
+        let batch = RecordBatch::try_from_iter([("json_col", json_strings)]).unwrap();
+        let output_schema = schema_ref! { nullable "a": LONG };
+        let expr = Expr::parse_json(col!("json_col"), output_schema.clone());
         let result = evaluate_expression(&expr, &batch, None).unwrap();
+        let result = result.as_struct();
+        assert_eq!(result.len(), 5);
+        let values = [Some(1), None, None, None, Some(3), None];
+        assert_eq!(
+            result.column(0).as_ref(),
+            &Int64Array::from(values[offset..offset + 5].to_vec()),
+        );
 
-        let struct_result = result.as_any().downcast_ref::<StructArray>().unwrap();
-        assert_eq!(struct_result.len(), 3);
+        let nulls = BooleanArray::from(vec![false, true, false, false, false, true]);
+        let is_null = evaluate_predicate(&Pred::is_null(expr.clone()), &batch, false).unwrap();
+        assert_eq!(is_null, nulls.slice(offset, 5));
 
-        let a_col = struct_result
-            .column(0)
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .unwrap();
-        // Row 0 has value 1, row 1 is null (from empty {}), row 2 has value 3
-        assert!(!a_col.is_null(0));
-        assert_eq!(a_col.value(0), 1);
-        assert!(a_col.is_null(1)); // NULL JSON string -> empty object -> null field
-        assert!(!a_col.is_null(2));
-        assert_eq!(a_col.value(2), 3);
+        let fallback = Expr::parse_json(lit(r#"{"a":42}"#), output_schema);
+        let coalesced =
+            evaluate_expression(&Expr::coalesce([expr, fallback]), &batch, None).unwrap();
+        let values = [Some(1), Some(42), None, None, Some(3), Some(42)];
+        assert_eq!(coalesced.null_count(), 0);
+        assert_eq!(
+            coalesced.as_struct().column(0).as_ref(),
+            &Int64Array::from(values[offset..offset + 5].to_vec()),
+        );
+    }
+
+    #[rstest]
+    #[case::required_long(schema_ref! { not_null "a": LONG }, r#"{"a":1}"#,
+        Arc::new(Int64Array::from(vec![1])))]
+    #[case::required_date(schema_ref! { not_null "a": DATE }, r#"{"a":"1970-01-02"}"#,
+        Arc::new(Date32Array::from(vec![1])))]
+    fn test_parse_json_null_root_preserves_required_field(
+        #[case] output_schema: SchemaRef,
+        #[case] valid: &str,
+        #[case] expected: ArrayRef,
+    ) {
+        let batch = RecordBatch::try_from_iter([(
+            "json_col",
+            Arc::new(StringArray::from(vec![None, Some("null"), Some(valid)])) as ArrayRef,
+        )])
+        .unwrap();
+        let expr = Expr::parse_json(col!("json_col"), output_schema);
+        let result = evaluate_expression(&expr, &batch, None).expect("parses permissively");
+        let parsed = result.as_struct();
+        assert_eq!(parsed.len(), 3);
+        assert!(parsed.is_null(0) && parsed.is_null(1) && parsed.is_valid(2));
+        assert_eq!(parsed.column(0).slice(2, 1).as_ref(), expected.as_ref());
+    }
+
+    #[rstest]
+    #[case::required_long(schema_ref! { not_null "a": LONG }, r#"{"a":1}"#)]
+    #[case::required_date(schema_ref! { not_null "a": DATE }, r#"{"a":"1970-01-02"}"#)]
+    fn test_parse_json_invalid_required_field_nulls_batch(
+        #[case] output_schema: SchemaRef,
+        #[case] valid: &str,
+        #[values("{}", r#"{"a":null}"#, r#"{"a":"invalid"}"#)] invalid: &str,
+    ) {
+        let batch = RecordBatch::try_from_iter([(
+            "json_col",
+            Arc::new(StringArray::from(vec![invalid, valid])) as ArrayRef,
+        )])
+        .unwrap();
+        let expr = Expr::parse_json(col!("json_col"), output_schema);
+        let result = evaluate_expression(&expr, &batch, None).expect("parses permissively");
+        assert_eq!(result.len(), 2);
+        assert_eq!(result.null_count(), 2);
+    }
+
+    #[rstest]
+    #[case::empty(vec![])]
+    #[case::all_null(vec![None, None])]
+    #[case::mixed(vec![Some("{}"), None, Some("{}")])]
+    fn test_parse_json_empty_schema_preserves_nulls_and_rows(#[case] input: Vec<Option<&str>>) {
+        let nulls: Vec<_> = input.iter().map(Option::is_none).collect();
+        let batch = RecordBatch::try_from_iter([(
+            "json_col",
+            Arc::new(StringArray::from(input)) as ArrayRef,
+        )])
+        .unwrap();
+        let expr = Expr::parse_json(col!("json_col"), Arc::new(StructType::new_unchecked([])));
+        let result = evaluate_expression(&expr, &batch, None).unwrap();
+        assert_eq!(result.len(), nulls.len());
+        assert_eq!(result.as_struct().num_columns(), 0);
+        assert_eq!(
+            evaluate_predicate(&Pred::is_null(expr), &batch, false).unwrap(),
+            BooleanArray::from(nulls),
+        );
     }
 
     #[test]
@@ -1835,13 +3437,9 @@ mod tests {
         let json_strings: StringArray = StringArray::from(Vec::<Option<&str>>::new());
         let batch = RecordBatch::try_new(Arc::new(schema), vec![Arc::new(json_strings)]).unwrap();
 
-        let output_schema = Arc::new(StructType::new_unchecked(vec![StructField::new(
-            "a",
-            DataType::LONG,
-            true,
-        )]));
+        let output_schema = schema_ref! { nullable "a": LONG };
 
-        let expr = Expr::parse_json(column_expr!("json_col"), output_schema);
+        let expr = Expr::parse_json(col!("json_col"), output_schema);
         let result = evaluate_expression(&expr, &batch, None).unwrap();
 
         let struct_result = result.as_any().downcast_ref::<StructArray>().unwrap();
@@ -1859,12 +3457,12 @@ mod tests {
         ]);
         let batch = RecordBatch::try_new(Arc::new(schema), vec![Arc::new(json_strings)]).unwrap();
 
-        let output_schema = Arc::new(StructType::new_unchecked(vec![
-            StructField::new("a", DataType::LONG, true),
-            StructField::new("b", DataType::STRING, true),
-        ]));
+        let output_schema = schema_ref! {
+            nullable "a": LONG,
+            nullable "b": STRING,
+        };
 
-        let expr = Expr::parse_json(column_expr!("json_col"), output_schema);
+        let expr = Expr::parse_json(col!("json_col"), output_schema);
         let result = evaluate_expression(&expr, &batch, None).unwrap();
 
         let struct_result = result.as_any().downcast_ref::<StructArray>().unwrap();
@@ -1900,12 +3498,12 @@ mod tests {
         let batch = RecordBatch::try_new(Arc::new(schema), vec![Arc::new(json_strings)]).unwrap();
 
         // Schema only asks for "a" and "b"
-        let output_schema = Arc::new(StructType::new_unchecked(vec![
-            StructField::new("a", DataType::LONG, true),
-            StructField::new("b", DataType::STRING, true),
-        ]));
+        let output_schema = schema_ref! {
+            nullable "a": LONG,
+            nullable "b": STRING,
+        };
 
-        let expr = Expr::parse_json(column_expr!("json_col"), output_schema);
+        let expr = Expr::parse_json(col!("json_col"), output_schema);
         let result = evaluate_expression(&expr, &batch, None).unwrap();
 
         let struct_result = result.as_any().downcast_ref::<StructArray>().unwrap();
@@ -1929,47 +3527,239 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_json_errors_return_nulls() {
-        // ParseJson is used for stats parsing. Corrupt or unparseable values should produce
-        // null output rather than failing the query -- files with null stats simply skip data
-        // skipping and are always included in scan results.
+    fn test_parse_json_strict_leaf_errors_fall_back_to_all_null_struct() {
+        // ParseJson is used for stats parsing. Type-parse failures on strict leaves still hit
+        // the coarse swallow inside the ParseJson arm, which returns an all-null struct so
+        // data skipping degrades to "include the file" rather than failing the query.
+        // Per-cell NULLs on failure-prone leaves (Timestamp/Date/Decimal) are tested in
+        // `engine::arrow_utils::tests::test_parse_json_safe_cast_*` and do NOT go through
+        // this fallback.
+        let schema = ArrowSchema::new(vec![ArrowField::new("json_col", ArrowDataType::Utf8, true)]);
+        let json_strings: Vec<Option<&str>> = vec![Some(r#"{"a": "not_a_number"}"#)];
+        let len = json_strings.len();
+        let json_arr = StringArray::from(json_strings);
+        let batch = RecordBatch::try_new(Arc::new(schema), vec![Arc::new(json_arr)]).unwrap();
 
-        fn assert_parse_json_result_all_nulls(
-            json_strings: Vec<Option<&str>>,
-            output_schema: Arc<StructType>,
-        ) {
-            let schema =
-                ArrowSchema::new(vec![ArrowField::new("json_col", ArrowDataType::Utf8, true)]);
-            let len = json_strings.len();
-            let json_arr = StringArray::from(json_strings);
-            let batch = RecordBatch::try_new(Arc::new(schema), vec![Arc::new(json_arr)]).unwrap();
+        let output_schema = schema_ref! { nullable "a": LONG };
+        let expr = Expr::parse_json(col!("json_col"), output_schema);
+        let result = evaluate_expression(&expr, &batch, None).unwrap();
 
-            let expr = Expr::parse_json(column_expr!("json_col"), output_schema);
-            let result = evaluate_expression(&expr, &batch, None).unwrap();
+        assert_eq!(result.len(), len);
+        assert_eq!(result.null_count(), len);
+    }
 
-            assert_eq!(result.len(), len);
-            assert_eq!(result.null_count(), len);
-        }
+    /// Builds a batch with a map column `m` and a key column `k`:
+    ///
+    /// | row | `m`              | `k`    |
+    /// |-----|------------------|--------|
+    /// | 0   | `{a: 1, b: 2}`   | `a`    |
+    /// | 1   | `{}`             | NULL   |
+    /// | 2   | NULL             | `a`    |
+    /// | 3   | `{c: NULL}`      | `c`    |
+    fn create_accessor_map_batch() -> RecordBatch {
+        let mut builder = MapBuilder::new(None, StringBuilder::new(), StringBuilder::new());
+        builder.keys().append_value("a");
+        builder.values().append_value("1");
+        builder.keys().append_value("b");
+        builder.values().append_value("2");
+        builder.append(true).unwrap();
+        builder.append(true).unwrap();
+        builder.append(false).unwrap();
+        builder.keys().append_value("c");
+        builder.values().append_null();
+        builder.append(true).unwrap();
+        let map_array = builder.finish();
 
-        // Type mismatch: string value where integer is expected
-        assert_parse_json_result_all_nulls(
-            vec![Some(r#"{"a": "not_a_number"}"#)],
-            Arc::new(StructType::new_unchecked(vec![StructField::new(
-                "a",
-                DataType::LONG,
-                true,
-            )])),
-        );
+        let keys = StringArray::from(vec![Some("a"), None, Some("a"), Some("c")]);
+        let schema = ArrowSchema::new(vec![
+            ArrowField::new("m", map_array.data_type().clone(), true),
+            ArrowField::new("k", ArrowDataType::Utf8, true),
+        ]);
+        RecordBatch::try_new(Arc::new(schema), vec![Arc::new(map_array), Arc::new(keys)]).unwrap()
+    }
 
-        // Value overflow: 99999 doesn't fit in decimal(4,2) (max 99.99)
-        assert_parse_json_result_all_nulls(
-            vec![Some(r#"{"a": 99999}"#)],
-            Arc::new(StructType::new_unchecked(vec![StructField::new(
-                "a",
-                DataType::decimal(4, 2).unwrap(),
-                true,
-            )])),
-        );
+    fn create_map_batch(
+        keys: ArrayRef,
+        offsets: Vec<i32>,
+        valid: Option<Vec<bool>>,
+    ) -> RecordBatch {
+        let values: ArrayRef = Arc::new(Int32Array::from(vec![None::<i32>; keys.len()]));
+        let key_field = ArrowField::new("key", keys.data_type().clone(), false);
+        let value_field = ArrowField::new("value", ArrowDataType::Int32, true);
+        let entries = StructArray::from(vec![
+            (Arc::new(key_field), keys),
+            (Arc::new(value_field), values),
+        ]);
+        let entries_field = Arc::new(ArrowField::new(
+            "key_value",
+            entries.data_type().clone(),
+            false,
+        ));
+        let offsets = OffsetBuffer::new(ScalarBuffer::from(offsets));
+        let nulls = valid.map(NullBuffer::from);
+        let map = MapArray::new(entries_field, offsets, entries, nulls, false);
+        let schema = ArrowSchema::new(vec![ArrowField::new("m", map.data_type().clone(), true)]);
+        RecordBatch::try_new(Arc::new(schema), vec![Arc::new(map)]).unwrap()
+    }
+
+    fn create_cast_key_map_batch(
+        source_type: ArrowDataType,
+        key_type: ArrowDataType,
+    ) -> RecordBatch {
+        let keys: ArrayRef = Arc::new(StringArray::from(vec!["a", "b"]));
+        let keys = cast(&cast(&keys, &source_type).unwrap(), &key_type).unwrap();
+        create_map_batch(keys, vec![0, 2, 2], None)
+    }
+
+    fn assert_invalid_expression<T: std::fmt::Debug>(result: &KernelResult<T>) {
+        let is_invalid_expression =
+            matches!(result, Err(KernelError::InvalidExpressionEvaluation(_)));
+        assert!(is_invalid_expression, "{result:?}");
+    }
+
+    fn create_nested_key_map_batch() -> RecordBatch {
+        let field = Arc::new(ArrowField::new("x", ArrowDataType::Int32, false));
+        let keys = StructArray::from(vec![(
+            field,
+            Arc::new(Int32Array::from(vec![1])) as ArrayRef,
+        )]);
+        create_map_batch(Arc::new(keys), vec![0, 1], None)
+    }
+
+    #[rstest]
+    #[case::full_batch(create_accessor_map_batch(), vec![Some(2), Some(0), None, Some(1)])]
+    #[case::sliced_batch(create_accessor_map_batch().slice(1, 3), vec![Some(0), None, Some(1)])]
+    #[case::empty_batch(create_accessor_map_batch().slice(0, 0), vec![])]
+    #[case::null_map_owning_entries(
+        create_map_batch(Arc::new(StringArray::from(vec!["a", "b"])), vec![0, 1, 2], Some(vec![true, false])),
+        vec![Some(1), None],
+    )]
+    fn test_map_len(#[case] batch: RecordBatch, #[case] expected: Vec<Option<i32>>) {
+        let expr = Expr::map_len(col!("m"));
+        let result = evaluate_expression(&expr, &batch, Some(&DataType::INTEGER)).unwrap();
+        let expected = Int32Array::from(expected);
+        assert_eq!(result.as_primitive::<Int32Type>(), &expected);
+    }
+
+    #[rstest]
+    #[case::non_integer_output(col!("m"), Some(DataType::LONG))]
+    #[case::non_map_input(col!("k"), None)]
+    fn test_map_len_rejects_invalid_inputs(
+        #[case] input: Expr,
+        #[case] result_type: Option<DataType>,
+    ) {
+        let batch = create_accessor_map_batch();
+        let expr = Expr::map_len(input);
+        let result = evaluate_expression(&expr, &batch, result_type.as_ref());
+        assert_invalid_expression(&result);
+    }
+
+    #[rstest]
+    #[case::present_key(lit("b"), vec![Some(true), Some(false), None, Some(false)])]
+    #[case::missing_key(lit("z"), vec![Some(false), Some(false), None, Some(false)])]
+    #[case::null_valued_entry(lit("c"), vec![Some(false), Some(false), None, Some(true)])]
+    #[case::null_key(null_lit(DataType::STRING), vec![None, None, None, None])]
+    #[case::column_key(col!("k"), vec![Some(true), None, None, Some(true)])]
+    fn test_map_has_key(
+        #[case] key: Expr,
+        #[case] expected: Vec<Option<bool>>,
+        #[values(false, true)] inverted: bool,
+    ) {
+        let batch = create_accessor_map_batch();
+        let pred = Pred::map_has_key(col!("m"), key);
+        let result = evaluate_predicate(&pred, &batch, inverted).unwrap();
+        let expected: BooleanArray = expected
+            .into_iter()
+            .map(|v| v.map(|b| b != inverted))
+            .collect();
+        assert_eq!(result, expected);
+    }
+
+    #[rstest]
+    #[case::sliced_batch(create_accessor_map_batch().slice(1, 3), col!("k"), vec![None, None, Some(true)])]
+    #[case::sliced_batch_after_entries(
+        create_map_batch(Arc::new(StringArray::from(vec!["a", "b", "c"])), vec![0, 1, 2, 3], None).slice(1, 2),
+        lit("c"),
+        vec![Some(false), Some(true)],
+    )]
+    #[case::empty_batch(create_accessor_map_batch().slice(0, 0), lit("a"), vec![])]
+    #[case::null_map_owning_entries(
+        create_map_batch(Arc::new(StringArray::from(vec!["a", "b"])), vec![0, 1, 2], Some(vec![true, false])),
+        lit("b"),
+        vec![Some(false), None],
+    )]
+    #[case::integer_keys(
+        create_map_batch(Arc::new(Int32Array::from(vec![1, 2])), vec![0, 2, 2], None),
+        lit(2_i32),
+        vec![Some(true), Some(false)],
+    )]
+    #[case::utf8_view_keys(
+        create_cast_key_map_batch(ArrowDataType::Utf8, ArrowDataType::Utf8View),
+        lit("b"),
+        vec![Some(true), Some(false)],
+    )]
+    #[case::utf8_view_keys_null_key(
+        create_cast_key_map_batch(ArrowDataType::Utf8, ArrowDataType::Utf8View),
+        null_lit(DataType::STRING),
+        vec![None, None],
+    )]
+    #[case::large_utf8_keys(
+        create_cast_key_map_batch(ArrowDataType::Utf8, ArrowDataType::LargeUtf8),
+        lit("b"),
+        vec![Some(true), Some(false)],
+    )]
+    #[case::large_utf8_keys_null_key(
+        create_cast_key_map_batch(ArrowDataType::Utf8, ArrowDataType::LargeUtf8),
+        null_lit(DataType::STRING),
+        vec![None, None],
+    )]
+    #[case::binary_view_keys(
+        create_cast_key_map_batch(ArrowDataType::Binary, ArrowDataType::BinaryView),
+        lit(Scalar::Binary(b"b".to_vec())),
+        vec![Some(true), Some(false)],
+    )]
+    #[case::large_binary_keys(
+        create_cast_key_map_batch(ArrowDataType::Binary, ArrowDataType::LargeBinary),
+        lit(Scalar::Binary(b"b".to_vec())),
+        vec![Some(true), Some(false)],
+    )]
+    fn test_map_has_key_layouts(
+        #[case] batch: RecordBatch,
+        #[case] key: Expr,
+        #[case] expected: Vec<Option<bool>>,
+    ) {
+        let pred = Pred::map_has_key(col!("m"), key);
+        let result = evaluate_predicate(&pred, &batch, false).unwrap();
+        let expected = BooleanArray::from(expected);
+        assert_eq!(result, expected);
+    }
+
+    #[rstest]
+    #[case::non_map_input(create_accessor_map_batch(), col!("k"), lit("a"))]
+    #[case::integer_key_for_string_keys(create_accessor_map_batch(), col!("m"), lit(1_i32))]
+    #[case::microsecond_key_for_millisecond_keys(
+        create_map_batch(Arc::new(TimestampMillisecondArray::from(vec![1])), vec![0, 1], None),
+        col!("m"),
+        lit(Scalar::TimestampNtz(1_500)),
+    )]
+    #[case::nested_map_keys(create_nested_key_map_batch(), col!("m"), lit(1_i32))]
+    fn test_map_has_key_rejects_invalid_inputs(
+        #[case] batch: RecordBatch,
+        #[case] map: Expr,
+        #[case] key: Expr,
+        #[values(false, true)] inverted: bool,
+    ) {
+        let pred = Pred::map_has_key(map, key);
+        let result = evaluate_predicate(&pred, &batch, inverted);
+        assert_invalid_expression(&result);
+    }
+
+    #[test]
+    fn test_map_has_key_rejects_key_length_mismatch() {
+        let batch = create_accessor_map_batch();
+        let key: ArrayRef = Arc::new(StringArray::from(vec!["a"]));
+        let result = map_has_key(batch.column(0), &key);
+        assert_invalid_expression(&result);
     }
 
     // ==================== MapToStruct Tests ====================
@@ -2013,13 +3803,13 @@ mod tests {
         use crate::arrow::array::Date32Array;
 
         let batch = create_partition_map_batch();
-        let output_schema = StructType::new_unchecked(vec![
-            StructField::nullable("region", DataType::STRING),
-            StructField::nullable("id", DataType::INTEGER),
-            StructField::nullable("date", DataType::DATE),
-        ]);
-        let result_type = DataType::Struct(Box::new(output_schema));
-        let expr = Expr::map_to_struct(column_expr!("pv"));
+        let output_schema = schema! {
+            nullable "region": STRING,
+            nullable "id": INTEGER,
+            nullable "date": DATE,
+        };
+        let result_type = DataType::from(output_schema);
+        let expr = Expr::map_to_struct(col!("pv"), MapToStructOptions::default());
         let result = evaluate_expression(&expr, &batch, Some(&result_type)).unwrap();
         let structs = result.as_any().downcast_ref::<StructArray>().unwrap();
 
@@ -2058,10 +3848,9 @@ mod tests {
     #[test]
     fn test_map_to_struct_missing_key() {
         let batch = create_partition_map_batch();
-        let output_schema =
-            StructType::new_unchecked(vec![StructField::nullable("nonexistent", DataType::STRING)]);
-        let result_type = DataType::Struct(Box::new(output_schema));
-        let expr = Expr::map_to_struct(column_expr!("pv"));
+        let output_schema = schema! { nullable "nonexistent": STRING };
+        let result_type = DataType::from(output_schema);
+        let expr = Expr::map_to_struct(col!("pv"), MapToStructOptions::default());
         let result = evaluate_expression(&expr, &batch, Some(&result_type)).unwrap();
         let structs = result.as_any().downcast_ref::<StructArray>().unwrap();
         let col = structs
@@ -2072,6 +3861,42 @@ mod tests {
         assert!(col.is_null(0));
         assert!(col.is_null(1));
         assert!(col.is_null(2));
+    }
+
+    #[test]
+    fn test_map_to_struct_ignores_undeclared_key() {
+        // A partition map can carry a key for a column the current schema no longer declares
+        // (a dropped or repartitioned column). MapToStruct projects only the declared output
+        // fields and ignores undeclared keys rather than erroring on them.
+        let mut builder = MapBuilder::new(None, StringBuilder::new(), StringBuilder::new());
+        builder.keys().append_value("region");
+        builder.values().append_value("us");
+        builder.keys().append_value("created_at"); // dropped partition column, not in schema
+        builder.values().append_value("2024-01-15");
+        builder.append(true).unwrap();
+
+        let map_array = builder.finish();
+        let schema = ArrowSchema::new(vec![ArrowField::new(
+            "pv",
+            map_array.data_type().clone(),
+            true,
+        )]);
+        let batch = RecordBatch::try_new(Arc::new(schema), vec![Arc::new(map_array)]).unwrap();
+
+        let output_schema = schema! { nullable "region": STRING };
+        let result_type = DataType::from(output_schema);
+        let expr = Expr::map_to_struct(col!("pv"), MapToStructOptions::default());
+        let result = evaluate_expression(&expr, &batch, Some(&result_type)).unwrap();
+        let structs = result.as_any().downcast_ref::<StructArray>().unwrap();
+
+        // Only the declared `region` field is emitted; the undeclared `created_at` key is ignored.
+        assert_eq!(structs.num_columns(), 1);
+        let regions = structs
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        assert_eq!(regions.value(0), "us");
     }
 
     #[test]
@@ -2089,12 +3914,263 @@ mod tests {
         )]);
         let batch = RecordBatch::try_new(Arc::new(schema), vec![Arc::new(map_array)]).unwrap();
 
-        let output_schema =
-            StructType::new_unchecked(vec![StructField::nullable("count", DataType::INTEGER)]);
-        let result_type = DataType::Struct(Box::new(output_schema));
-        let expr = Expr::map_to_struct(column_expr!("pv"));
+        let output_schema = schema! { nullable "count": INTEGER };
+        let result_type = DataType::from(output_schema);
+        let expr = Expr::map_to_struct(col!("pv"), MapToStructOptions::default());
         let result = evaluate_expression(&expr, &batch, Some(&result_type));
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_map_to_struct_timestamp_offset_normalized_to_utc() {
+        let mut builder = MapBuilder::new(None, StringBuilder::new(), StringBuilder::new());
+        builder.keys().append_value("ts");
+        builder.values().append_value("2024-06-15T14:30:00+05:00");
+        builder.append(true).unwrap();
+
+        let map_array = builder.finish();
+        let schema = ArrowSchema::new(vec![ArrowField::new(
+            "pv",
+            map_array.data_type().clone(),
+            true,
+        )]);
+        let batch = RecordBatch::try_new(Arc::new(schema), vec![Arc::new(map_array)]).unwrap();
+
+        let output_schema = schema! { nullable "ts": TIMESTAMP };
+        let result_type = DataType::from(output_schema);
+        let expr = Expr::map_to_struct(col!("pv"), MapToStructOptions::default());
+        let result = evaluate_expression(&expr, &batch, Some(&result_type)).unwrap();
+        let structs = result.as_any().downcast_ref::<StructArray>().unwrap();
+        let ts = structs
+            .column(0)
+            .as_any()
+            .downcast_ref::<TimestampMicrosecondArray>()
+            .unwrap();
+        assert_eq!(ts.value(0), 1718443800000000); // 2024-06-15T09:30:00Z
+    }
+
+    fn evaluate_map_to_struct_field(
+        raw: &str,
+        target: DataType,
+        timestamp_timezone: Option<&str>,
+    ) -> KernelResult<ArrayRef> {
+        let mut builder = MapBuilder::new(None, StringBuilder::new(), StringBuilder::new());
+        builder.keys().append_value("ts");
+        builder.values().append_value(raw);
+        builder.append(true).unwrap();
+        let map = builder.finish();
+        let schema = ArrowSchema::new(vec![ArrowField::new("pv", map.data_type().clone(), true)]);
+        let batch = RecordBatch::try_new(Arc::new(schema), vec![Arc::new(map)]).unwrap();
+        let output_schema = StructType::new_unchecked(vec![StructField::nullable("ts", target)]);
+        let result_type = DataType::from(output_schema);
+        let options = timestamp_timezone.map_or_else(MapToStructOptions::default, |timezone| {
+            MapToStructOptions::default().with_timestamp_timezone(timezone)
+        });
+        let expr = Expr::map_to_struct(col!("pv"), options);
+        let result = evaluate_expression(&expr, &batch, Some(&result_type))?;
+        let result = result.as_any().downcast_ref::<StructArray>().unwrap();
+        Ok(result.column(0).clone())
+    }
+
+    fn evaluate_map_timestamp_timezone(
+        raw: &str,
+        target: DataType,
+        timestamp_timezone: Option<&str>,
+    ) -> KernelResult<Option<i64>> {
+        let field = evaluate_map_to_struct_field(raw, target, timestamp_timezone)?;
+        let timestamps = field
+            .as_any()
+            .downcast_ref::<TimestampMicrosecondArray>()
+            .unwrap();
+        Ok(timestamps.is_valid(0).then(|| timestamps.value(0)))
+    }
+
+    #[rstest]
+    #[case::default_compatibility(
+        None,
+        "2024-01-15 12:30:45.123456",
+        "2024-01-15T12:30:45.123456Z"
+    )]
+    #[case::iana_winter(
+        Some("America/Los_Angeles"),
+        "2024-01-15 12:30:45.123456",
+        "2024-01-15T20:30:45.123456Z"
+    )]
+    #[case::iana_summer(
+        Some("America/Los_Angeles"),
+        "2024-06-15 08:00:00.500500",
+        "2024-06-15T15:00:00.500500Z"
+    )]
+    #[case::fixed_minute_offset(
+        Some("+05:30"),
+        "2024-01-15 12:30:45.123456",
+        "2024-01-15T07:00:45.123456Z"
+    )]
+    #[case::positive_fixed_offset_limit(
+        Some("+18:00"),
+        "2024-01-15 12:30:45.123456",
+        "2024-01-14T18:30:45.123456Z"
+    )]
+    #[case::negative_fixed_offset_limit(
+        Some("-18:00"),
+        "2024-01-15 12:30:45.123456",
+        "2024-01-16T06:30:45.123456Z"
+    )]
+    #[case::explicit_input_offset(
+        Some("America/Los_Angeles"),
+        "2024-01-15 12:30:45+02:00",
+        "2024-01-15T10:30:45Z"
+    )]
+    #[case::explicit_input_offset_over_fixed_reader(
+        Some("+05:30"),
+        "2024-01-15 12:30:45+02:00",
+        "2024-01-15T10:30:45Z"
+    )]
+    #[case::normalized_utc(
+        Some("America/Los_Angeles"),
+        "2024-01-15T12:30:45.123456Z",
+        "2024-01-15T12:30:45.123456Z"
+    )]
+    #[case::embedded_iana_timezone(
+        Some("Europe/Berlin"),
+        "2024-01-15 12:30:45 America/New_York",
+        "2024-01-15T17:30:45Z"
+    )]
+    #[case::embedded_iana_timezone_with_default_options(
+        None,
+        "2024-01-15 12:30:45 America/New_York",
+        "2024-01-15T17:30:45Z"
+    )]
+    #[case::dst_overlap(
+        Some("America/Los_Angeles"),
+        "2024-11-03 01:30:00",
+        "2024-11-03T08:30:00Z"
+    )]
+    #[case::dst_gap(
+        Some("America/Los_Angeles"),
+        "2024-03-10 02:30:00",
+        "2024-03-10T10:30:00Z"
+    )]
+    #[case::thirty_minute_dst_gap(
+        Some("Australia/Lord_Howe"),
+        "2024-10-06 02:15:00",
+        "2024-10-05T15:45:00Z"
+    )]
+    #[case::skipped_day(Some("Pacific/Apia"), "2011-12-30 12:00:00", "2011-12-30T22:00:00Z")]
+    #[case::hst_historical(Some("HST"), "1940-01-01 00:00:00", "1940-01-01T10:00:00Z")]
+    #[case::mst_historical(Some("MST"), "1943-07-01 00:00:00", "1943-07-01T07:00:00Z")]
+    #[case::est_historical(Some("EST"), "1900-01-01 00:00:00", "1900-01-01T05:00:00Z")]
+    #[case::honolulu_historical(
+        Some("Pacific/Honolulu"),
+        "1940-01-01 00:00:00",
+        "1940-01-01T10:30:00Z"
+    )]
+    #[case::phoenix_historical(
+        Some("America/Phoenix"),
+        "1943-07-01 00:00:00",
+        "1943-07-01T06:00:00Z"
+    )]
+    #[case::panama_historical(
+        Some("America/Panama"),
+        "1900-01-01 00:00:00",
+        "1900-01-01T05:19:36Z"
+    )]
+    #[case::hst_modern(Some("HST"), "2024-07-01 00:00:00", "2024-07-01T10:00:00Z")]
+    #[case::hst_embedded_offset(Some("HST"), "1940-01-01 00:00:00+02:00", "1939-12-31T22:00:00Z")]
+    #[case::hst_embedded_name(
+        Some("HST"),
+        "1940-01-01 00:00:00 Pacific/Honolulu",
+        "1940-01-01T10:30:00Z"
+    )]
+    // The remap applies only to the configured reader ID; an embedded short ID uses chrono-tz.
+    #[case::hst_embedded_short_id(None, "1940-01-01 00:00:00 HST", "1940-01-01T10:30:00Z")]
+    #[case::est5edt_keeps_dst(Some("EST5EDT"), "2024-07-01 00:00:00", "2024-07-01T04:00:00Z")]
+    #[case::mst7mdt_keeps_dst(Some("MST7MDT"), "2024-07-01 00:00:00", "2024-07-01T06:00:00Z")]
+    #[case::mst_modern(Some("MST"), "2024-07-01 00:00:00", "2024-07-01T07:00:00Z")]
+    #[case::mst_embedded_offset(Some("MST"), "1940-01-01 00:00:00+02:00", "1939-12-31T22:00:00Z")]
+    #[case::mst_embedded_name(
+        Some("MST"),
+        "1940-01-01 00:00:00 Pacific/Honolulu",
+        "1940-01-01T10:30:00Z"
+    )]
+    #[case::est_modern(Some("EST"), "2024-07-01 00:00:00", "2024-07-01T05:00:00Z")]
+    #[case::est_embedded_offset(Some("EST"), "1940-01-01 00:00:00+02:00", "1939-12-31T22:00:00Z")]
+    #[case::est_embedded_name(
+        Some("EST"),
+        "1940-01-01 00:00:00 Pacific/Honolulu",
+        "1940-01-01T10:30:00Z"
+    )]
+    fn test_map_to_struct_timestamp_timezone(
+        #[case] timestamp_timezone: Option<&str>,
+        #[case] raw: &str,
+        #[case] expected: &str,
+    ) {
+        assert_eq!(
+            evaluate_map_timestamp_timezone(raw, DataType::TIMESTAMP, timestamp_timezone).unwrap(),
+            Some(expected_timestamp_micros(expected))
+        );
+    }
+
+    #[rstest]
+    fn test_map_to_struct_timestamp_timezone_does_not_affect_timestamp_ntz(
+        #[values("America/Los_Angeles", "EST", "MST", "HST")] timezone: &str,
+    ) {
+        let raw = "2024-01-15 12:30:45.123456";
+        assert_eq!(
+            evaluate_map_timestamp_timezone(raw, DataType::TIMESTAMP_NTZ, Some(timezone)).unwrap(),
+            Some(expected_timestamp_micros("2024-01-15T12:30:45.123456Z"))
+        );
+    }
+
+    #[rstest]
+    #[case::default(None)]
+    #[case::configured(Some("America/Los_Angeles"))]
+    fn test_map_to_struct_timestamp_timezone_does_not_affect_date(
+        #[case] timestamp_timezone: Option<&str>,
+    ) {
+        let field =
+            evaluate_map_to_struct_field("2024-01-15", DataType::DATE, timestamp_timezone).unwrap();
+        let dates = field.as_any().downcast_ref::<Date32Array>().unwrap();
+        assert_eq!(dates.value(0), 19_737);
+    }
+
+    #[test]
+    fn test_map_to_struct_timestamp_timezone_reports_invalid_inputs() {
+        for timezone in [
+            "Not/AZone",
+            "+05",
+            "+0530",
+            "+05:60",
+            "+18:00:01",
+            "+19:00",
+            "+05:00:60",
+            "+05:00:00:00",
+        ] {
+            let error = evaluate_map_timestamp_timezone(
+                "2024-01-15 12:30:45",
+                DataType::TIMESTAMP,
+                Some(timezone),
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains(timezone));
+        }
+
+        assert!(matches!(
+            evaluate_map_timestamp_timezone(
+                "not a timestamp",
+                DataType::TIMESTAMP,
+                Some("America/Los_Angeles")
+            ),
+            Err(KernelError::ParseError(..))
+        ));
+        assert!(matches!(
+            evaluate_map_timestamp_timezone(
+                "2024-01-15 12:30:45+02:00 America/New_York",
+                DataType::TIMESTAMP,
+                None,
+            ),
+            Err(KernelError::ParseError(..))
+        ));
     }
 
     #[test]
@@ -2114,10 +4190,9 @@ mod tests {
         )]);
         let batch = RecordBatch::try_new(Arc::new(schema), vec![Arc::new(map_array)]).unwrap();
 
-        let output_schema =
-            StructType::new_unchecked(vec![StructField::nullable("x", DataType::STRING)]);
-        let result_type = DataType::Struct(Box::new(output_schema));
-        let expr = Expr::map_to_struct(column_expr!("pv"));
+        let output_schema = schema! { nullable "x": STRING };
+        let result_type = DataType::from(output_schema);
+        let expr = Expr::map_to_struct(col!("pv"), MapToStructOptions::default());
         let result = evaluate_expression(&expr, &batch, Some(&result_type)).unwrap();
         let structs = result.as_any().downcast_ref::<StructArray>().unwrap();
         let col = structs
@@ -2125,7 +4200,8 @@ mod tests {
             .as_any()
             .downcast_ref::<StringArray>()
             .unwrap();
-        // Rightmost entry wins
+        // The current implementation selects the rightmost entry. The public contract leaves
+        // duplicate-key behavior undefined because partitionValues maps must not contain them.
         assert_eq!(col.value(0), "last");
     }
 
@@ -2166,12 +4242,12 @@ mod tests {
         )]);
         let batch = RecordBatch::try_new(Arc::new(schema), vec![Arc::new(map_array)]).unwrap();
 
-        let output_schema = StructType::new_unchecked(vec![
-            StructField::new("region", DataType::STRING, false),
-            StructField::new("id", DataType::INTEGER, false),
-        ]);
-        let result_type = DataType::Struct(Box::new(output_schema));
-        let expr = Expr::map_to_struct(column_expr!("pv"));
+        let output_schema = schema! {
+            not_null "region": STRING,
+            not_null "id": INTEGER,
+        };
+        let result_type = DataType::from(output_schema);
+        let expr = Expr::map_to_struct(col!("pv"), MapToStructOptions::default());
         let result = evaluate_expression(&expr, &batch, Some(&result_type)).unwrap();
         let structs = result.as_any().downcast_ref::<StructArray>().unwrap();
 
@@ -2205,12 +4281,11 @@ mod tests {
         let pv_parsed = new_null_array(schema.field(0).data_type(), 2);
         let batch = RecordBatch::try_new(schema, vec![pv_parsed, Arc::new(map_array)]).unwrap();
 
-        let output_schema =
-            StructType::new_unchecked(vec![StructField::new("date", DataType::DATE, false)]);
-        let result_type = DataType::Struct(Box::new(output_schema));
+        let output_schema = schema! { not_null "date": DATE };
+        let result_type = DataType::from(output_schema);
         let expr = Expr::coalesce([
-            Expr::column(["pv_parsed"]),
-            Expr::map_to_struct(column_expr!("pv")),
+            col!("pv_parsed"),
+            Expr::map_to_struct(col!("pv"), MapToStructOptions::default()),
         ]);
         let result = evaluate_expression(&expr, &batch, Some(&result_type)).unwrap();
         let structs = result.as_any().downcast_ref::<StructArray>().unwrap();
@@ -2227,12 +4302,117 @@ mod tests {
         let strings = StringArray::from(vec![Some("hello")]);
         let batch = RecordBatch::try_new(Arc::new(schema), vec![Arc::new(strings)]).unwrap();
 
-        let output_schema =
-            StructType::new_unchecked(vec![StructField::nullable("x", DataType::STRING)]);
-        let result_type = DataType::Struct(Box::new(output_schema));
-        let expr = Expr::map_to_struct(column_expr!("s"));
+        let output_schema = schema! { nullable "x": STRING };
+        let result_type = DataType::from(output_schema);
+        let expr = Expr::map_to_struct(col!("s"), MapToStructOptions::default());
         let result = evaluate_expression(&expr, &batch, Some(&result_type));
-        assert!(result.is_err());
+        assert_invalid_expression(&result);
+    }
+
+    /// An empty-string map value casts via `empty_string_partition_cast`: `""` for string, empty
+    /// bytes for binary, and null for every other type.
+    #[test]
+    fn test_map_to_struct_empty_string_cast_semantics() {
+        let mut builder = MapBuilder::new(None, StringBuilder::new(), StringBuilder::new());
+        builder.keys().append_value("region");
+        builder.values().append_value("");
+        builder.keys().append_value("blob");
+        builder.values().append_value("");
+        builder.keys().append_value("count");
+        builder.values().append_value("");
+        builder.append(true).unwrap();
+
+        let map_array = builder.finish();
+        let schema = ArrowSchema::new(vec![ArrowField::new(
+            "pv",
+            map_array.data_type().clone(),
+            true,
+        )]);
+        let batch = RecordBatch::try_new(Arc::new(schema), vec![Arc::new(map_array)]).unwrap();
+
+        let output_schema = schema! {
+            nullable "region": STRING,
+            nullable "blob": BINARY,
+            nullable "count": INTEGER,
+        };
+        let result_type = DataType::from(output_schema);
+        let expr = Expr::map_to_struct(col!("pv"), MapToStructOptions::default());
+        let result = evaluate_expression(&expr, &batch, Some(&result_type)).unwrap();
+        let structs = result.as_any().downcast_ref::<StructArray>().unwrap();
+
+        let regions = structs
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        assert!(!regions.is_null(0));
+        assert_eq!(regions.value(0), "");
+
+        let blobs = structs
+            .column(1)
+            .as_any()
+            .downcast_ref::<crate::arrow::array::BinaryArray>()
+            .unwrap();
+        assert!(!blobs.is_null(0));
+        assert_eq!(blobs.value(0), b"");
+
+        let counts = structs
+            .column(2)
+            .as_any()
+            .downcast_ref::<crate::arrow::array::Int32Array>()
+            .unwrap();
+        assert!(counts.is_null(0));
+    }
+
+    #[test]
+    fn test_map_to_struct_date_and_fractional_timestamp() {
+        use crate::arrow::array::{Date32Array, TimestampMicrosecondArray};
+
+        let mut builder = MapBuilder::new(None, StringBuilder::new(), StringBuilder::new());
+        builder.keys().append_value("d");
+        builder.values().append_value("2024-01-15");
+        builder.keys().append_value("ts");
+        builder.values().append_value("2024-01-15 12:34:56.789123");
+        builder.append(true).unwrap();
+
+        let map_array = builder.finish();
+        let schema = ArrowSchema::new(vec![ArrowField::new(
+            "pv",
+            map_array.data_type().clone(),
+            true,
+        )]);
+        let batch = RecordBatch::try_new(Arc::new(schema), vec![Arc::new(map_array)]).unwrap();
+
+        let output_schema = schema! {
+            nullable "d": DATE,
+            nullable "ts": TIMESTAMP_NTZ,
+        };
+        let result_type = DataType::from(output_schema);
+        let expr = Expr::map_to_struct(col!("pv"), MapToStructOptions::default());
+        let result = evaluate_expression(&expr, &batch, Some(&result_type)).unwrap();
+        let structs = result.as_any().downcast_ref::<StructArray>().unwrap();
+
+        let dates = structs
+            .column(0)
+            .as_any()
+            .downcast_ref::<Date32Array>()
+            .unwrap();
+        assert_eq!(dates.value(0), 19737); // 2024-01-15
+
+        // The arrow timestamp parser must land on the same microsecond instant that
+        // `parse_scalar` (chrono) would produce for the same value.
+        let expected = PrimitiveType::TimestampNtz
+            .parse_scalar("2024-01-15 12:34:56.789123")
+            .unwrap();
+        let Scalar::TimestampNtz(expected_micros) = expected else {
+            panic!("expected a timestamp scalar, got {expected:?}");
+        };
+        let timestamps = structs
+            .column(1)
+            .as_any()
+            .downcast_ref::<TimestampMicrosecondArray>()
+            .unwrap();
+        assert_eq!(timestamps.value(0), expected_micros);
     }
 
     /// Helper to build a batch with Int32 column `a` and a Boolean column `is_valid`.
@@ -2250,68 +4430,140 @@ mod tests {
     }
 
     #[rstest]
-    // Fast path: no nulls in predicate array — values bitmap used directly.
+    // A guard without NULLs lets the struct reuse the guard's values bitmap.
     #[case::fast_path(
+        expr!(guarded_struct(col("is_valid"), col("a"))),
         vec![Some(1), Some(2), Some(3)],
         vec![Some(true), Some(false), Some(true)],
         vec![true, false, true],
+        vec![Some(1), Some(2), Some(3)],
     )]
-    // Slow path: predicate has nulls — Kleene AND; both false and null → null struct.
+    // A guard with NULLs combines values and validity so NULL guards yield NULL structs.
     #[case::slow_path(
+        expr!(guarded_struct(col("is_valid"), col("a"))),
         vec![Some(1), Some(2), Some(3), Some(4)],
         vec![Some(true), Some(false), None, Some(true)],
         vec![true, false, false, true],
+        vec![Some(1), Some(2), Some(3), Some(4)],
     )]
-    fn test_struct_with_nullability_predicate(
+    #[case::unguarded_null_fields(
+        expr!(make_struct(col("a"))),
+        vec![None, None, None],
+        vec![Some(true), Some(false), None],
+        vec![true, true, true],
+        vec![None, None, None],
+    )]
+    #[case::predicate_guard(
+        expr!(guarded_struct(col("is_valid") == true, col("a"))),
+        vec![Some(1), Some(2), Some(3)],
+        vec![Some(true), Some(false), None],
+        vec![true, false, false],
+        vec![Some(1), Some(2), Some(3)],
+    )]
+    #[case::coalesce_guard(
+        expr!(guarded_struct(coalesce(col("is_valid"), false), col("a"))),
+        vec![Some(1), Some(2), Some(3)],
+        vec![Some(true), Some(false), None],
+        vec![true, false, false],
+        vec![Some(1), Some(2), Some(3)],
+    )]
+    #[case::coalesce_structs(
+        expr!(coalesce(guarded_struct(col("is_valid"), col("a")), make_struct(99))),
+        vec![Some(1), Some(2), Some(3), None],
+        vec![Some(true), Some(false), None, Some(true)],
+        vec![true, true, true, true],
+        vec![Some(1), Some(99), Some(99), None],
+    )]
+    fn struct_macro_preserves_row_validity_and_values(
+        #[case] expr: Expr,
         #[case] a_vals: Vec<Option<i32>>,
         #[case] pred_vals: Vec<Option<bool>>,
         #[case] expected_valid: Vec<bool>,
+        #[case] expected_values: Vec<Option<i32>>,
     ) {
         let batch = create_batch_with_bool_col(a_vals, pred_vals);
-        let schema = DataType::Struct(Box::new(StructType::new_unchecked(vec![StructField::new(
-            "a",
-            DataType::INTEGER,
-            true,
-        )])));
-        let expr = Expr::struct_with_nullability_from(
-            [column_expr_ref!("a")],
-            column_expr_ref!("is_valid"),
-        );
+        let schema = DataType::from(schema! { nullable "a": INTEGER });
         let result = evaluate_expression(&expr, &batch, Some(&schema)).unwrap();
-        let struct_result = result.as_any().downcast_ref::<StructArray>().unwrap();
-        for (i, valid) in expected_valid.iter().enumerate() {
-            assert_eq!(struct_result.is_valid(i), *valid, "row {i}");
-        }
+        let expected = StructArray::new(
+            vec![Arc::new(ArrowField::new("a", ArrowDataType::Int32, true))].into(),
+            vec![Arc::new(Int32Array::from(expected_values))],
+            Some(NullBuffer::from(expected_valid)),
+        );
+        assert_eq!(result.as_ref(), &expected);
     }
 
-    #[test]
-    fn test_struct_with_nullability_predicate_nested_schema() {
-        // Nested struct as schema: outer struct has one field that is itself a struct.
+    #[rstest]
+    #[case::unguarded(expr!(make_struct()), vec![true, true, true])]
+    #[case::guarded(expr!(guarded_struct(col("is_valid"))), vec![true, false, false])]
+    #[case::coalesced(
+        expr!(coalesce(guarded_struct(col("is_valid")), make_struct())),
+        vec![true, true, true],
+    )]
+    fn empty_struct_macro_preserves_row_count_and_validity(
+        #[case] expr: Expr,
+        #[case] expected_valid: Vec<bool>,
+        #[values(0, 3)] num_rows: usize,
+    ) {
         let batch = create_batch_with_bool_col(
             vec![Some(1), Some(2), Some(3)],
-            vec![Some(true), Some(false), Some(true)],
-        );
-        let inner_schema =
-            StructType::new_unchecked(vec![StructField::new("a", DataType::INTEGER, true)]);
-        let schema = DataType::Struct(Box::new(StructType::new_unchecked(vec![StructField::new(
-            "nested",
-            DataType::Struct(Box::new(inner_schema)),
-            true,
-        )])));
-        let inner_expr = Expr::struct_from([column_expr_ref!("a")]);
-        let expr = Expr::struct_with_nullability_from([inner_expr], column_expr_ref!("is_valid"));
+            vec![Some(true), Some(false), None],
+        )
+        .slice(0, num_rows);
+        let schema = DataType::from(schema! {});
         let result = evaluate_expression(&expr, &batch, Some(&schema)).unwrap();
-        let struct_result = result.as_any().downcast_ref::<StructArray>().unwrap();
-        assert!(struct_result.is_valid(0));
-        assert!(struct_result.is_null(1));
-        assert!(struct_result.is_valid(2));
-        // The "nested" column should itself be a StructArray with 3 rows
-        let nested = struct_result
-            .column(0)
-            .as_any()
-            .downcast_ref::<StructArray>()
-            .unwrap();
-        assert_eq!(nested.len(), 3);
+        let expected = StructArray::new_empty_fields(
+            num_rows,
+            Some(NullBuffer::from(expected_valid).slice(0, num_rows)),
+        );
+        assert_eq!(result.as_ref(), &expected);
+    }
+
+    #[rstest]
+    #[case::guarded_outer(
+        expr!(guarded_struct(col("a") > 0, make_struct(col("a")))),
+        vec![true, false, true, false],
+        vec![true, true, true, true],
+    )]
+    #[case::guarded_inner(
+        expr!(make_struct(guarded_struct(col("is_valid"), col("a")))),
+        vec![true, true, true, true],
+        vec![false, true, true, false],
+    )]
+    #[case::both_guarded(
+        expr!(guarded_struct(col("a") > 0, guarded_struct(col("is_valid"), col("a")))),
+        vec![true, false, true, false],
+        vec![false, true, true, false],
+    )]
+    fn nested_struct_macro_preserves_independent_guards(
+        #[case] expr: Expr,
+        #[case] outer_valid: Vec<bool>,
+        #[case] inner_valid: Vec<bool>,
+    ) {
+        let values = vec![Some(1), Some(-1), Some(2), None];
+        let batch = create_batch_with_bool_col(
+            values.clone(),
+            vec![Some(false), Some(true), Some(true), None],
+        );
+        let schema = DataType::from(schema! {
+            nullable "nested": { nullable "a": INTEGER },
+        });
+        let result = evaluate_expression(&expr, &batch, Some(&schema)).unwrap();
+        let inner = StructArray::new(
+            vec![Arc::new(ArrowField::new("a", ArrowDataType::Int32, true))].into(),
+            vec![Arc::new(Int32Array::from(values))],
+            Some(NullBuffer::from(inner_valid)),
+        );
+        let expected = StructArray::new(
+            vec![Arc::new(ArrowField::new(
+                "nested",
+                inner.data_type().clone(),
+                true,
+            ))]
+            .into(),
+            vec![Arc::new(inner)],
+            Some(NullBuffer::from(outer_valid)),
+        );
+        assert_eq!(result.as_ref(), &expected);
     }
 
     #[test]
@@ -2335,10 +4587,10 @@ mod tests {
             ],
         )
         .unwrap();
-        let schema = DataType::Struct(Box::new(StructType::new_unchecked(vec![
-            StructField::new("a", DataType::INTEGER, true),
-            StructField::new("b", DataType::INTEGER, true),
-        ])));
+        let schema = DataType::from(schema! {
+            nullable "a": INTEGER,
+            nullable "b": INTEGER,
+        });
         let expr = Expr::struct_with_nullability_from(
             [column_expr_ref!("a"), column_expr_ref!("b")],
             column_expr_ref!("is_valid"),
@@ -2359,11 +4611,7 @@ mod tests {
             vec![Some(1), Some(2), Some(3)],
             vec![Some(true), Some(false), Some(true)],
         );
-        let schema = DataType::Struct(Box::new(StructType::new_unchecked(vec![StructField::new(
-            "a",
-            DataType::INTEGER,
-            true,
-        )])));
+        let schema = DataType::from(schema! { nullable "a": INTEGER });
         let expr =
             Expr::struct_with_nullability_from([column_expr_ref!("a")], column_expr_ref!("a"));
         let result = evaluate_expression(&expr, &batch, Some(&schema));
@@ -2400,13 +4648,12 @@ mod tests {
             ],
         );
 
-        let logical_type = DataType::try_struct_type([
-            StructField::nullable("my_column", DataType::LONG),
-            StructField::nullable("other_column", DataType::LONG),
-        ])
-        .unwrap();
+        let logical_type = DataType::from(schema! {
+            nullable "my_column": LONG,
+            nullable "other_column": LONG,
+        });
 
-        let expr = column_expr!("stats");
+        let expr = col!("stats");
         let result = evaluate_expression(&expr, &batch, Some(&logical_type));
         assert_result_error_with_message(result, "Missing Struct fields");
     }
@@ -2424,13 +4671,12 @@ mod tests {
             ],
         );
 
-        let logical_type = DataType::try_struct_type([
-            StructField::nullable("a", DataType::LONG),
-            StructField::nullable("b", DataType::LONG),
-        ])
-        .unwrap();
+        let logical_type = DataType::from(schema! {
+            nullable "a": LONG,
+            nullable "b": LONG,
+        });
 
-        let expr = column_expr!("stats");
+        let expr = col!("stats");
         let result = evaluate_expression(&expr, &batch, Some(&logical_type));
         assert_result_error_with_message(result, "Incorrect datatype");
     }
@@ -2448,13 +4694,12 @@ mod tests {
             ],
         );
 
-        let logical_type = DataType::try_struct_type([
-            StructField::nullable("a", DataType::LONG),
-            StructField::nullable("b", DataType::LONG),
-        ])
-        .unwrap();
+        let logical_type = DataType::from(schema! {
+            nullable "a": LONG,
+            nullable "b": LONG,
+        });
 
-        let expr = column_expr!("stats");
+        let expr = col!("stats");
         let result = evaluate_expression(&expr, &batch, Some(&logical_type));
         assert!(result.is_ok());
     }
@@ -2509,19 +4754,875 @@ mod tests {
         ]);
 
         // Output schema uses logical names (differs from physical names in the batch)
-        let output_type = DataType::try_struct_type([
-            StructField::nullable("path", DataType::STRING),
-            StructField::nullable(
-                "stats_parsed",
-                DataType::struct_type_unchecked([
-                    StructField::nullable("id", DataType::LONG),
-                    StructField::nullable("value", DataType::LONG),
-                ]),
-            ),
-        ])
-        .unwrap();
+        let output_type = DataType::from(schema! {
+            nullable "path": STRING,
+            nullable "stats_parsed": {
+                nullable "id": LONG,
+                nullable "value": LONG,
+            },
+        });
 
         let result = evaluate_expression(&expr, &batch, Some(&output_type));
         assert_result_error_with_message(result, "Missing Struct fields");
+    }
+
+    fn int_array_ty(contains_null: bool) -> DataType {
+        DataType::from(crate::schema::ArrayType::new(
+            DataType::INTEGER,
+            contains_null,
+        ))
+    }
+
+    /// Single-column int batch of arbitrary length (column `a`). Used to drive both the
+    /// `num_rows == 0` boundary and a column with nulls.
+    fn int_a_batch(values: Vec<Option<i32>>, nullable: bool) -> RecordBatch {
+        let schema = ArrowSchema::new(vec![ArrowField::new("a", ArrowDataType::Int32, nullable)]);
+        RecordBatch::try_new(Arc::new(schema), vec![Arc::new(Int32Array::from(values))]).unwrap()
+    }
+
+    /// Two-column int batch with `a` non-null and `b` nullable. Used for null-propagation
+    /// and the non-nullable-rejection tests.
+    fn ab_batch_with_b_nulls() -> RecordBatch {
+        let schema = ArrowSchema::new(vec![
+            ArrowField::new("a", ArrowDataType::Int32, false),
+            ArrowField::new("b", ArrowDataType::Int32, true),
+        ]);
+        RecordBatch::try_new(
+            Arc::new(schema),
+            vec![
+                Arc::new(Int32Array::from(vec![1, 2, 3])),
+                Arc::new(Int32Array::from(vec![Some(10), None, Some(30)])),
+            ],
+        )
+        .unwrap()
+    }
+
+    // Happy-path Array over Int32: parameterized over (batch, inputs, expected_rows). Cases
+    // cover single/multi-input row-major construction (n1..n3), mixed column+literal inputs,
+    // arbitrary expression-tree children, and an empty batch (0 rows).
+    #[rstest]
+    #[case::n1(create_test_batch(), vec![col!("a")], vec![vec![1], vec![2], vec![3]])]
+    #[case::n2(create_test_batch(), vec![col!("a"), col!("b")],
+               vec![vec![1, 10], vec![2, 20], vec![3, 30]])]
+    #[case::n3(create_test_batch(), vec![col!("a"), col!("b"), col!("c")],
+               vec![vec![1, 10, 100], vec![2, 20, 200], vec![3, 30, 300]])]
+    #[case::mixed_col_and_literal(create_test_batch(),
+                                  vec![col!("a"), lit(99_i32)],
+                                  vec![vec![1, 99], vec![2, 99], vec![3, 99]])]
+    // Inputs can be arbitrary expression trees (columns, arithmetic, sibling variadics) --
+    // the realistic shape FSR dedup-key construction will use.
+    #[case::arithmetic_and_coalesce_children(create_test_batch(),
+        vec![col!("a") + col!("b"),
+             col!("b") - col!("a"),
+             col!("a") * col!("b"),
+             expr!(coalesce(col("a"), col("b")))],
+        vec![vec![11, 9, 10, 1], vec![22, 18, 40, 2], vec![33, 27, 90, 3]])]
+    #[case::empty_batch_n1(int_a_batch(vec![], false), vec![col!("a")], vec![])]
+    #[case::empty_batch_n2(int_a_batch(vec![], false),
+                           vec![col!("a"), lit(7_i32)], vec![])]
+    fn test_evaluate_array_int_per_row(
+        #[case] batch: RecordBatch,
+        #[case] inputs: Vec<Expr>,
+        #[case] expected: Vec<Vec<i32>>,
+    ) {
+        let expr = Expr::array(inputs);
+        let ty = int_array_ty(true);
+        let result = evaluate_expression(&expr, &batch, Some(&ty)).unwrap();
+        let list = result.as_list::<i32>();
+        assert_eq!(list.len(), expected.len());
+        for (row, want) in expected.iter().enumerate() {
+            let element = list.value(row);
+            assert_eq!(
+                element.as_primitive::<Int32Type>().values(),
+                want.as_slice()
+            );
+        }
+    }
+
+    // `contains_null` from the caller-supplied `result_type` must be reflected in the
+    // produced `ListArray`'s element-field metadata, for inputs without nulls and inputs
+    // WITH nulls (the realistic case where a nullable input column flows through to a
+    // nullable element field).
+    #[rstest]
+    #[case::nullable(create_test_batch(), vec![col!("a")], true)]
+    #[case::non_nullable(create_test_batch(), vec![col!("a")], false)]
+    #[case::with_nulls_nullable(ab_batch_with_b_nulls(), vec![col!("b")], true)]
+    fn test_evaluate_array_field_nullability_matches_result_type(
+        #[case] batch: RecordBatch,
+        #[case] inputs: Vec<Expr>,
+        #[case] contains_null: bool,
+    ) {
+        let expr = Expr::array(inputs);
+        let ty = int_array_ty(contains_null);
+        let result = evaluate_expression(&expr, &batch, Some(&ty)).unwrap();
+        let ArrowDataType::List(field) = result.data_type() else {
+            panic!("expected ListArray, got {:?}", result.data_type())
+        };
+        assert_eq!(field.name(), LIST_ARRAY_ROOT);
+        assert_eq!(field.is_nullable(), contains_null);
+    }
+
+    // All validation paths in `evaluate_array_expression` share the shape "expr + batch +
+    // result_type -> error containing substring". Each case targets a different guard.
+    #[rstest]
+    // Empty Array() is rejected regardless of result_type -- the element type is inferred
+    // from the inputs, so there must be at least one.
+    #[case::empty_inputs(
+        create_test_batch(),
+        Expr::array(Vec::<Expr>::new()),
+        None,
+        "requires at least one element",
+    )]
+    #[case::non_array_result_type(
+        create_test_batch(),
+        Expr::array([col!("a")]),
+        Some(DataType::INTEGER),
+        "requires a DataType::Array result type",
+    )]
+    // The mismatch error must identify which input differs (index 2). We avoid matching
+    // the Arrow Debug formatter for `DataType` since that may change.
+    #[case::input_type_mismatch(
+        create_test_batch(),
+        Expr::array([lit(1_i32), lit(2_i32), lit("text")]),
+        None,
+        "input 2",
+    )]
+    // Caller declared `contains_null=false`, but the input column has a NULL at row 1. The
+    // evaluator must refuse rather than emit a `ListArray` whose field claims non-nullable
+    // while the values array contains a null.
+    #[case::null_in_non_nullable(
+        ab_batch_with_b_nulls(),
+        Expr::array([col!("b")]),
+        Some(int_array_ty(false)),
+        "non-nullable elements",
+    )]
+    fn test_evaluate_array_errors(
+        #[case] batch: RecordBatch,
+        #[case] expr: Expr,
+        #[case] result_type: Option<DataType>,
+        #[case] expected_substring: &str,
+    ) {
+        let result = evaluate_expression(&expr, &batch, result_type.as_ref());
+        assert_result_error_with_message(result, expected_substring);
+    }
+
+    #[test]
+    fn test_evaluate_array_preserves_element_nulls() {
+        // a = [1, 2, 3] (non-null), b = [Some(10), None, Some(30)] (nullable).
+        // ARRAY(a, b) -> [[1, 10], [2, NULL], [3, 30]] -- per-row array itself non-null.
+        let batch = ab_batch_with_b_nulls();
+        let expr = Expr::array([col!("a"), col!("b")]);
+        let ty = int_array_ty(true);
+        let result = evaluate_expression(&expr, &batch, Some(&ty)).unwrap();
+        let list = result.as_list::<i32>();
+        assert_eq!(list.null_count(), 0); // outer arrays are non-null
+        assert_eq!(list.len(), 3);
+        let row1 = list.value(1);
+        let row1_vals = row1.as_primitive::<Int32Type>();
+        assert_eq!(row1_vals.value(0), 2);
+        assert!(row1_vals.is_null(1));
+    }
+
+    // ARRAY over struct elements: plain ARRAY of two-field structs, plus COALESCE of two
+    // ARRAYs of single-field structs (the realistic FSR dedup-key shape with diverse
+    // expression trees -- column refs, arithmetic, literals -- inside the struct fields).
+    // `expected` is indexed as `expected[row][element_in_list][field_in_struct]`.
+    #[rstest]
+    #[case::array_of_two_field_structs(
+        schema! {
+            not_null "x": INTEGER,
+            not_null "y": INTEGER,
+        },
+        Expr::array([
+            Expr::struct_from([col!("a"), col!("b")]),
+            Expr::struct_from([col!("b"), col!("c")]),
+        ]),
+        vec![
+            vec![vec![1, 10], vec![10, 100]],
+            vec![vec![2, 20], vec![20, 200]],
+            vec![vec![3, 30], vec![30, 300]],
+        ],
+    )]
+    #[case::coalesce_of_arrays_of_structs(
+        schema! { not_null "x": INTEGER },
+        Expr::coalesce([
+            Expr::array([
+                Expr::struct_from([col!("a")]),
+                Expr::struct_from([col!("a") + col!("b")]),
+                Expr::struct_from([lit(42_i32)]),
+            ]),
+            Expr::array([
+                Expr::struct_from([col!("b")]),
+                Expr::struct_from([col!("a") * col!("b")]),
+                Expr::struct_from([lit(0_i32)]),
+            ]),
+        ]),
+        vec![
+            vec![vec![1], vec![11], vec![42]],
+            vec![vec![2], vec![22], vec![42]],
+            vec![vec![3], vec![33], vec![42]],
+        ],
+    )]
+    fn test_evaluate_array_of_structs(
+        #[case] struct_schema: StructType,
+        #[case] expr: Expr,
+        #[case] expected: Vec<Vec<Vec<i32>>>,
+    ) {
+        let batch = create_test_batch();
+        let array_ty = DataType::from(crate::schema::ArrayType::new(struct_schema, false));
+        let result = evaluate_expression(&expr, &batch, Some(&array_ty)).unwrap();
+        let list = result.as_list::<i32>();
+        assert_eq!(list.len(), expected.len());
+        for (row, row_expected) in expected.iter().enumerate() {
+            let elements = list.value(row);
+            let structs = elements.as_any().downcast_ref::<StructArray>().unwrap();
+            assert_eq!(structs.len(), row_expected.len());
+            for (i, struct_expected) in row_expected.iter().enumerate() {
+                for (field_idx, &want) in struct_expected.iter().enumerate() {
+                    let arr = structs.column(field_idx).as_primitive::<Int32Type>();
+                    assert_eq!(arr.value(i), want);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_evaluate_array_of_non_null_struct_with_inner_null_field() {
+        // Result type asks for non-nullable struct elements (Array `contains_null=false`),
+        // and the struct itself IS non-null at every row -- but its single `value` field
+        // is nullable and contains a null at row 1. The evaluator's `contains_null=false`
+        // guard operates on struct-level nulls only, so this must succeed and pass the
+        // inner null through to the output.
+        let batch = ab_batch_with_b_nulls();
+        let inner_field_schema = schema! { nullable "value": INTEGER };
+        let array_ty = DataType::from(crate::schema::ArrayType::new(
+            inner_field_schema,
+            /* contains_null = */ false,
+        ));
+        let expr = Expr::array([Expr::struct_from([col!("b")])]);
+        let result = evaluate_expression(&expr, &batch, Some(&array_ty)).unwrap();
+        let list = result.as_list::<i32>();
+
+        // Outer Array element field reflects the declared non-nullability of the struct.
+        let ArrowDataType::List(field) = list.data_type() else {
+            panic!("expected ListArray")
+        };
+        assert!(!field.is_nullable(), "struct element must be non-nullable");
+
+        // Each row's array has exactly one struct element, all struct-level non-null.
+        assert_eq!(list.len(), 3);
+        for row in 0..3 {
+            let elements = list.value(row);
+            let structs = elements.as_any().downcast_ref::<StructArray>().unwrap();
+            assert_eq!(structs.len(), 1);
+            assert!(structs.is_valid(0));
+        }
+        // The inner `value` field carries the null at row 1 through.
+        let row0_value = list.value(0);
+        let row0_inner = row0_value
+            .as_any()
+            .downcast_ref::<StructArray>()
+            .unwrap()
+            .column(0)
+            .as_primitive::<Int32Type>();
+        assert_eq!(row0_inner.value(0), 10);
+        let row1_value = list.value(1);
+        let row1_inner = row1_value
+            .as_any()
+            .downcast_ref::<StructArray>()
+            .unwrap()
+            .column(0)
+            .as_primitive::<Int32Type>();
+        assert!(row1_inner.is_null(0), "inner field must preserve the null");
+        let row2_value = list.value(2);
+        let row2_inner = row2_value
+            .as_any()
+            .downcast_ref::<StructArray>()
+            .unwrap()
+            .column(0)
+            .as_primitive::<Int32Type>();
+        assert_eq!(row2_inner.value(0), 30);
+    }
+
+    #[test]
+    fn test_cast_string_to_date() {
+        let schema = ArrowSchema::new(vec![ArrowField::new("part", ArrowDataType::Utf8, true)]);
+        // Row 1 is unparseable and row 2 is null; both must become NULL under safe-cast semantics.
+        let parts = StringArray::from(vec![Some("2025-04-11"), Some("not-a-date"), None]);
+        let batch = RecordBatch::try_new(Arc::new(schema), vec![Arc::new(parts)]).unwrap();
+
+        let expr = Expr::cast(col!("part"), DataType::DATE);
+        let result = evaluate_expression(&expr, &batch, None).unwrap();
+
+        let dates = result.as_primitive::<Date32Type>();
+        assert_eq!(dates.value(0), 20189); // 2025-04-11 is 20189 days after the unix epoch
+        assert!(dates.is_null(1));
+        assert!(dates.is_null(2));
+    }
+
+    #[test]
+    fn test_cast_result_type_validated() {
+        let schema = ArrowSchema::new(vec![ArrowField::new("part", ArrowDataType::Utf8, true)]);
+        let parts = StringArray::from(vec![Some("2025-04-11")]);
+        let batch = RecordBatch::try_new(Arc::new(schema), vec![Arc::new(parts)]).unwrap();
+
+        let expr = Expr::cast(col!("part"), DataType::DATE);
+        // The declared result type must match the cast target.
+        assert!(evaluate_expression(&expr, &batch, Some(&DataType::LONG)).is_err());
+        assert!(evaluate_expression(&expr, &batch, Some(&DataType::DATE)).is_ok());
+    }
+
+    /// Runs a cast of column `c` in `mode` and returns the result.
+    fn cast_column(values: ArrayRef, target: DataType, mode: CastMode) -> KernelResult<ArrayRef> {
+        let batch = RecordBatch::try_from_iter([("c", values)]).unwrap();
+        let expr = Expr::Cast(CastExpression::new(col!("c"), target, mode));
+        evaluate_expression(&expr, &batch, None)
+    }
+
+    #[rstest]
+    #[case::safe(CastMode::Safe)]
+    #[case::strict(CastMode::Strict)]
+    fn test_cast_long_to_int_keeps_values_that_fit(#[case] mode: CastMode) {
+        let values = vec![
+            Some(1),
+            None,
+            Some(i64::from(i32::MAX)),
+            Some(i64::from(i32::MIN)),
+        ];
+        let result = cast_column(
+            Arc::new(Int64Array::from(values.clone())),
+            DataType::INTEGER,
+            mode,
+        )
+        .unwrap();
+        let expected: Vec<Option<i32>> = values.iter().map(|v| v.map(|v| v as i32)).collect();
+        assert_eq!(
+            result.as_primitive::<Int32Type>(),
+            &Int32Array::from(expected)
+        );
+    }
+
+    /// A safe cast nulls a value it cannot represent, while a strict cast fails and names it.
+    #[rstest]
+    #[case::overflow(
+        Arc::new(Int64Array::from(vec![Some(1), Some(i64::from(i32::MAX) + 1)])),
+        DataType::INTEGER,
+        1,
+        Some("2147483648")
+    )]
+    #[case::underflow(
+        Arc::new(Int64Array::from(vec![i64::from(i32::MIN) - 1])),
+        DataType::INTEGER,
+        1,
+        Some("-2147483649")
+    )]
+    #[case::unparseable_string(
+        Arc::new(StringArray::from(vec![Some("2025-04-11"), Some("not-a-date")])),
+        DataType::DATE,
+        1,
+        Some("not-a-date")
+    )]
+    #[case::empty_string(
+        Arc::new(StringArray::from(vec![""])),
+        DataType::INTEGER,
+        1,
+        Some("''")
+    )]
+    #[case::unsupported_pair(
+        Arc::new(BooleanArray::from(vec![Some(true), Some(false)])),
+        DataType::DATE,
+        2,
+        None
+    )]
+    fn test_cast_of_unrepresentable_value(
+        #[case] values: ArrayRef,
+        #[case] target: DataType,
+        #[case] safe_null_count: usize,
+        #[case] bad_value: Option<&str>,
+    ) {
+        let strict_error = format!("Strict cast of {} to {target} failed", values.data_type());
+        let safe = cast_column(values.clone(), target.clone(), CastMode::Safe).unwrap();
+        assert_eq!(safe.len(), values.len());
+        assert_eq!(safe.null_count(), safe_null_count);
+        assert_eq!(
+            safe.data_type(),
+            &ArrowDataType::try_from_kernel(&target).unwrap()
+        );
+        let err = cast_column(values, target, CastMode::Strict).unwrap_err();
+        assert!(
+            matches!(
+                err.without_backtrace(),
+                KernelError::InvalidExpressionEvaluation(_)
+            ),
+            "{err}"
+        );
+        let message = err.to_string();
+        assert!(message.contains(&strict_error), "{message}");
+        if let Some(bad_value) = bad_value {
+            assert!(message.contains(bad_value), "{message}");
+        }
+    }
+
+    const HIDDEN_OVERFLOW: i64 = i32::MAX as i64 + 1;
+
+    /// A struct whose second row is NULL but still stores an unrepresentable child value.
+    fn null_struct_row_over_overflow() -> ArrayRef {
+        let child: ArrayRef = Arc::new(Int64Array::from(vec![7, HIDDEN_OVERFLOW]));
+        let fields = Fields::from(vec![ArrowField::new("a", ArrowDataType::Int64, true)]);
+        let nulls = NullBuffer::from(vec![true, false]);
+        Arc::new(StructArray::try_new(fields, vec![child], Some(nulls)).unwrap())
+    }
+
+    /// A list sliced past the entry that holds an unrepresentable element.
+    fn list_sliced_past_overflow() -> ArrayRef {
+        let lists = [Some(vec![Some(HIDDEN_OVERFLOW)]), Some(vec![Some(1)])];
+        Arc::new(ListArray::from_iter_primitive::<Int64Type, _, _>(lists).slice(1, 1))
+    }
+
+    /// A dictionary whose values include an unrepresentable one that no key references.
+    fn dictionary_with_unreferenced_overflow() -> ArrayRef {
+        let values = Arc::new(Int64Array::from(vec![1, HIDDEN_OVERFLOW]));
+        Arc::new(DictionaryArray::<Int32Type>::try_new(Int32Array::from(vec![0]), values).unwrap())
+    }
+
+    #[rstest]
+    #[case::under_null_struct_row(
+        null_struct_row_over_overflow(),
+        StructType::new_unchecked([StructField::nullable("a", DataType::INTEGER)]).into()
+    )]
+    #[case::outside_list_slice(
+        list_sliced_past_overflow(),
+        ArrayType::new(DataType::INTEGER, true).into()
+    )]
+    #[case::unreferenced_dictionary_value(
+        dictionary_with_unreferenced_overflow(),
+        DataType::INTEGER
+    )]
+    fn test_strict_cast_checks_stored_values(#[case] values: ArrayRef, #[case] target: DataType) {
+        assert!(cast_column(values.clone(), target.clone(), CastMode::Safe).is_ok());
+        assert_result_error_with_message(
+            cast_column(values, target, CastMode::Strict),
+            "2147483648",
+        );
+    }
+
+    /// A strict cast checks values inside a struct, and its error names the offending value.
+    #[rstest]
+    #[case::fits(7, Ok(7))]
+    #[case::overflow(i64::from(i32::MAX) + 1, Err("2147483648"))]
+    fn test_strict_cast_of_nested_value(#[case] value: i64, #[case] expected: Result<i32, &str>) {
+        let values: ArrayRef = Arc::new(StructArray::from(vec![(
+            Arc::new(ArrowField::new("a", ArrowDataType::Int64, true)),
+            Arc::new(Int64Array::from(vec![value])) as ArrayRef,
+        )]));
+        let target = StructType::new_unchecked([StructField::nullable("a", DataType::INTEGER)]);
+        let result = cast_column(values, target.into(), CastMode::Strict);
+        match expected {
+            Ok(expected) => assert_eq!(
+                result
+                    .unwrap()
+                    .as_struct()
+                    .column(0)
+                    .as_primitive::<Int32Type>(),
+                &Int32Array::from(vec![expected])
+            ),
+            Err(bad_value) => assert_result_error_with_message(result, bad_value),
+        }
+    }
+
+    fn case_when_batch() -> RecordBatch {
+        let strings = StringArray::from(vec![Some("first"), None, Some("last")]);
+        RecordBatch::try_from_iter([
+            ("a", Arc::new(Int32Array::from(vec![1, 2, 3])) as ArrayRef),
+            (
+                "b",
+                Arc::new(Int32Array::from(vec![Some(10), None, Some(30)])),
+            ),
+            (
+                "flag",
+                Arc::new(BooleanArray::from(vec![Some(true), None, Some(false)])),
+            ),
+            ("s", Arc::new(strings.clone())),
+            (
+                "large_s",
+                cast(&strings, &ArrowDataType::LargeUtf8).unwrap(),
+            ),
+            ("view_s", cast(&strings, &ArrowDataType::Utf8View).unwrap()),
+        ])
+        .unwrap()
+    }
+
+    fn case_when_struct_data(values: Vec<Option<i32>>, valid: Vec<bool>) -> ArrowArrayData {
+        StructArray::new(
+            vec![ArrowField::new("value", ArrowDataType::Int32, true)].into(),
+            vec![Arc::new(Int32Array::from(values))],
+            Some(NullBuffer::from(valid)),
+        )
+        .to_data()
+    }
+
+    #[rstest]
+    #[case::first_true_wins(
+        [Expr::case_when(
+            [
+                (col!("a").gt(lit(1)), lit(10)),
+                (col!("a").gt(lit(0)), lit(20)),
+            ],
+            lit(30),
+        )],
+        Ok(Int32Array::from(vec![Some(20), Some(10), Some(10)]).to_data()),
+    )]
+    #[case::null_condition_falls_through(
+        [Expr::case_when(
+            [
+                (column_pred!("flag"), lit(1)),
+                (Predicate::TRUE, lit(2)),
+            ],
+            null_lit(DataType::INTEGER),
+        )],
+        Ok(Int32Array::from(vec![Some(1), Some(2), Some(2)]).to_data()),
+    )]
+    #[case::null_condition_uses_else(
+        [Expr::case_when([(column_pred!("flag"), lit(1))], lit(2))],
+        Ok(Int32Array::from(vec![Some(1), Some(2), Some(2)]).to_data()),
+    )]
+    #[case::null_expressions_use_else(
+        [
+            Predicate::NULL,
+            Predicate::not(Predicate::NULL),
+            Predicate::and(Predicate::NULL, Predicate::TRUE),
+            Predicate::or(Predicate::NULL, Predicate::FALSE),
+            Predicate::not(Predicate::or(Predicate::NULL, Predicate::FALSE)),
+            Predicate::from_expr(Expr::cast(null_lit(DataType::STRING), DataType::BOOLEAN)),
+            Predicate::from_expr(Expr::case_when(
+                [(Predicate::TRUE, Predicate::NULL.into())], lit(true),
+            )),
+            Predicate::from_expr(Expr::case_when(
+                [(Predicate::TRUE, Predicate::not(Predicate::or(
+                    Predicate::NULL, Predicate::FALSE,
+                )).into())], lit(true),
+            )),
+        ].map(|condition| Expr::case_when([(condition, lit(1))], lit(2))),
+        Ok(Int32Array::from(vec![Some(2); 3]).to_data()),
+    )]
+    #[case::typed_null_else(
+        [Expr::case_when(
+            [(col!("a").gt(lit(2)), lit(10))],
+            null_lit(DataType::INTEGER),
+        )],
+        Ok(Int32Array::from(vec![None, None, Some(10)]).to_data()),
+    )]
+    #[case::typed_null_else_in_arithmetic(
+        [Expr::case_when(
+            [(col!("a").gt(lit(2)), lit(10))],
+            null_lit(DataType::INTEGER),
+        ) + lit(1)],
+        Ok(Int32Array::from(vec![None, None, Some(11)]).to_data()),
+    )]
+    #[case::selected_null_does_not_fall_through(
+        [Expr::case_when(
+            [
+                (Predicate::TRUE, null_lit(DataType::INTEGER)),
+                (Predicate::TRUE, lit(2)),
+            ],
+            lit(3),
+        )],
+        Ok(Int32Array::from(vec![None, None, None]).to_data()),
+    )]
+    #[case::skip_unreachable_condition_and_else(
+        [Expr::case_when(
+            [
+                (Predicate::TRUE, lit(1)),
+                (Predicate::unknown("unselected"), lit(1) / lit(0)),
+            ],
+            lit(1) / lit(0),
+        )],
+        Ok(Int32Array::from(vec![Some(1), Some(1), Some(1)]).to_data()),
+    )]
+    #[case::then_sees_only_selected_rows(
+        [Expr::case_when(
+            [(
+                col!("a").ne(lit(1)),
+                lit(10) / (col!("a") - lit(1)),
+            )],
+            lit(0),
+        )],
+        Ok(Int32Array::from(vec![Some(0), Some(10), Some(5)]).to_data()),
+    )]
+    #[case::else_sees_only_unmatched_rows(
+        [Expr::case_when(
+            [(col!("a").eq(lit(1)), lit(0))],
+            lit(10) / (col!("a") - lit(1)),
+        )],
+        Ok(Int32Array::from(vec![Some(0), Some(10), Some(5)]).to_data()),
+    )]
+    #[case::later_condition_sees_only_unmatched_rows(
+        [Expr::case_when(
+            [
+                (col!("a").eq(lit(1)), lit(0)),
+                (
+                    (lit(10) / (col!("a") - lit(1)))
+                        .gt(lit(8)),
+                    lit(7),
+                ),
+            ],
+            lit(9),
+        )],
+        Ok(Int32Array::from(vec![Some(0), Some(7), Some(9)]).to_data()),
+    )]
+    #[case::skip_branch_matching_only_already_selected_rows(
+        [Expr::case_when(
+            [
+                (col!("a").lt(lit(3)), lit(10)),
+                (col!("a").lt(lit(3)), lit(1) / lit(0)),
+            ],
+            lit(20),
+        )],
+        Ok(Int32Array::from(vec![Some(10), Some(10), Some(20)]).to_data()),
+    )]
+    #[case::nested_case_when(
+        [Expr::case_when(
+            [(col!("a").lt(lit(2)), lit(0))],
+            Expr::case_when(
+                [(col!("a").gt(lit(2)), lit(100))],
+                col!("a"),
+            ),
+        )],
+        Ok(Int32Array::from(vec![Some(0), Some(2), Some(100)]).to_data()),
+    )]
+    #[case::arithmetic_branches(
+        [Expr::case_when(
+            [((col!("a") + col!("a")).gt(lit(3)),
+              col!("a") * col!("b"))],
+            col!("b") - col!("a"),
+        )],
+        Ok(Int32Array::from(vec![Some(9), None, Some(90)]).to_data()),
+    )]
+    #[case::preserves_element_nulls(
+        [Expr::case_when(
+            [(col!("a").ge(lit(2)), col!("b"))],
+            lit(0),
+        )],
+        Ok(Int32Array::from(vec![Some(0), None, Some(30)]).to_data()),
+    )]
+    #[case::nonadjacent_rows_keep_order(
+        [Expr::case_when(
+            [(col!("a").ne(lit(2)), col!("b"))],
+            lit(0),
+        )],
+        Ok(Int32Array::from(vec![Some(10), Some(0), Some(30)]).to_data()),
+    )]
+    #[case::scalar_in_condition_broadcasts(
+        [Expr::case_when(
+            [(
+                Predicate::binary(
+                    BinaryPredicateOp::In,
+                    lit(1),
+                    Scalar::Array(ArrayData::try_new(
+                        ArrayType::new(DataType::INTEGER, false), vec![Scalar::Integer(1)],
+                    ).unwrap()),
+                ),
+                col!("a"),
+            )],
+            lit(0),
+        )],
+        Ok(Int32Array::from(vec![Some(1), Some(2), Some(3)]).to_data()),
+    )]
+    #[case::strings_literal_else(
+        [Expr::case_when(
+            [(col!("a").ge(lit(2)), col!("s"))],
+            lit("fallback"),
+        )],
+        Ok(StringArray::from(vec![Some("fallback"), None, Some("last")]).to_data()),
+    )]
+    #[case::strings_null_else(
+        [Expr::case_when(
+            [(col!("a").ge(lit(2)), col!("s"))],
+            null_lit(DataType::STRING),
+        )],
+        Ok(StringArray::from(vec![None, None, Some("last")]).to_data()),
+    )]
+    #[case::struct_literal_else(
+        [Expr::case_when(
+            [(col!("a").ge(lit(2)), Expr::struct_from([col!("b")]))],
+            Expr::struct_from([lit(0)]),
+        )],
+        Ok(case_when_struct_data(vec![Some(0), None, Some(30)], vec![true, true, true])),
+    )]
+    #[case::struct_null_else(
+        [Expr::case_when(
+            [(col!("a").ge(lit(2)), Expr::struct_from([col!("b")]))],
+            null_lit(StructType::new_unchecked([
+                StructField::nullable("value", DataType::INTEGER),
+            ])),
+        )],
+        Ok(case_when_struct_data(vec![None, None, Some(30)], vec![false, true, true])),
+    )]
+    #[case::mismatched_when_type(
+        [Expr::case_when(
+            [
+                (col!("a").gt(lit(2)), lit(1)),
+                (Predicate::TRUE, lit("text")),
+            ],
+            lit(0),
+        )],
+        Err("CASE WHEN branches must have the same type"),
+    )]
+    #[case::mismatched_else_type(
+        [Expr::case_when(
+            [(col!("a").gt(lit(2)), lit(1))],
+            lit("text"),
+        )],
+        Err("CASE WHEN branches must have the same type"),
+    )]
+    #[case::mismatched_null_type(
+        [Expr::case_when(
+            [(col!("a").gt(lit(2)), null_lit(DataType::INTEGER))],
+            null_lit(DataType::STRING),
+        )],
+        Err("CASE WHEN branches must have the same type"),
+    )]
+    #[case::mismatched_numeric_width(
+        [Expr::case_when(
+            [(col!("a").gt(lit(2)), lit(1))],
+            lit(0_i64),
+        )],
+        Err("CASE WHEN branches must have the same type"),
+    )]
+    fn test_evaluate_case_when(
+        #[case] exprs: impl IntoIterator<Item = Expr>,
+        #[case] expected: Result<ArrowArrayData, &str>,
+    ) {
+        let batch = case_when_batch();
+        for expr in exprs {
+            let expected = match &expected {
+                Ok(expected) => expected,
+                Err(message) => {
+                    assert_result_error_with_message(
+                        evaluate_expression(&expr, &batch, None),
+                        message,
+                    );
+                    continue;
+                }
+            };
+            let output_type: DataType = expected.data_type().try_into_kernel().unwrap();
+            for result_type in [None, Some(&output_type)] {
+                // Struct expressions require an explicit output schema.
+                if result_type.is_none() && matches!(output_type, DataType::Struct(_)) {
+                    continue;
+                }
+                let result = evaluate_expression(&expr, &batch, result_type).unwrap();
+                assert_eq!(result.to_data(), *expected, "{expr:?}, {result_type:?}");
+            }
+        }
+    }
+
+    #[rstest]
+    #[case::all(Predicate::TRUE, [true; 3])]
+    #[case::first_row(col!("a").eq(lit(1)), [true, false, false])]
+    #[case::nonadjacent_rows(col!("a").ne(lit(2)), [true, false, true])]
+    #[case::none(Predicate::FALSE, [false; 3])]
+    fn test_evaluate_case_when_scalar_results(
+        #[case] condition: Predicate,
+        #[case] selected: [bool; 3],
+        #[values(true, false)] scalar_then: bool,
+        #[values(0, 1, 3)] num_rows: usize,
+        #[values(None, Some(&DataType::BOOLEAN))] result_type: Option<&DataType>,
+    ) {
+        let scalar = Predicate::binary(
+            BinaryPredicateOp::In,
+            lit(1),
+            Scalar::Array(
+                ArrayData::try_new(
+                    ArrayType::new(DataType::INTEGER, false),
+                    vec![Scalar::Integer(1)],
+                )
+                .unwrap(),
+            ),
+        )
+        .into();
+        let (then_expr, else_expr) = if scalar_then {
+            (scalar, lit(false))
+        } else {
+            (lit(false), scalar)
+        };
+        let expr = Expr::case_when([(condition, then_expr)], else_expr);
+        let batch = case_when_batch().slice(0, num_rows);
+        let result = evaluate_expression(&expr, &batch, result_type).unwrap();
+        let expected = BooleanArray::from_iter(
+            selected
+                .into_iter()
+                .take(num_rows)
+                .map(|selected| Some(selected == scalar_then)),
+        );
+        assert_eq!(result.to_data(), expected.to_data());
+    }
+
+    #[rstest]
+    fn test_evaluate_case_when_string_types(
+        #[values("s", "large_s", "view_s")] column: &str,
+        #[values(false, true)] nested: bool,
+        #[values(false, true)] null_else: bool,
+    ) {
+        let source = case_when_batch();
+        let strings = source.column_by_name(column).unwrap().clone();
+        let values: ArrayRef = if nested {
+            Arc::new(StructArray::from(vec![(
+                Arc::new(ArrowField::new("value", strings.data_type().clone(), true)),
+                strings,
+            )]))
+        } else {
+            strings
+        };
+        let batch = RecordBatch::try_from_iter([
+            ("a", source.column_by_name("a").unwrap().clone()),
+            ("value", values.clone()),
+        ])
+        .unwrap();
+        let output_type: DataType = values.data_type().try_into_kernel().unwrap();
+        let fallback = if null_else {
+            null_lit(output_type)
+        } else {
+            col!("value")
+        };
+        let expr = Expr::case_when([(col!("a").gt(lit(2)), col!("value"))], fallback);
+        let result = evaluate_expression(&expr, &batch, None);
+        if null_else && column != "s" {
+            assert_result_error_with_message(result, "CASE WHEN branches must have the same type");
+        } else {
+            let expected: ArrayRef = if null_else {
+                let strings = Arc::new(StringArray::from(vec![None, None, Some("last")]));
+                if nested {
+                    Arc::new(StructArray::new(
+                        values.as_struct().fields().clone(),
+                        vec![strings],
+                        Some(NullBuffer::from(vec![false, false, true])),
+                    ))
+                } else {
+                    strings
+                }
+            } else {
+                values
+            };
+            assert_eq!(result.unwrap().to_data(), expected.to_data());
+        }
+    }
+
+    #[rstest]
+    fn test_evaluate_case_when_without_matches(
+        #[values(0, 1)] num_branches: usize,
+        #[values(None, Some(9))] else_value: Option<i32>,
+        #[values(0, 3)] num_rows: usize,
+        #[values(None, Some(&DataType::INTEGER))] result_type: Option<&DataType>,
+    ) {
+        let branches = (0..num_branches).map(|_| (col!("a").lt(lit(0)), lit(1) / lit(0)));
+        let fallback = else_value.map_or_else(|| null_lit(DataType::INTEGER), lit);
+        let expr = Expr::case_when(branches, fallback);
+        let batch = case_when_batch().slice(0, num_rows);
+        let result = evaluate_expression(&expr, &batch, result_type).unwrap();
+        assert_eq!(
+            result.to_data(),
+            Int32Array::from(vec![else_value; num_rows]).to_data()
+        );
     }
 }

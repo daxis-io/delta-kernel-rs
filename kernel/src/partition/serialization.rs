@@ -14,8 +14,11 @@
 
 use chrono::{DateTime, NaiveDate, Utc};
 
-use crate::expressions::{DecimalData, Scalar};
-use crate::{DeltaResult, Error};
+use crate::expressions::{
+    DecimalData, IntervalDayTimeData, IntervalYearMonthData, MONTHS_PER_YEAR, Scalar,
+};
+use crate::schema::{IntervalDayToSecondType, IntervalYearToMonthType};
+use crate::{KernelError, KernelResult};
 
 /// The UNIX epoch (1970-01-01) expressed as a CE day number for chrono's
 /// `NaiveDate::from_num_days_from_ce_opt`, which counts from 0001-01-01.
@@ -72,12 +75,13 @@ pub(crate) fn would_serialize_to_null(value: &Scalar) -> bool {
 /// `Scalar::Null`, empty `Scalar::String`, and empty `Scalar::Binary`. Non-null partition
 /// values are serialized according to protocol rules; readers interpret the stored value
 /// against the table schema. Returns `Err` for non-null values of types that cannot be
-/// partition columns (Struct, Array, Map) or for binary values that are not valid UTF-8.
+/// partition columns (Struct, Array, Map), binary values that are not valid UTF-8, or
+/// `interval year` values whose total months are not divisible by 12.
 ///
 /// The inverse of [`PrimitiveType::parse_scalar`].
 ///
 /// [`PrimitiveType::parse_scalar`]: crate::schema::PrimitiveType::parse_scalar
-pub fn serialize_partition_value(value: &Scalar) -> DeltaResult<Option<String>> {
+pub fn serialize_partition_value(value: &Scalar) -> KernelResult<Option<String>> {
     match value {
         Scalar::Null(_) => Ok(None),
         Scalar::String(s) if s.is_empty() => Ok(None),
@@ -92,13 +96,17 @@ pub fn serialize_partition_value(value: &Scalar) -> DeltaResult<Option<String>> 
         Scalar::Date(days) => Ok(Some(format_date(*days)?)),
         Scalar::Timestamp(us) => Ok(Some(format_timestamp(*us)?)),
         Scalar::TimestampNtz(us) => Ok(Some(format_timestamp_ntz(*us)?)),
+        Scalar::IntervalYearMonth(data) => Ok(Some(format_year_month_interval(data)?)),
+        Scalar::IntervalDayTime(data) => Ok(Some(format_day_time_interval(data)?)),
         Scalar::Decimal(d) => Ok(Some(format_decimal(d))),
         Scalar::Binary(b) if b.is_empty() => Ok(None),
         Scalar::Binary(b) => Ok(Some(format_binary(b)?)),
-        Scalar::Struct(_) | Scalar::Array(_) | Scalar::Map(_) => Err(Error::generic(format!(
-            "cannot serialize partition value: type {:?} is not a valid partition column type",
-            value.data_type()
-        ))),
+        Scalar::Struct(_) | Scalar::Array(_) | Scalar::Map(_) => {
+            Err(KernelError::generic(format!(
+                "cannot serialize partition value: type {:?} is not a valid partition column type",
+                value.data_type()
+            )))
+        }
     }
 }
 
@@ -133,11 +141,7 @@ macro_rules! format_java_float {
         let abs = v.abs();
         if (1e-3..1e7).contains(&abs) {
             let s = v.to_string();
-            if s.contains('.') {
-                s
-            } else {
-                format!("{s}.0")
-            }
+            if s.contains('.') { s } else { format!("{s}.0") }
         } else {
             let s = format!("{v:e}").replace('e', "E");
             if s.contains('.') {
@@ -158,37 +162,102 @@ fn format_f64(v: f64) -> String {
 }
 
 /// Formats a date value (days since UNIX epoch) as "YYYY-MM-DD".
-fn format_date(days: i32) -> DeltaResult<String> {
+fn format_date(days: i32) -> KernelResult<String> {
     let ce_days = UNIX_EPOCH_CE_DAYS.checked_add(days).ok_or_else(|| {
-        Error::generic(format!("date value {days} days from epoch is out of range"))
+        KernelError::generic(format!("date value {days} days from epoch is out of range"))
     })?;
     NaiveDate::from_num_days_from_ce_opt(ce_days)
         .map(|d| d.format("%Y-%m-%d").to_string())
-        .ok_or_else(|| Error::generic(format!("date value {days} days from epoch is out of range")))
+        .ok_or_else(|| {
+            KernelError::generic(format!("date value {days} days from epoch is out of range"))
+        })
 }
 
 /// Converts microseconds since epoch to a [`DateTime`], returning an error if out of range.
-fn micros_to_datetime(micros: i64, label: &str) -> DeltaResult<DateTime<Utc>> {
+fn micros_to_datetime(micros: i64, label: &str) -> KernelResult<DateTime<Utc>> {
     let secs = micros.div_euclid(1_000_000);
     let subsec_nanos = (micros.rem_euclid(1_000_000) as u32) * 1000;
     DateTime::from_timestamp(secs, subsec_nanos).ok_or_else(|| {
-        Error::generic(format!(
+        KernelError::generic(format!(
             "{label} value {micros} microseconds from epoch is out of range"
         ))
     })
 }
 
 /// Formats a timestamp (microseconds since epoch) as ISO 8601: "YYYY-MM-DDTHH:MM:SS.ffffffZ".
-fn format_timestamp(micros: i64) -> DeltaResult<String> {
+fn format_timestamp(micros: i64) -> KernelResult<String> {
     micros_to_datetime(micros, "timestamp")
         .map(|dt| dt.format("%Y-%m-%dT%H:%M:%S%.6fZ").to_string())
 }
 
 /// Formats a timestamp without timezone (microseconds) as "YYYY-MM-DD HH:MM:SS.ffffff".
 /// Space separator, no Z suffix (there is no timezone).
-fn format_timestamp_ntz(micros: i64) -> DeltaResult<String> {
+fn format_timestamp_ntz(micros: i64) -> KernelResult<String> {
     micros_to_datetime(micros, "timestamp_ntz")
         .map(|dt| dt.naive_utc().format("%Y-%m-%d %H:%M:%S%.6f").to_string())
+}
+
+fn format_year_month_interval(data: &IntervalYearMonthData) -> KernelResult<String> {
+    let months = data.months();
+    let sign = if months < 0 { "-" } else { "" };
+    let abs = months.unsigned_abs();
+    let months_per_year = MONTHS_PER_YEAR as u32;
+    match data.ty() {
+        IntervalYearToMonthType::IntervalYear => {
+            if months % MONTHS_PER_YEAR != 0 {
+                return Err(KernelError::invalid_partition_values(format!(
+                    "interval year partition value {months} months is not divisible by {MONTHS_PER_YEAR}"
+                )));
+            }
+            Ok(format!("INTERVAL '{sign}{}' YEAR", abs / months_per_year))
+        }
+        IntervalYearToMonthType::IntervalMonth => Ok(format!("INTERVAL '{months}' MONTH")),
+        IntervalYearToMonthType::IntervalYearToMonth => Ok(format!(
+            "INTERVAL '{sign}{}-{}' YEAR TO MONTH",
+            abs / months_per_year,
+            abs % months_per_year
+        )),
+    }
+}
+
+fn format_day_time_interval(data: &IntervalDayTimeData) -> KernelResult<String> {
+    let micros = data.micros();
+    let unit = data.ty().unit_micros();
+    if micros % unit != 0 {
+        return Err(KernelError::invalid_partition_values(format!(
+            "{0} partition value {micros} microseconds is not divisible by {unit}",
+            data.ty()
+        )));
+    }
+    let sign = if micros < 0 { "-" } else { "" };
+    let abs = micros.unsigned_abs();
+    let fraction = format!("{:06}", abs % 1_000_000);
+    let fraction = fraction.trim_end_matches('0');
+    let separator = if fraction.is_empty() { "" } else { "." };
+    let total_secs = abs / 1_000_000;
+    let (secs, total_mins) = (total_secs % 60, total_secs / 60);
+    let (mins, total_hours) = (total_mins % 60, total_mins / 60);
+    let (hours, days) = (total_hours % 24, total_hours / 24);
+    use IntervalDayToSecondType::*;
+    let body = match data.ty() {
+        IntervalDay => format!("{days}"),
+        IntervalHour => format!("{total_hours}"),
+        IntervalMinute => format!("{total_mins}"),
+        IntervalSecond => format!("{total_secs}{separator}{fraction}"),
+        IntervalDayToHour => format!("{days} {hours:02}"),
+        IntervalDayToMinute => format!("{days} {hours:02}:{mins:02}"),
+        IntervalDayToSecond => {
+            format!("{days} {hours:02}:{mins:02}:{secs:02}{separator}{fraction}")
+        }
+        IntervalHourToMinute => format!("{total_hours}:{mins:02}"),
+        IntervalHourToSecond => format!("{total_hours}:{mins:02}:{secs:02}{separator}{fraction}"),
+        IntervalMinuteToSecond => format!("{total_mins}:{secs:02}{separator}{fraction}"),
+    };
+    let qualifier = data.ty().to_string();
+    let qualifier = qualifier
+        .trim_start_matches("interval ")
+        .to_ascii_uppercase();
+    Ok(format!("INTERVAL '{sign}{body}' {qualifier}"))
 }
 
 /// Formats a decimal value preserving scale (trailing zeros).
@@ -213,10 +282,12 @@ fn format_decimal(d: &DecimalData) -> String {
 ///
 /// Returns an error if the bytes are not valid UTF-8. For example, `[0x48, 0x49]`
 /// ("HI") succeeds, but `[0xDE, 0xAD]` fails because those bytes are not valid UTF-8.
-fn format_binary(bytes: &[u8]) -> DeltaResult<String> {
+fn format_binary(bytes: &[u8]) -> KernelResult<String> {
     std::str::from_utf8(bytes)
         .map(|s| s.to_string())
-        .map_err(|e| Error::generic(format!("binary partition value is not valid UTF-8: {e}")))
+        .map_err(|e| {
+            KernelError::generic(format!("binary partition value is not valid UTF-8: {e}"))
+        })
 }
 
 #[cfg(test)]
@@ -225,7 +296,9 @@ mod tests {
 
     use super::*;
     use crate::expressions::{ArrayData, MapData, Scalar, StructData};
-    use crate::schema::{ArrayType, DataType, MapType, PrimitiveType, StructField};
+    use crate::schema::{
+        ArrayType, DataType, IntervalYearToMonthType, MapType, PrimitiveType, schema_ref,
+    };
 
     // ============================================================================
     // Spark reference: null and empty values
@@ -257,10 +330,7 @@ mod tests {
     /// columns should be rejected by validation before reaching serialization.
     #[test]
     fn test_null_complex_type_returns_none() {
-        let val = Scalar::Null(DataType::Array(Box::new(ArrayType::new(
-            DataType::INTEGER,
-            false,
-        ))));
+        let val = Scalar::null(ArrayType::new(DataType::INTEGER, false));
         assert_eq!(serialize_partition_value(&val).unwrap(), None);
     }
 
@@ -522,10 +592,220 @@ mod tests {
         Scalar::decimal(1_230_000_000_000_000_000i128, 38, 18).unwrap(),
         PrimitiveType::decimal(38, 18).unwrap()
     )]
+    #[case::interval_ym(
+        Scalar::interval_year_month(30, IntervalYearToMonthType::IntervalYearToMonth).unwrap(),
+        PrimitiveType::interval_year_month(IntervalYearToMonthType::IntervalYearToMonth)
+    )]
+    #[case::interval_year(
+        Scalar::interval_year_month(24, IntervalYearToMonthType::IntervalYear).unwrap(),
+        PrimitiveType::interval_year_month(IntervalYearToMonthType::IntervalYear)
+    )]
+    #[case::interval_month(
+        Scalar::interval_year_month(30, IntervalYearToMonthType::IntervalMonth).unwrap(),
+        PrimitiveType::interval_year_month(IntervalYearToMonthType::IntervalMonth)
+    )]
+    #[case::interval_ym_neg(
+        Scalar::interval_year_month(-18, IntervalYearToMonthType::IntervalYearToMonth).unwrap(),
+        PrimitiveType::interval_year_month(IntervalYearToMonthType::IntervalYearToMonth)
+    )]
+    #[case::interval_ym_zero(
+        Scalar::interval_year_month(0, IntervalYearToMonthType::IntervalYearToMonth).unwrap(),
+        PrimitiveType::interval_year_month(IntervalYearToMonthType::IntervalYearToMonth)
+    )]
+    #[case::interval_ym_min(
+        Scalar::interval_year_month(i32::MIN, IntervalYearToMonthType::IntervalYearToMonth).unwrap(),
+        PrimitiveType::interval_year_month(IntervalYearToMonthType::IntervalYearToMonth)
+    )]
+    #[case::interval_ym_max(
+        Scalar::interval_year_month(i32::MAX, IntervalYearToMonthType::IntervalYearToMonth).unwrap(),
+        PrimitiveType::interval_year_month(IntervalYearToMonthType::IntervalYearToMonth)
+    )]
+    #[case::interval_dt(
+        Scalar::interval_day_time(131_445_000_000, IntervalDayToSecondType::IntervalDayToSecond).unwrap(),
+        PrimitiveType::interval_day_time(IntervalDayToSecondType::IntervalDayToSecond)
+    )]
+    #[case::interval_dt_neg(Scalar::interval_day_time(-5, IntervalDayToSecondType::IntervalDayToSecond).unwrap(), PrimitiveType::interval_day_time(IntervalDayToSecondType::IntervalDayToSecond))]
+    #[case::interval_dt_min(Scalar::interval_day_time(i64::MIN, IntervalDayToSecondType::IntervalDayToSecond).unwrap(), PrimitiveType::interval_day_time(IntervalDayToSecondType::IntervalDayToSecond))]
+    #[case::interval_dt_max(Scalar::interval_day_time(i64::MAX, IntervalDayToSecondType::IntervalDayToSecond).unwrap(), PrimitiveType::interval_day_time(IntervalDayToSecondType::IntervalDayToSecond))]
+    #[case::interval_day(Scalar::interval_day_time(86_400_000_000, IntervalDayToSecondType::IntervalDay).unwrap(), PrimitiveType::interval_day_time(IntervalDayToSecondType::IntervalDay))]
+    #[case::interval_hour(Scalar::interval_day_time(93_600_000_000, IntervalDayToSecondType::IntervalHour).unwrap(), PrimitiveType::interval_day_time(IntervalDayToSecondType::IntervalHour))]
+    #[case::interval_minute(Scalar::interval_day_time(93_780_000_000, IntervalDayToSecondType::IntervalMinute).unwrap(), PrimitiveType::interval_day_time(IntervalDayToSecondType::IntervalMinute))]
+    #[case::interval_second(Scalar::interval_day_time(93_784_500_000, IntervalDayToSecondType::IntervalSecond).unwrap(), PrimitiveType::interval_day_time(IntervalDayToSecondType::IntervalSecond))]
+    #[case::interval_day_hour(Scalar::interval_day_time(93_600_000_000, IntervalDayToSecondType::IntervalDayToHour).unwrap(), PrimitiveType::interval_day_time(IntervalDayToSecondType::IntervalDayToHour))]
+    #[case::interval_day_minute(Scalar::interval_day_time(93_780_000_000, IntervalDayToSecondType::IntervalDayToMinute).unwrap(), PrimitiveType::interval_day_time(IntervalDayToSecondType::IntervalDayToMinute))]
+    #[case::interval_hour_minute(Scalar::interval_day_time(93_780_000_000, IntervalDayToSecondType::IntervalHourToMinute).unwrap(), PrimitiveType::interval_day_time(IntervalDayToSecondType::IntervalHourToMinute))]
+    #[case::interval_hour_second(Scalar::interval_day_time(93_784_500_000, IntervalDayToSecondType::IntervalHourToSecond).unwrap(), PrimitiveType::interval_day_time(IntervalDayToSecondType::IntervalHourToSecond))]
+    #[case::interval_minute_second(Scalar::interval_day_time(93_784_500_000, IntervalDayToSecondType::IntervalMinuteToSecond).unwrap(), PrimitiveType::interval_day_time(IntervalDayToSecondType::IntervalMinuteToSecond))]
     fn test_roundtrip(#[case] input: Scalar, #[case] ptype: PrimitiveType) {
         let serialized = serialize_partition_value(&input).unwrap().unwrap();
         let parsed = ptype.parse_scalar(&serialized).unwrap();
         assert_eq!(parsed, input);
+    }
+
+    /// Interval partition values serialize to Spark ANSI interval literal strings. The
+    /// year-month spelling is verified against the DAT `intv_003` workload.
+    #[rstest]
+    #[case(
+        Scalar::interval_year_month(12, IntervalYearToMonthType::IntervalYearToMonth).unwrap(),
+        "INTERVAL '1-0' YEAR TO MONTH"
+    )]
+    #[case(
+        Scalar::interval_year_month(30, IntervalYearToMonthType::IntervalYearToMonth).unwrap(),
+        "INTERVAL '2-6' YEAR TO MONTH"
+    )]
+    #[case(
+        Scalar::interval_day_time(131_445_000_000, IntervalDayToSecondType::IntervalDayToSecond).unwrap(),
+        "INTERVAL '1 12:30:45' DAY TO SECOND"
+    )]
+    fn test_spark_ref_interval(#[case] input: Scalar, #[case] expected: &str) {
+        assert_eq!(
+            serialize_partition_value(&input).unwrap(),
+            Some(expected.to_string())
+        );
+    }
+
+    #[rstest]
+    #[case::year_zero(0, IntervalYearToMonthType::IntervalYear, "INTERVAL '0' YEAR")]
+    #[case::year_positive(24, IntervalYearToMonthType::IntervalYear, "INTERVAL '2' YEAR")]
+    #[case::year_negative(-24, IntervalYearToMonthType::IntervalYear, "INTERVAL '-2' YEAR")]
+    #[case::year_max_aligned(
+        2_147_483_640,
+        IntervalYearToMonthType::IntervalYear,
+        "INTERVAL '178956970' YEAR"
+    )]
+    #[case::year_min_aligned(
+        -2_147_483_640,
+        IntervalYearToMonthType::IntervalYear,
+        "INTERVAL '-178956970' YEAR"
+    )]
+    #[case::month_zero(0, IntervalYearToMonthType::IntervalMonth, "INTERVAL '0' MONTH")]
+    #[case::month_positive(30, IntervalYearToMonthType::IntervalMonth, "INTERVAL '30' MONTH")]
+    #[case::month_min(
+        i32::MIN,
+        IntervalYearToMonthType::IntervalMonth,
+        "INTERVAL '-2147483648' MONTH"
+    )]
+    #[case::month_max(
+        i32::MAX,
+        IntervalYearToMonthType::IntervalMonth,
+        "INTERVAL '2147483647' MONTH"
+    )]
+    #[case::full_zero(
+        0,
+        IntervalYearToMonthType::IntervalYearToMonth,
+        "INTERVAL '0-0' YEAR TO MONTH"
+    )]
+    #[case::full_positive(
+        30,
+        IntervalYearToMonthType::IntervalYearToMonth,
+        "INTERVAL '2-6' YEAR TO MONTH"
+    )]
+    #[case::full_negative_one(
+        -1,
+        IntervalYearToMonthType::IntervalYearToMonth,
+        "INTERVAL '-0-1' YEAR TO MONTH"
+    )]
+    #[case::full_min(
+        i32::MIN,
+        IntervalYearToMonthType::IntervalYearToMonth,
+        "INTERVAL '-178956970-8' YEAR TO MONTH"
+    )]
+    #[case::full_max(
+        i32::MAX,
+        IntervalYearToMonthType::IntervalYearToMonth,
+        "INTERVAL '178956970-7' YEAR TO MONTH"
+    )]
+    fn test_year_month_interval_formats_by_qualifier(
+        #[case] months: i32,
+        #[case] qualifier: IntervalYearToMonthType,
+        #[case] expected: &str,
+    ) {
+        let input = Scalar::interval_year_month(months, qualifier).unwrap();
+        assert_eq!(
+            serialize_partition_value(&input).unwrap().as_deref(),
+            Some(expected)
+        );
+    }
+
+    #[rstest]
+    #[case(0, IntervalDayToSecondType::IntervalDay, "INTERVAL '0' DAY")]
+    #[case(
+        86_400_000_000,
+        IntervalDayToSecondType::IntervalDay,
+        "INTERVAL '1' DAY"
+    )]
+    #[case(-86_400_000_000, IntervalDayToSecondType::IntervalDay, "INTERVAL '-1' DAY")]
+    #[case(
+        93_600_000_000,
+        IntervalDayToSecondType::IntervalHour,
+        "INTERVAL '26' HOUR"
+    )]
+    #[case(
+        93_780_000_000,
+        IntervalDayToSecondType::IntervalMinute,
+        "INTERVAL '1563' MINUTE"
+    )]
+    #[case(
+        93_784_500_000,
+        IntervalDayToSecondType::IntervalSecond,
+        "INTERVAL '93784.5' SECOND"
+    )]
+    #[case(
+        93_600_000_000,
+        IntervalDayToSecondType::IntervalDayToHour,
+        "INTERVAL '1 02' DAY TO HOUR"
+    )]
+    #[case(
+        93_780_000_000,
+        IntervalDayToSecondType::IntervalDayToMinute,
+        "INTERVAL '1 02:03' DAY TO MINUTE"
+    )]
+    #[case(
+        93_784_500_000,
+        IntervalDayToSecondType::IntervalDayToSecond,
+        "INTERVAL '1 02:03:04.5' DAY TO SECOND"
+    )]
+    #[case(
+        93_780_000_000,
+        IntervalDayToSecondType::IntervalHourToMinute,
+        "INTERVAL '26:03' HOUR TO MINUTE"
+    )]
+    #[case(
+        93_784_500_000,
+        IntervalDayToSecondType::IntervalHourToSecond,
+        "INTERVAL '26:03:04.5' HOUR TO SECOND"
+    )]
+    #[case(
+        93_784_500_000,
+        IntervalDayToSecondType::IntervalMinuteToSecond,
+        "INTERVAL '1563:04.5' MINUTE TO SECOND"
+    )]
+    #[case(
+        i64::MIN,
+        IntervalDayToSecondType::IntervalSecond,
+        "INTERVAL '-9223372036854.775808' SECOND"
+    )]
+    #[case(
+        i64::MAX,
+        IntervalDayToSecondType::IntervalSecond,
+        "INTERVAL '9223372036854.775807' SECOND"
+    )]
+    fn test_day_time_interval_formats_by_qualifier(
+        #[case] micros: i64,
+        #[case] qualifier: IntervalDayToSecondType,
+        #[case] expected: &str,
+    ) {
+        let input = Scalar::interval_day_time(micros, qualifier).unwrap();
+        assert_eq!(
+            serialize_partition_value(&input).unwrap().as_deref(),
+            Some(expected)
+        );
+        assert_eq!(
+            PrimitiveType::interval_day_time(qualifier)
+                .parse_scalar(expected)
+                .unwrap(),
+            input
+        );
     }
 
     /// Kernel formats the smallest subnormal double as "5.0E-324" while Delta-Spark
@@ -569,7 +849,7 @@ mod tests {
     #[test]
     fn test_non_null_struct_returns_error() {
         let data = StructData::try_new(
-            vec![StructField::new("x", DataType::INTEGER, true)],
+            schema_ref! { nullable "x": INTEGER },
             vec![Scalar::Integer(1)],
         )
         .unwrap();

@@ -14,13 +14,20 @@ use std::collections::HashMap;
 use std::num::NonZero;
 use std::time::Duration;
 
-use strum::EnumString;
+use strum::{Display, EnumString, IntoStaticStr};
 
 use crate::expressions::ColumnName;
 use crate::table_features::ColumnMappingMode;
-use crate::{Error, Version};
+use crate::{KernelError, Version};
 
+mod config;
 mod deserialize;
+pub(crate) use config::{
+    canonicalize_property_batch_for_create, canonicalize_property_batch_for_update,
+    is_delta_property_key, is_table_feature_signal_key, strip_table_feature_signal_prefix,
+    validate_log_and_deleted_file_retention, validate_property_values_for_create,
+    validate_property_values_for_update, validate_retention_for_property_adds,
+};
 pub use deserialize::ParseIntervalError;
 
 /// Prefix for delta table properties (e.g., `delta.enableChangeDataFeed`, `delta.appendOnly`).
@@ -44,6 +51,7 @@ pub(crate) const ENABLE_TYPE_WIDENING: &str = "delta.enableTypeWidening";
 pub(crate) const ENABLE_ICEBERG_COMPAT_V1: &str = "delta.enableIcebergCompatV1";
 pub(crate) const ENABLE_ICEBERG_COMPAT_V2: &str = "delta.enableIcebergCompatV2";
 pub(crate) const ENABLE_ICEBERG_COMPAT_V3: &str = "delta.enableIcebergCompatV3";
+pub(crate) const ENABLE_ICEBERG_NATIVE_V4: &str = "delta.enableIcebergNativeV4";
 pub(crate) const ISOLATION_LEVEL: &str = "delta.isolationLevel";
 pub(crate) const LOG_RETENTION_DURATION: &str = "delta.logRetentionDuration";
 pub(crate) const ENABLE_EXPIRED_LOG_CLEANUP: &str = "delta.enableExpiredLogCleanup";
@@ -60,11 +68,14 @@ pub(crate) const MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME: &str =
     "delta.rowTracking.materializedRowCommitVersionColumnName";
 pub(crate) const ROW_TRACKING_SUSPENDED: &str = "delta.rowTrackingSuspended";
 pub(crate) const PARQUET_FORMAT_VERSION: &str = "delta.parquet.format.version";
+pub(crate) const PARQUET_COMPRESSION_CODEC: &str = "delta.parquet.compression.codec";
 pub(crate) const ENABLE_IN_COMMIT_TIMESTAMPS: &str = "delta.enableInCommitTimestamps";
 pub(crate) const IN_COMMIT_TIMESTAMP_ENABLEMENT_VERSION: &str =
     "delta.inCommitTimestampEnablementVersion";
 pub(crate) const IN_COMMIT_TIMESTAMP_ENABLEMENT_TIMESTAMP: &str =
     "delta.inCommitTimestampEnablementTimestamp";
+pub(crate) const CHECK_CONSTRAINT_PREFIX: &str = "delta.constraints.";
+pub(crate) const FILE_TYPE_WRITE_LOCATION: &str = "delta.fileType.writeLocation";
 
 /// Delta table properties. These are parsed from the 'configuration' map in the most recent
 /// 'Metadata' action of a table.
@@ -154,6 +165,9 @@ pub struct TableProperties {
     /// ensures compatibility with Apache Iceberg V3 table format.
     pub enable_iceberg_compat_v3: Option<bool>,
 
+    /// When enabled, table content metadata is kept in the Adaptive Metadata Tree (AMT).
+    pub enable_iceberg_native_v4: Option<bool>,
+
     /// The degree to which a transaction must be isolated from modifications made by concurrent
     /// transactions.
     ///
@@ -179,8 +193,8 @@ pub struct TableProperties {
     /// volumes of Amazon S3 calls to better partition across S3 servers.
     pub randomize_file_prefixes: Option<bool>,
 
-    /// When delta.randomizeFilePrefixes is set to true, the number of characters that Delta
-    /// generates for random prefixes.
+    /// The number of characters to use for random file path prefixes. Used when
+    /// `delta.randomizeFilePrefixes` is true or when column mapping is enabled.
     pub random_prefix_length: Option<NonZero<u64>>,
 
     /// The shortest duration within which new snapshots will retain transaction identifiers (for
@@ -220,6 +234,12 @@ pub struct TableProperties {
     /// to `"1.0.0"` when absent. Connectors read this to configure their Parquet writers.
     pub parquet_format_version: Option<String>,
 
+    /// Compression codec to use when writing new Parquet data and checkpoint files. Connectors
+    /// SHOULD honor this property when configuring their Parquet writer. Use
+    /// [`TableProperties::compression_codec_or_default`] to apply the protocol-recommended
+    /// fallback ([`ParquetCompressionCodec::Zstd`]) when this field is `None`.
+    pub parquet_compression_codec: Option<ParquetCompressionCodec>,
+
     /// Whether to enable [In-Commit Timestamps]. The in-commit timestamps writer feature strongly
     /// associates a monotonically increasing timestamp with each commit by storing it in the
     /// commit's metadata.
@@ -233,6 +253,29 @@ pub struct TableProperties {
     /// The timestamp of the table at which in-commit timestamps were enabled. This must be the
     /// same as the inCommitTimestamp of the commit when this feature was enabled.
     pub in_commit_timestamp_enablement_timestamp: Option<i64>,
+
+    /// Where writers write the files of new `file` references: a table-root-relative path under
+    /// `_files`, or an absolute URI outside the table root. When absent, the write location is
+    /// `_files`. An internal property that users cannot set, change or remove; only the system
+    /// that allocates the write location, such as a catalog, sets it. Kernel never consults it to
+    /// resolve a `uri`. Use [`BoundWriteContext::new_referenced_file_path`] to get a location
+    /// under it, which also validates the value.
+    ///
+    /// [`BoundWriteContext::new_referenced_file_path`]:
+    ///     crate::transaction::BoundWriteContext::new_referenced_file_path
+    pub file_type_write_location: Option<String>,
+
+    /// The table's [CHECK constraints], one per `delta.constraints.<name>` property, sorted by
+    /// name and then SQL.
+    ///
+    /// Kernel follows the protocol's key format strictly and recognizes only the lowercase
+    /// `delta.constraints.` prefix. Delta Spark is more lenient: it also treats keys whose prefix
+    /// differs only in case, such as `DELTA.CONSTRAINTS.<name>`, as constraints and enforces them.
+    /// Kernel doesn't support such keys and leaves them in
+    /// [`unknown_properties`](Self::unknown_properties).
+    ///
+    /// [CHECK constraints]: https://github.com/delta-io/delta/blob/master/PROTOCOL.md#check-constraints
+    pub check_constraints: Vec<CheckConstraint>,
 
     /// any unrecognized properties are passed through and ignored by the parser
     pub unknown_properties: HashMap<String, String>,
@@ -249,6 +292,33 @@ impl TableProperties {
     /// Default: `false` per the Delta protocol.
     pub fn should_write_stats_as_struct(&self) -> bool {
         self.checkpoint_write_stats_as_struct.unwrap_or(false)
+    }
+
+    /// Returns whether to emit a random alphanumeric prefix in file paths regardless of column
+    /// mapping mode. Default: `false`.
+    pub fn should_randomize_file_prefixes(&self) -> bool {
+        self.randomize_file_prefixes.unwrap_or(false)
+    }
+
+    /// Returns the number of characters to use for random file path prefixes.
+    /// Default: `2`.
+    pub fn random_prefix_length(&self) -> NonZero<usize> {
+        const DEFAULT: NonZero<usize> = NonZero::<usize>::new(2).unwrap();
+        self.random_prefix_length
+            .and_then(|n| usize::try_from(n.get()).ok())
+            .and_then(NonZero::new)
+            .unwrap_or(DEFAULT)
+    }
+
+    /// Returns the Parquet compression codec for new data and checkpoint files, applying the
+    /// Delta protocol's recommended fallback ([`ParquetCompressionCodec::Zstd`]) when the
+    /// table property is absent.
+    ///
+    /// Use the returned value's `Display` impl (`codec.to_string()`) or `Into<&'static str>`
+    /// (`codec.into()`) to get the canonical Delta-protocol string for a Parquet writer.
+    pub fn compression_codec_or_default(&self) -> ParquetCompressionCodec {
+        self.parquet_compression_codec
+            .unwrap_or(ParquetCompressionCodec::Zstd)
     }
 }
 
@@ -269,17 +339,19 @@ impl Default for DataSkippingNumIndexedCols {
 }
 
 impl TryFrom<&str> for DataSkippingNumIndexedCols {
-    type Error = Error;
+    type Error = KernelError;
 
     fn try_from(value: &str) -> Result<Self, Self::Error> {
         let num: i64 = value.parse().map_err(|_| {
-            Error::generic("couldn't parse DataSkippingNumIndexedCols to an integer")
+            KernelError::generic("couldn't parse DataSkippingNumIndexedCols to an integer")
         })?;
         match num {
             -1 => Ok(DataSkippingNumIndexedCols::AllColumns),
             x => Ok(DataSkippingNumIndexedCols::NumColumns(
                 x.try_into().map_err(|_| {
-                    Error::generic("couldn't parse DataSkippingNumIndexedCols to positive integer")
+                    KernelError::generic(
+                        "couldn't parse DataSkippingNumIndexedCols to positive integer",
+                    )
                 })?,
             )),
         }
@@ -287,8 +359,10 @@ impl TryFrom<&str> for DataSkippingNumIndexedCols {
 }
 
 /// The isolation level applied during transaction
+///
+/// Parsing ignores ASCII letter case.
 #[derive(Debug, EnumString, Default, Copy, Clone, PartialEq, Eq)]
-#[strum(serialize_all = "camelCase")]
+#[strum(serialize_all = "camelCase", ascii_case_insensitive)]
 pub enum IsolationLevel {
     /// The strongest isolation level. It ensures that committed write operations
     /// and all reads are Serializable. Operations are allowed as long as there
@@ -300,8 +374,7 @@ pub enum IsolationLevel {
 
     /// A weaker isolation level than Serializable. It ensures only that the write
     /// operations (that is, not reads) are serializable. However, this is still stronger
-    /// than Snapshot isolation. WriteSerializable is the default isolation level because
-    /// it provides great balance of data consistency and availability for most common operations.
+    /// than Snapshot isolation.
     WriteSerializable,
 
     /// SnapshotIsolation is a guarantee that all reads made in a transaction will see a consistent
@@ -322,9 +395,68 @@ pub enum CheckpointPolicy {
     V2,
 }
 
+/// Compression codec for newly written Parquet data files, controlled by the
+/// `delta.parquet.compression.codec` table property.
+///
+/// Per the Delta protocol, parsing is case-insensitive, and `none` is accepted as an alias for
+/// `uncompressed`. When the property is absent, writers SHOULD default to [`Self::Zstd`].
+///
+/// See [Table Properties] in the Delta protocol.
+///
+/// [Table Properties]: https://github.com/delta-io/delta/blob/master/PROTOCOL.md#table-properties
+#[derive(Debug, Display, EnumString, IntoStaticStr, Copy, Clone, PartialEq, Eq)]
+#[strum(serialize_all = "snake_case", ascii_case_insensitive)]
+pub enum ParquetCompressionCodec {
+    /// `zstd`. Recommended fallback per the Delta protocol when the property is absent.
+    Zstd,
+    /// `uncompressed` (alias: `none`). No compression.
+    #[strum(serialize = "uncompressed", serialize = "none")]
+    Uncompressed,
+    /// `snappy`.
+    Snappy,
+    /// `gzip`.
+    Gzip,
+    /// `lz4`. Deprecated by the Delta protocol (Hadoop framing); prefer [`Self::Lz4Raw`].
+    Lz4,
+    /// `lz4_raw`. LZ4 block format.
+    Lz4Raw,
+}
+
+/// One CHECK constraint: its name and the raw SQL stored under `delta.constraints.<name>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckConstraint {
+    name: String,
+    raw_sql: String,
+}
+
+impl CheckConstraint {
+    /// The constraint's name: the `<name>` suffix of its `delta.constraints.<name>` config key.
+    /// Empty for a constraint stored under the bare `delta.constraints.` key.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// The constraint's boolean SQL expression, verbatim from the table configuration.
+    pub fn raw_sql(&self) -> &str {
+        &self.raw_sql
+    }
+}
+
+/// Returns the CHECK constraint name for a `delta.constraints.<name>` configuration key, or `None`
+/// for any other key.
+///
+/// The prefix must be lowercase, as in the Delta protocol's key format, and the name keeps its
+/// original case. The bare prefix yields an empty name, because other Delta writers enforce such a
+/// key as a constraint.
+pub(crate) fn strip_check_constraint_prefix(key: &str) -> Option<&str> {
+    key.strip_prefix(CHECK_CONSTRAINT_PREFIX)
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+
+    use rstest::rstest;
 
     use super::*;
     use crate::expressions::column_name;
@@ -364,6 +496,7 @@ mod tests {
         assert_eq!(ENABLE_ICEBERG_COMPAT_V1, "delta.enableIcebergCompatV1");
         assert_eq!(ENABLE_ICEBERG_COMPAT_V2, "delta.enableIcebergCompatV2");
         assert_eq!(ENABLE_ICEBERG_COMPAT_V3, "delta.enableIcebergCompatV3");
+        assert_eq!(ENABLE_ICEBERG_NATIVE_V4, "delta.enableIcebergNativeV4");
         assert_eq!(ISOLATION_LEVEL, "delta.isolationLevel");
         assert_eq!(LOG_RETENTION_DURATION, "delta.logRetentionDuration");
         assert_eq!(ENABLE_EXPIRED_LOG_CLEANUP, "delta.enableExpiredLogCleanup");
@@ -390,6 +523,7 @@ mod tests {
         );
         assert_eq!(ROW_TRACKING_SUSPENDED, "delta.rowTrackingSuspended");
         assert_eq!(PARQUET_FORMAT_VERSION, "delta.parquet.format.version");
+        assert_eq!(PARQUET_COMPRESSION_CODEC, "delta.parquet.compression.codec");
         assert_eq!(
             ENABLE_IN_COMMIT_TIMESTAMPS,
             "delta.enableInCommitTimestamps"
@@ -402,6 +536,7 @@ mod tests {
             IN_COMMIT_TIMESTAMP_ENABLEMENT_TIMESTAMP,
             "delta.inCommitTimestampEnablementTimestamp"
         );
+        assert_eq!(FILE_TYPE_WRITE_LOCATION, "delta.fileType.writeLocation");
     }
 
     #[test]
@@ -480,9 +615,11 @@ mod tests {
                 parsed.column_mapping_max_column_id, None,
                 "input: {invalid}"
             );
-            assert!(parsed
-                .unknown_properties
-                .contains_key(COLUMN_MAPPING_MAX_COLUMN_ID));
+            assert!(
+                parsed
+                    .unknown_properties
+                    .contains_key(COLUMN_MAPPING_MAX_COLUMN_ID)
+            );
         }
     }
 
@@ -533,6 +670,7 @@ mod tests {
             (ENABLE_ICEBERG_COMPAT_V1, "true"),
             (ENABLE_ICEBERG_COMPAT_V2, "true"),
             (ENABLE_ICEBERG_COMPAT_V3, "true"),
+            (ENABLE_ICEBERG_NATIVE_V4, "true"),
             (ISOLATION_LEVEL, "snapshotIsolation"),
             (LOG_RETENTION_DURATION, "interval 2 seconds"),
             (ENABLE_EXPIRED_LOG_CLEANUP, "true"),
@@ -553,6 +691,8 @@ mod tests {
             (IN_COMMIT_TIMESTAMP_ENABLEMENT_VERSION, "15"),
             (IN_COMMIT_TIMESTAMP_ENABLEMENT_TIMESTAMP, "1612345678"),
             (PARQUET_FORMAT_VERSION, "2.12.0"),
+            (PARQUET_COMPRESSION_CODEC, "zstd"),
+            (FILE_TYPE_WRITE_LOCATION, "_files/p1"),
         ];
         let actual = TableProperties::from(properties.into_iter());
         let expected = TableProperties {
@@ -573,6 +713,7 @@ mod tests {
             enable_iceberg_compat_v1: Some(true),
             enable_iceberg_compat_v2: Some(true),
             enable_iceberg_compat_v3: Some(true),
+            enable_iceberg_native_v4: Some(true),
             isolation_level: Some(IsolationLevel::SnapshotIsolation),
             log_retention_duration: Some(Duration::new(2, 0)),
             enable_expired_log_cleanup: Some(true),
@@ -591,9 +732,68 @@ mod tests {
             enable_in_commit_timestamps: Some(true),
             in_commit_timestamp_enablement_version: Some(15),
             parquet_format_version: Some("2.12.0".to_string()),
+            parquet_compression_codec: Some(ParquetCompressionCodec::Zstd),
             in_commit_timestamp_enablement_timestamp: Some(1_612_345_678),
+            file_type_write_location: Some("_files/p1".to_string()),
+            check_constraints: vec![],
             unknown_properties: HashMap::new(),
         };
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn check_constraint_keys_parse_into_check_constraints_sorted_by_name() {
+        let config = [
+            ("delta.constraints.positive", "amount > 1"),
+            // A case variant of the name above and the bare prefix, which other Delta writers can
+            // store and enforce.
+            ("delta.constraints.POSITIVE", "amount > 0"),
+            ("delta.constraints.", "1 > 0"),
+            // Not CHECK constraints, so they stay in `unknown_properties`.
+            ("custom.key", "value"),
+            ("DELTA.CONSTRAINTS.positive", "amount > 2"),
+        ];
+
+        let props = TableProperties::from(config);
+
+        let constraints: Vec<_> = props
+            .check_constraints
+            .iter()
+            .map(|constraint| (constraint.name(), constraint.raw_sql()))
+            .collect();
+        let expected_constraints = [
+            ("", "1 > 0"),
+            ("POSITIVE", "amount > 0"),
+            ("positive", "amount > 1"),
+        ];
+        assert_eq!(constraints, expected_constraints);
+        let expected_unknown = HashMap::from([
+            ("custom.key".to_string(), "value".to_string()),
+            (
+                "DELTA.CONSTRAINTS.positive".to_string(),
+                "amount > 2".to_string(),
+            ),
+        ]);
+        assert_eq!(props.unknown_properties, expected_unknown);
+    }
+
+    #[rstest]
+    // Names a user would expect.
+    #[case::lowercase_prefix("delta.constraints.c1", Some("c1"))]
+    #[case::name_case_preserved("delta.constraints.MyCheck", Some("MyCheck"))]
+    // Unusual names, accepted only because other Delta writers can store and enforce them.
+    #[case::whitespace_name("delta.constraints. ", Some(" "))]
+    #[case::whitespace_only_name("delta.constraints.   ", Some("   "))]
+    #[case::bare_prefix_empty_name("delta.constraints.", Some(""))]
+    // Keys that are not CHECK constraints. The prefix must be lowercase.
+    #[case::uppercase_prefix("DELTA.CONSTRAINTS.c1", None)]
+    #[case::mixed_case_prefix("Delta.Constraints.c1", None)]
+    #[case::uppercase_bare_prefix("DELTA.CONSTRAINTS.", None)]
+    #[case::unrecognized_long_key("delta.someOtherKey", None)]
+    #[case::prefix_without_trailing_dot("delta.constraintsX", None)]
+    #[case::too_short_for_prefix("delta.con", None)]
+    fn check_constraint_prefix_matching(#[case] key: &str, #[case] expected_name: Option<&str>) {
+        let name = strip_check_constraint_prefix(key);
+        assert_eq!(name, expected_name);
     }
 }

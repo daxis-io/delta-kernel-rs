@@ -1,25 +1,16 @@
 pub(crate) use crate::actions::visitors::SetTransactionMap;
 use crate::actions::visitors::SetTransactionVisitor;
-use crate::actions::{get_log_txn_schema, SetTransaction};
+use crate::actions::{LOG_TXN_SCHEMA, SetTransaction};
 use crate::log_replay::ActionsBatch;
 use crate::log_segment::LogSegment;
-use crate::{DeltaResult, Engine, RowVisitor as _};
+use crate::{Engine, KernelResult, KernelResultIterator, RowVisitor as _, Snapshot, Version};
 
-/// Returns `true` if a set transaction is expired according to the given expiration and
-/// last-updated timestamps. A transaction is expired when both values are present and
-/// `last_updated <= expiration_timestamp`. Transactions without `last_updated` never
-/// expire. A `None` expiration timestamp (no retention duration configured) means
-/// nothing expires.
-pub(crate) fn is_set_txn_expired(
-    expiration_timestamp: Option<i64>,
-    last_updated: Option<i64>,
-) -> bool {
-    matches!(
-        (expiration_timestamp, last_updated),
-        (Some(exp_ts), Some(lu)) if lu <= exp_ts
-    )
-}
-
+/// Resolves the latest `txn` action per application id via log replay, where the newest action in
+/// log order wins.
+///
+/// Every method returns the resolved `txn` as-is. Applying retention is the caller's
+/// responsibility: use [`SetTransaction::non_expired_version`] on the resolved result. Filtering
+/// during replay instead would drop an expired newest `txn` and resolve to an older one.
 pub(crate) struct SetTransactionScanner {}
 
 impl SetTransactionScanner {
@@ -28,48 +19,61 @@ impl SetTransactionScanner {
     /// Note that each call to this function repeats log replay. Thus, if callers are interested
     /// in multiple app ids, use `get_all` (once) instead and probe the map returned.
     pub(crate) fn get_one(
-        log_segment: &LogSegment,
+        snapshot: &Snapshot,
         application_id: &str,
         engine: &dyn Engine,
-        expiration_timestamp: Option<i64>,
-    ) -> DeltaResult<Option<SetTransaction>> {
-        let mut transactions = scan_application_transactions(
-            log_segment,
-            Some(application_id),
-            engine,
-            expiration_timestamp,
-        )?;
+    ) -> KernelResult<Option<SetTransaction>> {
+        let actions = replay_for_app_ids(snapshot, engine)?;
+        let mut transactions = scan_application_transactions(actions, Some(application_id))?;
         Ok(transactions.remove(application_id))
     }
 
-    /// Scan the Delta Log to obtain the all of the latest `txn` actions.
-    ///
-    /// This performs log replay and populates the `SetTransactionMap` with the latest `txn` action
-    /// found for each app_id.
+    /// Scan the Delta Log for the latest `txn` action of every application id.
     #[allow(unused)]
     pub(crate) fn get_all(
-        log_segment: &LogSegment,
+        snapshot: &Snapshot,
         engine: &dyn Engine,
-        expiration_timestamp: Option<i64>,
-    ) -> DeltaResult<SetTransactionMap> {
-        scan_application_transactions(log_segment, None, engine, expiration_timestamp)
+    ) -> KernelResult<SetTransactionMap> {
+        let actions = replay_for_app_ids(snapshot, engine)?;
+        scan_application_transactions(actions, None)
+    }
+
+    /// Fetch the latest `txn` action for `application_id`, rooted in an authoritative (`Complete`)
+    /// but stale CRC's `base_active` map at `base_version`, scanning ONLY the commits in
+    /// `(base_version, log_segment.end_version]`.
+    ///
+    /// The checkpoint and every commit at/below `base_version` are skipped via
+    /// [`LogSegment::segment_after_version`]. When the tail holds a `txn` for `application_id`, its
+    /// newest wins; otherwise the result is that id's entry in `base_active`, the value the CRC
+    /// recorded at `base_version`.
+    pub(crate) fn get_one_rooted_in_crc(
+        log_segment: &LogSegment,
+        application_id: &str,
+        base_active: &SetTransactionMap,
+        base_version: Version,
+        engine: &dyn Engine,
+    ) -> KernelResult<Option<SetTransaction>> {
+        let actions = log_segment
+            .segment_after_version(base_version)?
+            .read_actions(engine, LOG_TXN_SCHEMA.clone())?;
+        let mut tail = scan_application_transactions(actions, Some(application_id))?;
+        Ok(tail
+            .remove(application_id)
+            .or_else(|| base_active.get(application_id).cloned()))
     }
 }
 
-/// Scan the entire log for all application ids but terminate early if a specific application id
-/// is provided
+/// Folds `actions`, a newest-first read with [`LOG_TXN_SCHEMA`], into the latest `txn` per
+/// application id, stopping early once `application_id` (if given) is found.
 // TODO: we could have this track _multiple_ application ids instead of only up to one.
 fn scan_application_transactions(
-    log_segment: &LogSegment,
+    actions: impl Iterator<Item = KernelResult<ActionsBatch>>,
     application_id: Option<&str>,
-    engine: &dyn Engine,
-    expiration_timestamp: Option<i64>,
-) -> DeltaResult<SetTransactionMap> {
-    let mut visitor =
-        SetTransactionVisitor::new(application_id.map(|s| s.to_owned()), expiration_timestamp);
+) -> KernelResult<SetTransactionMap> {
+    let mut visitor = SetTransactionVisitor::new(application_id.map(|s| s.to_owned()));
     // If a specific id is requested then we can terminate log replay early as soon as it was
     // found. If all ids are requested then we are forced to replay the entire log.
-    for maybe_data in replay_for_app_ids(log_segment, engine)? {
+    for maybe_data in actions {
         let txns = maybe_data?.actions;
         visitor.visit_rows_of(txns.as_ref())?;
         // if a specific id is requested and a transaction was found, then return
@@ -81,13 +85,12 @@ fn scan_application_transactions(
     Ok(visitor.set_transactions)
 }
 
-// Factored out to facilitate testing
+// The full-log `txn` read that `get_one` and `get_all` fold; factored out to facilitate testing.
 fn replay_for_app_ids(
-    log_segment: &LogSegment,
+    snapshot: &Snapshot,
     engine: &dyn Engine,
-) -> DeltaResult<impl Iterator<Item = DeltaResult<ActionsBatch>> + Send> {
-    let txn_schema = get_log_txn_schema();
-    log_segment.read_actions(engine, txn_schema.clone())
+) -> KernelResult<impl KernelResultIterator<ActionsBatch> + use<>> {
+    snapshot.read_log_actions(engine, LOG_TXN_SCHEMA.clone())
 }
 
 #[cfg(test)]
@@ -99,8 +102,7 @@ mod tests {
     use super::*;
     use crate::arrow::array::StringArray;
     use crate::engine::sync::SyncEngine;
-    use crate::utils::test_utils::parse_json_batch;
-    use crate::Snapshot;
+    use crate::unit_test_utils::parse_json_batch;
 
     fn get_latest_transactions(
         path: &str,
@@ -111,11 +113,10 @@ mod tests {
         let engine = SyncEngine::new();
 
         let snapshot = Snapshot::builder_for(url).build(&engine).unwrap();
-        let log_segment = snapshot.log_segment();
 
         (
-            SetTransactionScanner::get_all(log_segment, &engine, None).unwrap(),
-            SetTransactionScanner::get_one(log_segment, app_id, &engine, None).unwrap(),
+            SetTransactionScanner::get_all(&snapshot, &engine).unwrap(),
+            SetTransactionScanner::get_one(&snapshot, app_id, &engine).unwrap(),
         )
     }
 
@@ -161,10 +162,9 @@ mod tests {
         let engine = SyncEngine::new();
 
         let snapshot = Snapshot::builder_for(url).build(&engine).unwrap();
-        let log_segment = snapshot.log_segment();
 
         // The checkpoint has five parts, each containing one action. There are two app ids.
-        let data: Vec<_> = replay_for_app_ids(log_segment, &engine)
+        let data: Vec<_> = replay_for_app_ids(&snapshot, &engine)
             .unwrap()
             .try_collect()
             .unwrap();
@@ -172,42 +172,32 @@ mod tests {
     }
 
     #[test]
-    fn test_txn_retention_filtering() {
+    fn test_get_all_returns_every_txn_unfiltered() {
         let path = std::fs::canonicalize(PathBuf::from("./tests/data/app-txn-with-last-updated/"));
         let url = url::Url::from_directory_path(path.unwrap()).unwrap();
         let engine = SyncEngine::new();
 
         let snapshot = Snapshot::builder_for(url).build(&engine).unwrap();
-        let log_segment = snapshot.log_segment();
 
-        // Test with no retention (should get all transactions)
-        let all_txns = SetTransactionScanner::get_all(log_segment, &engine, None).unwrap();
+        // The scanner returns every app_id regardless of `lastUpdated`; callers apply retention.
+        let all_txns = SetTransactionScanner::get_all(&snapshot, &engine).unwrap();
         assert_eq!(all_txns.len(), 4);
-
-        // Test with retention that filters out old transactions
-        let expiration_timestamp = Some(100); // Very old timestamp
-        let filtered_txns =
-            SetTransactionScanner::get_all(log_segment, &engine, expiration_timestamp).unwrap();
-
-        // Exact count depends on test data
-        assert!(filtered_txns.len() <= all_txns.len());
     }
 
     #[test]
-    fn test_visitor_retention_with_null_last_updated() {
+    fn test_visitor_keeps_newest_by_log_order_regardless_of_last_updated() {
+        // Batches are visited in reverse log order, so the first row wins per app_id.
         let json_strings: StringArray = vec![
-            r#"{"txn":{"appId":"app_with_time","version":1,"lastUpdated":100}}"#,
-            r#"{"txn":{"appId":"app_without_time","version":2}}"#,
+            r#"{"txn":{"appId":"app","version":2,"lastUpdated":100}}"#,
+            r#"{"txn":{"appId":"app","version":1,"lastUpdated":999}}"#,
         ]
         .into();
         let batch = parse_json_batch(json_strings);
 
-        let mut visitor = SetTransactionVisitor::new(None, Some(1000));
+        let mut visitor = SetTransactionVisitor::new(None);
         visitor.visit_rows_of(batch.as_ref()).unwrap();
 
-        // app_with_last_updated should be filtered out (100 < 1000)
-        // app_without_last_updated should be kept
         assert_eq!(visitor.set_transactions.len(), 1);
-        assert!(visitor.set_transactions.contains_key("app_without_time"));
+        assert_eq!(visitor.set_transactions.get("app").unwrap().version, 2);
     }
 }

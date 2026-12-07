@@ -11,6 +11,19 @@
 #include "kernel_schema_visitor.h"
 #include "kernel_utils.h"
 
+static void frame_callback(FrameEvent event)
+{
+  switch (event.tag) {
+    case FrameEventOPEN:
+      (void)event.open.span_id;
+      (void)event.open.name;
+      break;
+    case FrameEventCLOSE:
+      (void)event.close.span_id;
+      break;
+  }
+}
+
 // Print the content of a selection vector if `VERBOSE` is defined in read_table.h
 void print_selection_vector(const char* indent, const KernelBoolSlice* selection_vec)
 {
@@ -63,8 +76,8 @@ void scan_row_callback(
   const Expression* transform,
   const CStringMap* partition_values)
 {
-  (void)mod_time; // not using this at the moment
 #ifndef PRINT_ARROW_DATA
+  (void)mod_time; // only used when PRINT_ARROW_DATA is defined
   (void)transform; // only used when PRINT_ARROW_DATA is defined
 #endif
   struct EngineContext* context = engine_context;
@@ -98,7 +111,7 @@ void scan_row_callback(
   context->partition_values = partition_values;
   print_partition_info(context, partition_values);
 #ifdef PRINT_ARROW_DATA
-  c_read_parquet_file(context, path, selection_vector, transform);
+  c_read_parquet_file(context, path, size, mod_time, selection_vector, transform);
 #endif
   free_bool_slice(selection_vector);
   context->partition_values = NULL;
@@ -269,6 +282,124 @@ void free_partition_list(PartitionList* list) {
   free(list);
 }
 
+// Visitor for `visit_file_size_histogram`. The three slices are equal-length and valid only for
+// the duration of this call, so we read (never retain) them here. The boundary is the inclusive
+// lower bound of each bin.
+void print_file_size_histogram(
+  void* engine_context,
+  KernelI64Slice sorted_bin_boundaries,
+  KernelI64Slice file_counts,
+  KernelI64Slice total_bytes)
+{
+  (void)engine_context;
+  int64_t total_files = 0;
+  int64_t total_size = 0;
+  for (uintptr_t i = 0; i < file_counts.len; i++) {
+    total_files += file_counts.ptr[i];
+    total_size += total_bytes.ptr[i];
+  }
+  print_diag("  histogram: %" PRIuPTR " bins, %" PRId64 " files, %" PRId64 " bytes total\n",
+             sorted_bin_boundaries.len, total_files, total_size);
+  for (uintptr_t i = 0; i < sorted_bin_boundaries.len; i++) {
+    if (file_counts.ptr[i] == 0) {
+      continue; // skip empty bins to keep the output readable
+    }
+    print_diag("    bin [>= %" PRId64 " bytes]: %" PRId64 " files, %" PRId64 " bytes\n",
+               sorted_bin_boundaries.ptr[i], file_counts.ptr[i], total_bytes.ptr[i]);
+  }
+}
+
+// Exercise the CRC-derived file statistics: the scalar stats (num_files / table_size_bytes) and
+// the optional variable-length file-size histogram. Both read the snapshot's CRC without I/O and
+// report nothing when the snapshot has no complete CRC file stats. Output is diagnostic-only (see
+// print_diag / VERBOSE) so it does not perturb the example's golden test output; the FFI calls run
+// regardless, exercising the C-side path end to end.
+void print_snapshot_file_stats(SharedSnapshot* snapshot)
+{
+  print_diag("\nSnapshot file statistics (from CRC):\n");
+  OptionalValueFfiFileStats stats = snapshot_file_stats(snapshot);
+  if (stats.tag == SomeFfiFileStats) {
+    print_diag("  num_files: %" PRId64 ", table_size_bytes: %" PRId64 "\n",
+               stats.some.num_files, stats.some.table_size_bytes);
+  } else {
+    print_diag("  no scalar file stats\n");
+  }
+
+  // The visitor prints the histogram detail; kernel invokes it only when a histogram is present.
+  OptionalValueusize num_bins = visit_file_size_histogram(snapshot, NULL, print_file_size_histogram);
+  if (num_bins.tag != Someusize) {
+    print_diag("  no file size histogram\n");
+  }
+}
+
+static void print_optional_string(const char* label, OptionalValueKernelStringSlice value) {
+  if (value.tag == SomeKernelStringSlice) {
+    printf("%s: %.*s\n", label, (int)value.some.len, value.some.ptr);
+  } else {
+    printf("%s: None\n", label);
+  }
+}
+
+static int compare_map_keys(const void* a, const void* b) {
+  const KernelStringSlice* left = &(*(const FfiStringMapEntry* const*)a)->key;
+  const KernelStringSlice* right = &(*(const FfiStringMapEntry* const*)b)->key;
+  uintptr_t len = left->len < right->len ? left->len : right->len;
+  int cmp = len == 0 ? 0 : memcmp(left->ptr, right->ptr, len);
+  if (cmp != 0) {
+    return cmp;
+  }
+  return (left->len > right->len) - (left->len < right->len);
+}
+
+static void print_string_map(const char* label, FfiStringMap map) {
+  printf("%s:\n", label);
+  if (map.len == 0) {
+    return;
+  }
+  const FfiStringMapEntry** sorted = malloc(sizeof(*sorted) * map.len);
+  if (sorted == NULL) {
+    fprintf(stderr, "Failed to allocate %s sort buffer\n", label);
+    exit(-1);
+  }
+  for (uintptr_t i = 0; i < map.len; i++) {
+    sorted[i] = &map.ptr[i];
+  }
+  // Map order isn't guaranteed, so sort by key to keep the golden test output deterministic.
+  qsort(sorted, map.len, sizeof(*sorted), compare_map_keys);
+  for (uintptr_t i = 0; i < map.len; i++) {
+    const FfiStringMapEntry* entry = sorted[i];
+    printf("  %.*s: %.*s\n",
+           (int)entry->key.len,
+           entry->key.ptr,
+           (int)entry->value.len,
+           entry->value.ptr);
+  }
+  free(sorted);
+}
+
+static void print_snapshot_metadata(NullableCvoid context, const FfiMetadata* metadata) {
+  bool* visited = context;
+  *visited = true;
+  printf("id: %.*s\n", (int)metadata->id.len, metadata->id.ptr);
+  print_optional_string("name", metadata->name);
+  print_optional_string("description", metadata->description);
+  printf(
+    "format_provider: %.*s\n", (int)metadata->format_provider.len, metadata->format_provider.ptr);
+  print_string_map("format_options", metadata->format_options);
+  printf("schema_string: %.*s\n", (int)metadata->schema_string.len, metadata->schema_string.ptr);
+  printf("partition_columns:\n");
+  for (uintptr_t i = 0; i < metadata->partition_columns.len; i++) {
+    const KernelStringSlice* column = &metadata->partition_columns.ptr[i];
+    printf("  %.*s\n", (int)column->len, column->ptr);
+  }
+  if (metadata->created_time.tag == Somei64) {
+    printf("created_time: %" PRId64 "\n", metadata->created_time.some);
+  } else {
+    printf("created_time: None\n");
+  }
+  print_string_map("configuration", metadata->configuration);
+}
+
 static const char *LEVEL_STRING[] = {
   "ERROR", "WARN", "INFO", "DEBUG", "TRACE"
 };
@@ -320,8 +451,10 @@ int main(int argc, char* argv[])
 {
   char* requested_cols = NULL;
   bool use_arrow_metadata = false;
+  bool print_scan_schema = false;
+  bool print_metadata_only = false;
   int c;
-  while ((c = getopt (argc, argv, "ac:")) != -1) {
+  while ((c = getopt (argc, argv, "ac:ms")) != -1) {
     switch (c) {
     case 'a':
       // Use the Arrow batch-mode scan metadata path (scan_metadata_next_arrow) instead of
@@ -333,6 +466,15 @@ int main(int argc, char* argv[])
       break;
     case 'c':
       requested_cols = optarg;
+      break;
+    case 'm':
+      // Print the snapshot metadata visited by snapshot_visit_metadata, then exit without scanning.
+      print_metadata_only = true;
+      break;
+    case 's':
+      // Print the scan's logical schema (scan_logical_schema) as "Scan schema". Useful to check
+      // that a schema requested with -c was honored.
+      print_scan_schema = true;
       break;
     case '?':
       if (optopt == 'c') {
@@ -353,7 +495,13 @@ int main(int argc, char* argv[])
   }
 
   if (optind != (argc - 1)) {
-    printf("Usage: %s [-a] [-c top_level_column1,top_level_column2] table/path\n", argv[0]);
+    printf("Usage: %s [-a] [-c top_level_column1,top_level_column2] [-s] [-m] table/path\n",
+           argv[0]);
+    return -1;
+  }
+
+  if (print_metadata_only && (use_arrow_metadata || requested_cols != NULL || print_scan_schema)) {
+    fprintf(stderr, "-m cannot be combined with -a, -c, or -s\n");
     return -1;
   }
 
@@ -365,21 +513,27 @@ int main(int argc, char* argv[])
 #endif
 
   char* table_path = argv[optind];
-  printf("Reading table at %s\n", table_path);
+  if (!print_metadata_only) {
+    printf("Reading table at %s\n", table_path);
+  }
 
 #ifdef VERBOSE
   enable_event_tracing(tracing_callback, TRACE);
   // we could also do something like this if we want less control over formatting
   // enable_formatted_log_line_tracing(log_line_callback, TRACE, FULL, true, true, false, false);
+
+  // also enable printing metrics
+  enable_metrics_reporting(print_metric);
 #else
   enable_event_tracing(tracing_callback, WARN);
 #endif
+  (void)enable_frame_reporting(frame_callback);
 
   KernelStringSlice table_path_slice = { table_path, strlen(table_path) };
 
-  ExternResultEngineBuilder engine_builder_res =
-    get_engine_builder(table_path_slice, allocate_error);
-  if (engine_builder_res.tag != OkEngineBuilder) {
+  ExternResultHandleExclusiveEngineBuilder engine_builder_res =
+    get_engine_builder(table_path_slice, &error_allocators);
+  if (engine_builder_res.tag != OkHandleExclusiveEngineBuilder) {
     print_error("Could not get engine builder.", (Error*)engine_builder_res.err);
     free_error((Error*)engine_builder_res.err);
     return -1;
@@ -389,13 +543,13 @@ int main(int argc, char* argv[])
   // keys accepted here come from object_store's configuration vocabulary (e.g. "aws_region",
   // "aws_access_key_id"). They are object-store-specific and only meaningful when the table URL
   // points at that backend -- for a local file:// table the setters have no effect.
-  EngineBuilder* engine_builder = engine_builder_res.ok;
-  if (!set_builder_opt(engine_builder, "aws_region", "us-west-2")) {
+  HandleExclusiveEngineBuilder engine_builder = engine_builder_res.ok;
+  if (!set_builder_opt(&engine_builder, "aws_region", "us-west-2")) {
     return -1;
   }
   // potentially set credentials here
-  // set_builder_opt(engine_builder, "aws_access_key_id" , "[redacted]");
-  // set_builder_opt(engine_builder, "aws_secret_access_key", "[redacted]");
+  // set_builder_opt(&engine_builder, "aws_access_key_id" , "[redacted]");
+  // set_builder_opt(&engine_builder, "aws_secret_access_key", "[redacted]");
   ExternResultHandleSharedExternEngine engine_res = builder_build(engine_builder);
 
   // alternately if we don't care to set any options on the builder:
@@ -410,8 +564,8 @@ int main(int argc, char* argv[])
 
   SharedExternEngine* engine = engine_res.ok;
 
-  ExternResultHandleMutableFfiSnapshotBuilder snapshot_builder_res = get_snapshot_builder(table_path_slice, engine);
-  if (snapshot_builder_res.tag != OkHandleMutableFfiSnapshotBuilder) {
+  ExternResultHandleExclusiveSnapshotBuilder snapshot_builder_res = get_snapshot_builder(table_path_slice, engine);
+  if (snapshot_builder_res.tag != OkHandleExclusiveSnapshotBuilder) {
     print_error("Failed to get snapshot builder.", (Error*)snapshot_builder_res.err);
     free_error((Error*)snapshot_builder_res.err);
     free_engine(engine);
@@ -432,11 +586,25 @@ int main(int argc, char* argv[])
   uint64_t v = version(snapshot);
   printf("version: %" PRIu64 "\n\n", v);
 
+  if (print_metadata_only) {
+    bool visited = false;
+    snapshot_visit_metadata(snapshot, &visited, print_snapshot_metadata);
+    free_snapshot(snapshot);
+    free_engine(engine);
+    if (!visited) {
+      fprintf(stderr, "snapshot_visit_metadata did not invoke the visitor\n");
+      return -1;
+    }
+    return 0;
+  }
+
   CSchema *cschema = get_cschema(snapshot, engine);
-  print_cschema(cschema);
+  print_cschema("Schema", cschema);
 
   char* table_root = snapshot_table_root(snapshot, allocate_string);
   print_diag("Table root: %s\n", table_root);
+
+  print_snapshot_file_stats(snapshot);
 
   PartitionList* partition_cols = get_partition_list(snapshot);
 
@@ -483,6 +651,12 @@ int main(int argc, char* argv[])
 
   SharedSchema* logical_schema = scan_logical_schema(scan);
   SharedSchema* physical_schema = scan_physical_schema(scan);
+
+  if (print_scan_schema) {
+    CSchema* scan_cschema = build_cschema(logical_schema, engine);
+    print_cschema("Scan schema", scan_cschema);
+    free_cschema(scan_cschema);
+  }
   struct EngineContext context = {
     logical_schema,
     physical_schema,

@@ -1,9 +1,9 @@
 [package]
 name = "integration-tests"
 version = "0.1.0"
-edition = "2021"
+edition = "2024"
 
 [workspace]
 
 [dependencies]
-delta_kernel = { path = "../kernel", features = ["default-engine-rustls"] }
+delta_kernel = { path = "../kernel", features = ["arrow-conversion"] }
