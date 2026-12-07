@@ -1,0 +1,10 @@
+[package]
+name = "dv-decode"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+delta_kernel = { path = "../..", default-features = false }
+url = "2"

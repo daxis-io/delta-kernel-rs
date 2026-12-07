@@ -24,13 +24,16 @@ one deliberately.
 | Native feature-parity check | `.github/scripts/axon-feature-parity.sh`, `feature-parity` job in `.github/workflows/axon-wasm-check.yml` | Runs `cargo tree` on each feature set upstream CI builds (and the Arrow version and interop combinations), with and without dev-dependencies, in this tree and in a worktree of upstream v0.31.0, and fails on any difference in resolved package features. Only sets that build kernel itself with `--all-features` may add `arrow-only` and `parquet-read-plan` to `delta_kernel`; a dependent crate's `--all-features` (the FFI's) may not. `--self-test` runs the production FFI row with an injected leak and must report it, so a regression in that row's flag is caught. |
 | Required struct-patch check by name (upstream-applicable) | `kernel/src/engine/arrow_expression/evaluate_expression.rs` (`evaluate_struct_patch_expression`, two tests) | Upstream counted every matched patch against the number of required ones, so a present optional patch masked an absent required patch. Marked `AXON(patch-count)`; an upstream candidate. |
 | Arrow-only differential tests | `kernel/tests/integration/read/arrow_only.rs` and its `mod` line in `read/mod.rs` | Compares the Arrow-only read path with `Scan::execute` on column-mapped (id and name), partitioned, nested and DV tables. |
+| Bounded deletion vector decoding from caller-fetched bytes | `kernel/src/actions/deletion_vector.rs`, `kernel/src/actions/deletion_vector/decode/{mod.rs,tests.rs}`, `kernel/tests/integration/features/dv.rs` | `DeletionVectorDescriptor::read` decodes the whole inline string or fetches the whole stored object synchronously, with no byte, cardinality or position limit and no cancellation. The fork adds `stored_range`, `stored_header_range(DvFileFormat)`, `decode_stored_deletion_vector[_with_check]`, `decode_inline_deletion_vector[_with_check]`, `DvDecodeLimits::new(bytes, cardinality, positions)`, the typed `DvDecodeError` (`LimitExceeded(DvDecodeLimit::{Bytes,Cardinality,Position})`, `Corrupt`, `Unsupported`, `Interrupted`) and the inline writer `inline_from_positions`. The engine read path uses the same decoder; see "Deletion vector decoding" below. From `axon/kf-dv-decode`. |
+| wasm32 entropy for kernel's own randomness | `kernel/Cargo.toml` (`[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]`: `getrandom` 0.3 `wasm_js`, `uuid` `js`) | The bare Worker target has no OS entropy source for kernel's rand/UUID calls. Native resolution is unchanged. From `axon/kf-dv-decode`. |
+| Bare-kernel DV decode consumer | `kernel/examples/dv-decode/`, its `Cargo.lock` entry | A workspace member that decodes the `table-with-dv-small` fixture with `delta_kernel` and no features; checked for `wasm32-unknown-unknown` (command below). From `axon/kf-dv-decode`. |
 | This file | `AXON.md` | Records the divergences. |
 
 ## Native behavior versus v0.31.0
 
 Every feature set upstream CI builds resolves to the same package features as at v0.31.0
 (`.github/scripts/axon-feature-parity.sh`). The new modules are additive. Native results differ
-from v0.31.0 in exactly five categories, all intentional and upstream-applicable fixes to shared
+from v0.31.0 in exactly six categories, all intentional and upstream-applicable fixes to shared
 code (rows above). Each lists the input, what v0.31.0 did, and what the fork does:
 
 1. **Map reorder.** Reordering the value struct of a nullable map that has a null row: v0.31.0
@@ -45,10 +48,47 @@ code (rows above). Each lists the input, what v0.31.0 did, and what the fork doe
 5. **Short batches.** A batch with fewer columns than the planned read: v0.31.0 panicked or
    returned the short batch; the fork returns an error.
 
-Categories 1 to 3 return data where v0.31.0 rejected the input; 4 and 5 reject input v0.31.0
+6. **Deletion vector reads.** Off-spec deletion vectors in the log (a cardinality that disagrees
+   with the bitmap, nonzero inline padding, trailing bitmap bytes, an inline descriptor with an
+   offset, a Z85 length that disagrees with the size, or unordered containers): v0.31.0 accepted
+   them; the fork returns an error. A legacy Rust Z85 final group found in kernel's historical CDF
+   fixture is still accepted by the engine read path (not by the standalone decoder).
+
+Categories 1 to 3 return data where v0.31.0 rejected the input; 4 to 6 reject input v0.31.0
 accepted or crashed on. Dictionary-encoded leaves are matched by their value type in the shared
 matcher, but the default engine never decodes dictionaries (its reader options skip the embedded
 Arrow schema), so that change has no native effect.
+
+## Deletion vector decoding
+
+The Worker and native scan leaves fetch deletion vectors through Axon's range scheduler.
+The fork adds bounded portable decoding, cancellation checks and an inline descriptor writer
+to `delta_kernel::actions::deletion_vector`. The module rustdoc describes the limits and wire
+format. The existing engine read path also uses this decoder. It retains support for a legacy Rust
+Z85 final group found in Kernel's historical CDF fixture. The standalone API requires Delta's
+zero-padded Z85 encoding. Engine reads now reject off-spec logs with cardinality mismatches,
+nonzero inline padding, trailing bitmap bytes, inline descriptors with an offset, mismatched Z85
+lengths, or unordered containers.
+
+For stored DVs, apply Axon's location policy to the resolved URL and reserve the file header
+and frame from `stored_header_range` and `stored_range` before scheduling either read.
+The default Delta offset makes the ranges adjacent, so one fetch covers both. Pin both reads to the
+same object version. Set the position limit to the physical file row count. Keep the sparse result in file
+coordinates when masking individual row groups. For inline DVs, charge the padded binary length against
+the decode budget. Account for the retained bitmap separately. Pass the task deadline check
+to either cooperative decoder. Match `DvDecodeError` to distinguish a resource limit, corrupt
+input, an unsupported format, or interruption by the task. Valid fixture generation can use
+`inline_from_positions`.
+
+The bare `wasm32-unknown-unknown` build enables JS entropy for Kernel's existing random-number
+dependencies and uses the local-file gate above. The consumer in `kernel/examples/dv-decode` uses
+Kernel with default features disabled. From the workspace root on macOS, check it with
+
+```sh
+CC_wasm32_unknown_unknown=/opt/homebrew/opt/llvm/bin/clang \
+AR_wasm32_unknown_unknown=/opt/homebrew/opt/llvm/bin/llvm-ar \
+cargo check --locked -p dv-decode --target wasm32-unknown-unknown
+```
 
 ## Commands
 
