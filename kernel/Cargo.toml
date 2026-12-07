@@ -82,16 +82,19 @@ version = "59.3"
 features = ["async", "object_store"]
 optional = true
 
-# arrow 60
+# arrow 60. AXON(arrow-only): default features are off so `arrow-only` and `parquet-read-plan`
+# select only the CPU-only pieces; `arrow-60` turns the defaults and I/O features back on.
 [dependencies.arrow_60]
 package = "arrow"
 version = "60"
-features = ["chrono-tz", "ffi", "json"]
+default-features = false
+features = ["chrono-tz", "json"]
 optional = true
 [dependencies.parquet_60]
 package = "parquet"
 version = "60"
-features = ["async", "object_store"]
+default-features = false
+features = ["arrow"]
 optional = true
 
 [features]
@@ -111,9 +114,29 @@ arrow = ["arrow-60"] # latest arrow version
 need-arrow = [] # need-arrow is a marker that the feature needs arrow dep
 
 arrow-59 = ["dep:arrow_59", "dep:parquet_59", "dep:object_store_13"]
-arrow-60 = ["dep:arrow_60", "dep:parquet_60", "dep:object_store_14"]
+# AXON(arrow-only): turns back on exactly the `arrow_60`/`parquet_60` features upstream selects, so
+# every pre-existing feature set resolves as upstream's does (`.github/scripts/axon-feature-parity.sh`).
+arrow-60 = [
+  "dep:arrow_60",
+  "arrow_60/default",
+  "arrow_60/ffi",
+  "dep:parquet_60",
+  "parquet_60/default",
+  "parquet_60/async",
+  "parquet_60/object_store",
+  "dep:object_store_14",
+]
+# AXON(arrow-only): selects the Arrow 60 compute crates (no Parquet, object_store, Tokio or TLS) as
+# `delta_kernel::arrow`, with the Arrow conversions. Add `arrow-expression` for `ArrowEngineData`
+# and `ArrowEvaluationHandler`. Builds for wasm32-unknown-unknown. Cannot be combined with `arrow-59`
+# unless `arrow-60` is also enabled.
+arrow-only = ["dep:arrow_60", "arrow-conversion"]
 arrow-conversion = ["need-arrow"]
 arrow-expression = ["need-arrow", "dep:chrono-tz"]
+# AXON(arrow-only): Parquet field matching and post-decode fixup (`engine::parquet_read_plan`) for
+# footers and batches the caller has already read. Uses `parquet` with only its `arrow` feature: no
+# async I/O or object_store, so it builds for wasm32-unknown-unknown.
+parquet-read-plan = ["arrow-only", "arrow-expression", "dep:parquet_60"]
 
 # Schema diffing functionality (experimental)
 schema-diff = []

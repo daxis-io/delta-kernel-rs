@@ -2838,6 +2838,11 @@ impl DataType {
         not(any(feature = "arrow-conversion", feature = "arrow-expression")),
         allow(dead_code)
     )]
+    // AXON(arrow-only): unused when `arrow-only` builds the conversions without the evaluator.
+    #[cfg_attr(
+        all(feature = "arrow-only", not(feature = "arrow-expression")),
+        allow(dead_code)
+    )]
     pub(crate) fn physical_type(&self) -> &DataType {
         match self {
             #[cfg(feature = "udt-in-dev")]

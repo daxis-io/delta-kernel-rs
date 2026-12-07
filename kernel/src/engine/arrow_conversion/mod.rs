@@ -28,7 +28,6 @@ use crate::arrow::datatypes::{
 };
 use crate::arrow::error::ArrowError;
 use crate::error::KernelError;
-use crate::parquet::arrow::PARQUET_FIELD_ID_META_KEY;
 use crate::schema::{
     ArrayType, ColumnMetadataKey, DataType, MapType, MetadataKey, MetadataValue, PrimitiveType,
     StructField, StructType,
@@ -38,6 +37,10 @@ pub(crate) const LIST_ARRAY_ROOT: &str = "element";
 pub(crate) const MAP_ROOT_DEFAULT: &str = "key_value";
 pub(crate) const MAP_KEY_DEFAULT: &str = "key";
 pub(crate) const MAP_VALUE_DEFAULT: &str = "value";
+/// Arrow field metadata key that carries a Parquet field ID, equal to the `parquet` crate's
+/// `PARQUET_FIELD_ID_META_KEY`. AXON(arrow-only): defined here so the conversions build without the
+/// `parquet` crate.
+pub(crate) const PARQUET_FIELD_ID_META_KEY: &str = "PARQUET:field_id";
 
 /// Translate a kernel [`StructField`]'s flat (non-nested) parquet field id metadata into Arrow
 /// field metadata: rewrites kernel-side `"parquet.field.id"` to arrow-side `"PARQUET:field_id"`
@@ -685,7 +688,6 @@ mod tests {
     use crate::KernelResult;
     use crate::engine::arrow_conversion::ArrowField;
     use crate::engine::arrow_data::unshredded_variant_arrow_type;
-    use crate::parquet::arrow::PARQUET_FIELD_ID_META_KEY;
     #[cfg(feature = "geo-type-in-dev")]
     use crate::schema::EdgeInterpolationAlgorithm;
     use crate::schema::collation_utils::validate_collation_annotations;
@@ -718,6 +720,14 @@ mod tests {
         let result: KernelResult<ArrowDataType, _> = (&dt).try_into_arrow();
         let err = result.unwrap_err();
         assert!(matches!(err, ArrowError::SchemaError(_)), "got: {err:?}");
+    }
+
+    #[test]
+    fn parquet_field_id_meta_key_matches_parquet_crate() {
+        assert_eq!(
+            PARQUET_FIELD_ID_META_KEY,
+            crate::parquet::arrow::PARQUET_FIELD_ID_META_KEY
+        );
     }
 
     #[test]

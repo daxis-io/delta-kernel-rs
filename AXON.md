@@ -12,9 +12,43 @@ one deliberately.
 |---|---|---|
 | wasm32 local-file gate | `kernel/src/utils.rs` (`try_parse_uri`, `resolve_uri_type`), `kernel/src/lib.rs` (`local_file_url`, `TryFrom<DirEntry> for FileMeta`) | `Url::{from_directory_path, to_file_path, from_file_path}` do not exist on `wasm32-unknown-unknown`, so bare kernel does not compile there. On that target only, local paths and `file://` table URIs return `InvalidTableLocation` and `DirEntry` conversion returns a generic error. Native behavior is unchanged. Same gate as Axon's `delta_kernel-0.30.1-wasm32.patch`. Each site is marked `AXON(wasm32)`. |
 | Borrowed DV descriptor accessor | `kernel/src/scan/state.rs` (`DvInfo::deletion_vector_descriptor`, `ScanFile::deletion_vector_descriptor`, `visit_scan_files` docs, unit tests); `kernel/tests/integration/features/dv_descriptor.rs` and its `mod` line in `features/mod.rs` | `DvInfo` keeps its descriptor `pub(crate)`, so Axon's coordinator visited the scan rows a second time to read `deletionVector.*`. The accessor is additive. The descriptor's fields and `absolute_path(table_root)` are already public upstream. |
-| Downstream wasm32 compile and runtime check | `wasm-check/` (own workspace and `Cargo.lock`) | A consumer of kernel with `default-features = false`. Its default `coordinator` feature adds `internal-api`, the feature set of Axon's coordinator planning types. `--no-default-features` builds kernel with no features, as Axon's scan leaf does. `tests/wasm_runtime.rs` runs in Node and checks that local paths and `file://` URIs return errors instead of panicking. It is outside the root workspace so root `--workspace` commands and feature unification are unchanged. |
-| wasm32 CI job | `.github/workflows/axon-wasm-check.yml` | Runs the wasm-check commands below, including the runtime test, on Rust 1.95.0, Axon's pinned compiler. |
+| Downstream wasm32 compile and runtime check | `wasm-check/` (own workspace and `Cargo.lock`) | A consumer of kernel with `default-features = false`. Its default `coordinator` feature adds `internal-api`, the feature set of Axon's coordinator planning types. `--no-default-features` builds kernel with no features, as Axon's scan leaf does. `tests/wasm_runtime.rs` runs in Node and checks that local paths and `file://` URIs return errors instead of panicking. The `arrow-leaf` feature adds kernel `parquet-read-plan`: `src/arrow_leaf.rs` builds `ArrowEngineData`, evaluates a StructPatch transform with a partition literal and a residual predicate, and runs the strict matcher on a synthetic schema and an in-memory Parquet file; `tests/arrow_leaf.rs` runs it natively and in Node. It is outside the root workspace so root `--workspace` commands and feature unification are unchanged. |
+| wasm32 CI job | `.github/workflows/axon-wasm-check.yml` | Runs the wasm-check commands below, including the runtime tests, on Rust 1.95.0, Axon's pinned compiler. Its `arrow-only-lint` job lints kernel alone with no default features and each Arrow-only feature set, on stable as `build.yml` does; its `feature-parity` job runs the parity check. |
+| Arrow-only feature split | `kernel/Cargo.toml` (`arrow_60`/`parquet_60` without default features, `arrow-60` turns exactly upstream's back on; new `arrow-only` (implies `arrow-conversion`) and `parquet-read-plan`), `kernel/src/arrow_compat.rs`, `kernel/src/lib.rs` (re-export gate), `kernel/src/engine/mod.rs` (module gates), `kernel/src/error.rs` (`Arrow` on `arrow-conversion`, `Parquet` on `default-engine-base` or `parquet-read-plan`), `kernel/src/engine/arrow_conversion/mod.rs` (local `PARQUET_FIELD_ID_META_KEY`), `kernel/src/engine/arrow_utils/{mod.rs,apply_schema.rs}`, `kernel/src/schema/{mod.rs,file_utils.rs}`, `kernel/src/file_uri.rs`, `to_json` in `evaluate_expression.rs` | Upstream's `arrow` selects Parquet and object_store with cloud/TLS features, and `ArrowEngineData`/`ArrowEvaluationHandler` also need `default-engine-base`, so none of it builds for `wasm32-unknown-unknown`. `arrow-only` selects Arrow 60 compute and the conversions; with `arrow-expression` it also compiles `ArrowEngineData`, `ArrowEvaluationHandler`, `Scalar::to_array` and the Arrow helpers, without the default engine. Parquet-typed helpers compile with `default-engine-base` or `parquet-read-plan`. `arrow-only` with `arrow-59` alone, and `default-engine-base` without `arrow-59`/`arrow-60`, are compile errors. Every pre-existing feature set resolves to exactly upstream v0.31.0's kernel and third-party features (`.github/scripts/axon-feature-parity.sh`) and compiles the same modules as upstream, plus the additive `engine::parquet_read_plan` wherever `default-engine-base` is on. `arrow-conversion` without `default-engine-base` fails to compile upstream and compiles here. Native behavior differs from v0.31.0 only through the upstream-applicable fixes in shared code; see "Native behavior versus v0.31.0" below. Sites are marked `AXON(arrow-only)`; forward-ported from `axon/native-stack` (0.28). |
+| Strict Parquet field matching | `kernel/src/engine/parquet_read_plan.rs` (`ParquetReadPlan`, `ParquetFieldMatching`); `kernel/src/engine/arrow_utils/mod.rs` (`match_parquet_fields_with`, `match_parquet_fields_strict`, `validate_requested_field_ids`, `validate_file_field_ids`, `parquet_read_plan_with_matching`, `fixup_parquet_batch`, `reorder_struct_array` takes `&mut dyn Iterator<Item = i64>`) | Kernel's matcher falls back to the file field's name when its ID is unknown, and has no entry point for a footer and batches the caller decoded. The plan takes an already-read footer (or Arrow schema plus `SchemaDescriptor`) and decoded batches; `Id` matching never uses names, `Name` matching ignores IDs. In `Id` mode both whole schemas are validated regardless of the projection (every requested field carries a unique ID; file IDs parse and are unique), stopping at VARIANT, FILE and user-defined (`udt-in-dev`) values, whose contents are read by name. In the strict modes a matched struct or list whose requested children are all absent keeps its validity and lengths: a placeholder is read, the first leaf outside any map or else one map's whole key/value group, so the Parquet reader can decode it. The placeholder bounds the columns read, not the bytes decoded; a struct with no leaves in the file is synthesized as a missing value. `IdOrName` keeps upstream's all-null result. `fixup` checks the batch against the projected file schema before reordering: names, Arrow types, nested nullability and, in `Id` mode, any field IDs the batch carries, at every level, so a reordered or relabeled batch is rejected instead of read into the wrong columns. The plan fails, instead of panicking, when the Arrow schema's leaf count differs from the Parquet schema's. A file schema or decoded batch with a dictionary of nested values (struct, list, map, ...) at any depth fails with `KernelError::Unsupported` ("dictionary-encoded nested types are not supported"): the Parquet reader never produces them, Arrow type comparison ignores names and IDs inside them, and leaf numbering cannot follow them. Dictionaries of primitive and byte-array values are matched by their value type and decoded to it. The default engine's `parquet_read_plan`/`fixup_parquet_read` keep their signatures and permissive (`IdOrName`) behavior. Not established: IcebergCompatV2 writer conformance (list element and map key/value IDs are not checked). A file without field IDs reads its nullable columns as nulls in `Id` mode; a reader that must refuse such files has to check for IDs itself. |
+| `transform_to_logical_with_handler` | `kernel/src/scan/state.rs` | `transform_to_logical` needs a whole `Engine`; the leaf has only an `EvaluationHandler`. `transform_to_logical` delegates to it and, as upstream, returns the data without asking the engine for a handler when there is no transform. |
+| Nested reorder through every container layer (upstream-applicable) | `kernel/src/engine/arrow_utils/mod.rs` (`reorder_container_values`, `reorder_list`, `reorder_list_view`); tests `parquet_read_plan::tests::reordering_structs_inside_nested_lists`, `reordering_map_values_inside_lists` | Upstream's list reorder assumed the list values were a struct, so reordering `array<array<struct>>` or `array<map<_, struct>>` failed with "Nested reorder of list should have had struct child". Marked `AXON(arrow-only)`. |
+| Map field keeps its own nullability on reorder (upstream-applicable; intentional native divergence) | `kernel/src/engine/arrow_utils/mod.rs` (`reorder_map`); test `parquet_read_plan::tests::reordering_map_values_keeps_null_map_rows` | Upstream rebuilt a reordered map field with the entries field's (non-nullable) nullability, so a nullable map with a null row failed ("Found unmasked nulls for non-nullable StructArray field"). The default engine now returns such maps (null rows kept) where v0.31.0 returned that error. Accepted in review as an intentional native divergence. Marked `AXON(arrow-only)`. |
+| Short batches fail instead of panicking or truncating (upstream-applicable) | `kernel/src/engine/arrow_utils/mod.rs` (`input_column` in `reorder_struct_array`), `kernel/src/engine/arrow_utils/apply_schema.rs` (`transform_struct`); test `parquet_read_plan::tests::fixup_rejects_batch_that_does_not_match_projection` | Upstream indexed input columns by position (a short batch panicked when reordering) and zipped columns with target fields (a short batch came back with fewer columns than the schema). Both now return an error; upstream's message for extra columns is unchanged. Marked `AXON(arrow-only)`. |
+| Leaf indices counted per field (upstream-applicable) | `kernel/src/engine/arrow_utils/mod.rs` (`get_indices`, `_count_cols`, leaf-count check in `parquet_read_plan_with_matching`); tests `parquet_read_plan::tests::leafless_struct_does_not_shift_leaf_indices`, `list_view_of_struct_projects_and_reorders_both_leaves` | Upstream derived a field's first Parquet leaf from its position, counting every field as at least one leaf, and counted a list view as one leaf. A leafless field (an empty struct) or a list view before a requested column shifted its leaf index: the mask then pointed past the file (a panic in `ProjectionMask::leaves`) or at another column. Leaf indices now come from per-field leaf counts, a list view counts its element's leaves, and a leaf count that disagrees with the Parquet schema is an error. Marked `AXON(arrow-only)`. |
+| Native feature-parity check | `.github/scripts/axon-feature-parity.sh`, `feature-parity` job in `.github/workflows/axon-wasm-check.yml` | Runs `cargo tree` on each feature set upstream CI builds (and the Arrow version and interop combinations), with and without dev-dependencies, in this tree and in a worktree of upstream v0.31.0, and fails on any difference in resolved package features. Only sets that build kernel itself with `--all-features` may add `arrow-only` and `parquet-read-plan` to `delta_kernel`; a dependent crate's `--all-features` (the FFI's) may not. `--self-test` runs the production FFI row with an injected leak and must report it, so a regression in that row's flag is caught. |
+| Required struct-patch check by name (upstream-applicable) | `kernel/src/engine/arrow_expression/evaluate_expression.rs` (`evaluate_struct_patch_expression`, two tests) | Upstream counted every matched patch against the number of required ones, so a present optional patch masked an absent required patch. Marked `AXON(patch-count)`; an upstream candidate. |
+| Arrow-only differential tests | `kernel/tests/integration/read/arrow_only.rs` and its `mod` line in `read/mod.rs` | Compares the Arrow-only read path with `Scan::execute` on column-mapped (id and name), partitioned, nested and DV tables. |
 | This file | `AXON.md` | Records the divergences. |
+
+## Native behavior versus v0.31.0
+
+Every feature set upstream CI builds resolves to the same package features as at v0.31.0
+(`.github/scripts/axon-feature-parity.sh`). The new modules are additive. Native results differ
+from v0.31.0 in exactly five categories, all intentional and upstream-applicable fixes to shared
+code (rows above). Each lists the input, what v0.31.0 did, and what the fork does:
+
+1. **Map reorder.** Reordering the value struct of a nullable map that has a null row: v0.31.0
+   returned an error; the fork returns the map with its null rows.
+2. **Nested-container reorder.** Reordering structs inside nested lists (`array<array<struct>>`) or
+   inside maps held in lists (`array<map<_, struct>>`): v0.31.0 returned an error; the fork returns
+   the data.
+3. **Leaf indices.** A file schema with a leafless field (an empty struct) or a list view before a
+   requested column: v0.31.0 panicked or read another column; the fork reads the requested column.
+4. **Required struct patches.** A transform whose required patch has no input field while an
+   optional patch matched: v0.31.0 accepted it; the fork returns an error.
+5. **Short batches.** A batch with fewer columns than the planned read: v0.31.0 panicked or
+   returned the short batch; the fork returns an error.
+
+Categories 1 to 3 return data where v0.31.0 rejected the input; 4 and 5 reject input v0.31.0
+accepted or crashed on. Dictionary-encoded leaves are matched by their value type in the shared
+matcher, but the default engine never decodes dictionaries (its reader options skip the embedded
+Arrow schema), so that change has no native effect.
 
 ## Commands
 
@@ -30,9 +64,34 @@ export AR_wasm32_unknown_unknown=/opt/homebrew/opt/llvm/bin/llvm-ar
 cargo check --locked --manifest-path wasm-check/Cargo.toml --target wasm32-unknown-unknown
 # Leaf feature set (kernel without features)
 cargo check --locked --manifest-path wasm-check/Cargo.toml --target wasm32-unknown-unknown --no-default-features
-# Runtime test in Node; needs wasm-bindgen-cli 0.2.114, matching the locked wasm-bindgen
+# Arrow-only leaf feature set (kernel parquet-read-plan)
+cargo check --locked --manifest-path wasm-check/Cargo.toml --target wasm32-unknown-unknown --no-default-features --features arrow-leaf
+# Runtime tests in Node; need wasm-bindgen-cli 0.2.114, matching the locked wasm-bindgen
 CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER=wasm-bindgen-test-runner \
   cargo test --locked --manifest-path wasm-check/Cargo.toml --target wasm32-unknown-unknown --test wasm_runtime
+CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER=wasm-bindgen-test-runner \
+  cargo test --locked --manifest-path wasm-check/Cargo.toml --target wasm32-unknown-unknown --no-default-features --features arrow-leaf --test arrow_leaf
+# The same Arrow-only leaf tests, natively
+cargo test --locked --manifest-path wasm-check/Cargo.toml --no-default-features --features arrow-leaf
+```
+
+Feature parity with upstream v0.31.0 (the `feature-parity` job; needs the upstream commit in the
+local history). The self-test is a negative control: it runs the production `ffi all-features` row
+with `arrow-only` injected into kernel's resolved features and must exit 1 (exit 0 means the
+production row would hide a leak):
+
+```bash
+.github/scripts/axon-feature-parity.sh
+.github/scripts/axon-feature-parity.sh --self-test; test $? -eq 1
+```
+
+Kernel's Arrow-only feature sets, each built alone (the `arrow-only-lint` job):
+
+```bash
+for features in arrow-only arrow-only,arrow-conversion arrow-only,arrow-expression \
+    parquet-read-plan parquet-read-plan,internal-api; do
+  cargo clippy --locked -p delta_kernel --lib --no-default-features --features "$features" -- -D warnings
+done
 ```
 
 `wasm-check/Cargo.toml` selects the JS randomness backends (`getrandom` 0.3 `wasm_js`, `uuid`
@@ -59,4 +118,13 @@ cargo +nightly fmt --manifest-path wasm-check/Cargo.toml -- --check
   without `--locked`. Cargo prunes unused packages and adds only `wasm-bindgen-test` and its
   dependencies. Keep `wasm-bindgen-test` and the CI `wasm-bindgen-cli` version paired with the
   locked `wasm-bindgen`.
+- For the Arrow-only split, move `arrow-only` and `parquet-read-plan` to the newest Arrow version
+  the rebase keeps, and re-check that `arrow-expression` modules still need nothing from Parquet or
+  object_store (`cargo clippy -p delta_kernel --no-default-features --features arrow-only,arrow-expression`).
+  Point `axon-feature-parity.sh` at the new upstream tag and keep its feature-set list in step with
+  upstream's `build.yml`.
+- Rows marked upstream-applicable fix bugs in upstream code; drop each once upstream fixes it.
+  Upstream tests (`struct_with_all_nullable_children_unmatched_is_missing` and
+  `unmatched_struct_before_selected_leaf_ordering` in `arrow_utils`) pin the all-null result for a
+  struct with no requested children present, so that strict-mode behavior stays out of `IdOrName`.
 - Keep the workflow toolchain at or above the kernel `rust-version`.

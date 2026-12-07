@@ -206,7 +206,7 @@ fn write_location_uri_prefix(
 /// Checks that a writer may write `uri`: it is a `uri` that [`resolve_file_uri`] supports, for any
 /// table root without a query or fragment. The `file` type protocol requires a writer to write
 /// each `uri` as an absolute URI or as a relative reference resolved per its URI resolution rules.
-#[cfg(feature = "default-engine-base")]
+#[cfg(any(feature = "default-engine-base", feature = "parquet-read-plan"))]
 pub(crate) fn validate_file_uri(uri: &str) -> KernelResult<()> {
     check_uri(uri).map(|_| ())
 }
@@ -493,7 +493,7 @@ mod tests {
     }
 
     /// Writes accept exactly the `uri`s that resolution accepts.
-    #[cfg(feature = "default-engine-base")]
+    #[cfg(any(feature = "default-engine-base", feature = "parquet-read-plan"))]
     #[rstest]
     #[case("_files/a.png")]
     #[case("s3://other/a.png")]

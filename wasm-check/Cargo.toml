@@ -16,11 +16,18 @@ default = ["coordinator"]
 # Planning APIs used by Axon's scan coordinator, which enables kernel `internal-api`. Without it,
 # this crate builds kernel with no features at all, as Axon's scan leaf does.
 coordinator = ["delta_kernel/internal-api"]
+# Axon's scan leaf on kernel's Arrow-only pieces: Arrow 60 compute, `ArrowEngineData`, the Arrow
+# evaluator and the strict Parquet read plan, with `parquet` limited to its `arrow` feature. No
+# Parquet I/O, object_store, default engine, Tokio or TLS. Combine with `--no-default-features` for
+# the leaf's exact kernel feature set.
+arrow-leaf = ["delta_kernel/parquet-read-plan", "dep:bytes"]
 
 [dependencies]
-# No Arrow and no engine: Axon's coordinator planning types and scan leaf need neither.
+# Without `arrow-leaf`, no Arrow and no engine: Axon's coordinator planning types need neither.
 delta_kernel = { path = "../kernel", default-features = false }
 url = "2"
+# In-memory Parquet files for the `arrow-leaf` runtime checks.
+bytes = { version = "1", optional = true }
 
 # wasm32-unknown-unknown has no OS randomness source. As Axon does, select the JS backends for
 # kernel's `rand` (getrandom 0.3) and `uuid` dependencies.

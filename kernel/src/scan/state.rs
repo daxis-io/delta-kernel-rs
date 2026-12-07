@@ -16,7 +16,9 @@ use crate::engine_data::{FilteredRowVisitor, GetData, RowIndexIterator, TypedGet
 use crate::scan::get_transform_for_row;
 use crate::schema::{ColumnName, ColumnNamesAndTypes, DataType, Schema, SchemaRef};
 use crate::utils::require;
-use crate::{Engine, EngineData, ExpressionRef, KernelError, KernelResult, Result};
+use crate::{
+    Engine, EngineData, EvaluationHandler, ExpressionRef, KernelError, KernelResult, Result,
+};
 
 /// Deletion-vector metadata used by an engine to materialize a selection vector.
 ///
@@ -110,6 +112,9 @@ impl DvInfo {
 
 /// utility function for applying a transform expression to convert data from physical to logical
 /// format
+///
+/// Uses the engine's [`EvaluationHandler`]; see [`transform_to_logical_with_handler`]. Without a
+/// transform, the engine is not consulted.
 pub fn transform_to_logical(
     engine: &dyn Engine,
     physical_data: Box<dyn EngineData>,
@@ -117,9 +122,38 @@ pub fn transform_to_logical(
     logical_schema: &Schema,
     transform: Option<ExpressionRef>,
 ) -> KernelResult<Box<dyn EngineData>> {
+    let Some(transform) = transform else {
+        return Ok(physical_data);
+    };
+    transform_to_logical_with_handler(
+        engine.evaluation_handler().as_ref(),
+        physical_data,
+        physical_schema,
+        logical_schema,
+        Some(transform),
+    )
+}
+
+/// Converts one batch of a data file from physical to logical form with an [`EvaluationHandler`]
+/// alone, for readers that decode data files without a full [`Engine`].
+///
+/// `physical_data` must already be aligned to `physical_schema`, the scan's
+/// [`physical_schema`](crate::scan::Scan::physical_schema): the requested physical columns in
+/// order, with missing nullable columns filled with nulls. `engine::parquet_read_plan` (feature
+/// `parquet-read-plan`) produces such batches from decoded Parquet. `transform` is the file's
+/// transform from scan metadata ([`ScanFile::transform`]); it adds partition values and renames
+/// physical columns to logical ones. `None` returns `physical_data` unchanged.
+///
+/// AXON(arrow-only): `transform_to_logical` without the `Engine` requirement.
+pub fn transform_to_logical_with_handler(
+    evaluation_handler: &dyn EvaluationHandler,
+    physical_data: Box<dyn EngineData>,
+    physical_schema: &SchemaRef,
+    logical_schema: &Schema,
+    transform: Option<ExpressionRef>,
+) -> KernelResult<Box<dyn EngineData>> {
     match transform {
-        Some(transform) => engine
-            .evaluation_handler()
+        Some(transform) => evaluation_handler
             .new_expression_evaluator(
                 physical_schema.clone(),
                 transform,
@@ -260,13 +294,119 @@ impl<T> FilteredRowVisitor for ScanFileVisitor<'_, T> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use rstest::rstest;
 
     use crate::actions::deletion_vector::{DeletionVectorDescriptor, DeletionVectorStorageType};
+    use crate::arrow::array::{AsArray as _, Int32Array, RecordBatch};
+    use crate::arrow::datatypes::{
+        DataType as ArrowDataType, Field as ArrowField, Int32Type, Schema as ArrowSchema,
+    };
+    use crate::engine::PanicEngine;
+    use crate::engine::arrow_data::ArrowEngineData;
+    use crate::engine::arrow_expression::ArrowEvaluationHandler;
+    use crate::engine::sync::SyncEngine;
+    use crate::expressions::{Expression, ExpressionStructPatchBuilder, lit};
     use crate::scan::COMMIT_READ_SCHEMA;
-    use crate::scan::state::{DvInfo, ScanFile};
+    use crate::scan::state::{
+        DvInfo, ScanFile, transform_to_logical, transform_to_logical_with_handler,
+    };
     use crate::scan::test_utils::{add_batch_simple, run_with_validate_callback};
-    use crate::{KernelError, KernelResult};
+    use crate::schema::{DataType, StructField, StructType};
+    use crate::{EngineData, KernelError, KernelResult};
+
+    /// Without a transform the physical batch is returned as is, and the engine is never asked
+    /// for an evaluation handler.
+    #[test]
+    fn transform_to_logical_without_transform_does_not_touch_the_engine() {
+        let schema = ArrowSchema::new(vec![ArrowField::new("a", ArrowDataType::Int32, true)]);
+        let column = Arc::new(Int32Array::from(vec![1, 2, 3]));
+        let batch = RecordBatch::try_new(schema.into(), vec![column]).unwrap();
+        let physical_schema = Arc::new(StructType::new_unchecked([StructField::nullable(
+            "a",
+            DataType::INTEGER,
+        )]));
+        let data = transform_to_logical(
+            &PanicEngine,
+            Box::new(ArrowEngineData::new(batch.clone())),
+            &physical_schema,
+            &physical_schema,
+            None,
+        )
+        .unwrap();
+        let data = ArrowEngineData::try_from_engine_data(data).unwrap();
+        assert_eq!(data.record_batch(), &batch);
+    }
+
+    /// A physical column `col-1` becomes logical `id`, and a partition literal is inserted after
+    /// it, as a column-mapped, partitioned table's per-file transform does.
+    #[rstest]
+    fn transform_to_logical_with_handler_matches_engine_path(
+        #[values(true, false)] with_transform: bool,
+    ) {
+        let physical_schema = Arc::new(StructType::new_unchecked([StructField::nullable(
+            "col-1",
+            DataType::INTEGER,
+        )]));
+        let (logical_schema, transform) = if with_transform {
+            let schema = StructType::new_unchecked([
+                StructField::nullable("id", DataType::INTEGER),
+                StructField::nullable("part", DataType::INTEGER),
+            ]);
+            let patch = ExpressionStructPatchBuilder::new().insert_after("col-1", lit(7));
+            (
+                schema,
+                Some(Arc::new(Expression::struct_patch(patch).unwrap())),
+            )
+        } else {
+            (physical_schema.as_ref().clone(), None)
+        };
+        let physical_batch = || -> Box<dyn EngineData> {
+            let schema =
+                ArrowSchema::new(vec![ArrowField::new("col-1", ArrowDataType::Int32, true)]);
+            let column = Arc::new(Int32Array::from(vec![1, 2, 3]));
+            let batch = RecordBatch::try_new(schema.into(), vec![column]).unwrap();
+            Box::new(ArrowEngineData::new(batch))
+        };
+
+        let with_handler = transform_to_logical_with_handler(
+            &ArrowEvaluationHandler,
+            physical_batch(),
+            &physical_schema,
+            &logical_schema,
+            transform.clone(),
+        )
+        .unwrap();
+        let with_engine = transform_to_logical(
+            &SyncEngine::new(),
+            physical_batch(),
+            &physical_schema,
+            &logical_schema,
+            transform,
+        )
+        .unwrap();
+
+        let with_handler = ArrowEngineData::try_from_engine_data(with_handler).unwrap();
+        let with_engine = ArrowEngineData::try_from_engine_data(with_engine).unwrap();
+        assert_eq!(with_handler.record_batch(), with_engine.record_batch());
+        let batch = with_handler.record_batch();
+        let names: Vec<_> = batch
+            .schema()
+            .fields()
+            .iter()
+            .map(|f| f.name().clone())
+            .collect();
+        let first: Vec<_> = batch.column(0).as_primitive::<Int32Type>().iter().collect();
+        assert_eq!(first, [Some(1), Some(2), Some(3)]);
+        if with_transform {
+            assert_eq!(names, ["id", "part"]);
+            let part: Vec<_> = batch.column(1).as_primitive::<Int32Type>().iter().collect();
+            assert_eq!(part, [Some(7), Some(7), Some(7)]);
+        } else {
+            assert_eq!(names, ["col-1"]);
+        }
+    }
 
     #[rstest]
     #[case::negative(-1)]

@@ -1,3 +1,5 @@
+// AXON(arrow-only): Arrow-only read path compared with the default engine.
+mod arrow_only;
 // Scan-metadata cancellation is a read-path concern, so its coverage lives alongside the other
 // read tests.
 mod scan_cancellation;
