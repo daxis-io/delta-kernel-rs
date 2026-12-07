@@ -6,6 +6,7 @@ mod clustering_e2e;
 mod collations;
 mod column_mapping;
 mod dv;
+mod dv_descriptor;
 mod iceberg_compat;
 mod interval;
 mod maintenance_ops;

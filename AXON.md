@@ -1,0 +1,62 @@
+# Axon fork notes
+
+This branch line (`axon/kernel-0.31` and PRs into it) is upstream
+[delta-kernel-rs v0.31.0](https://github.com/delta-io/delta-kernel-rs/releases/tag/v0.31.0)
+(`33ffcb922ceee20428116c40514c760024cf3dc7`) plus the divergences below. Every change to this
+branch line adds or updates a row, so a rebase onto a newer upstream tag can replay or drop each
+one deliberately.
+
+## Divergences from upstream v0.31.0
+
+| Divergence | Files | Why |
+|---|---|---|
+| wasm32 local-file gate | `kernel/src/utils.rs` (`try_parse_uri`, `resolve_uri_type`), `kernel/src/lib.rs` (`local_file_url`, `TryFrom<DirEntry> for FileMeta`) | `Url::{from_directory_path, to_file_path, from_file_path}` do not exist on `wasm32-unknown-unknown`, so bare kernel does not compile there. On that target only, local paths and `file://` table URIs return `InvalidTableLocation` and `DirEntry` conversion returns a generic error. Native behavior is unchanged. Same gate as Axon's `delta_kernel-0.30.1-wasm32.patch`. Each site is marked `AXON(wasm32)`. |
+| Borrowed DV descriptor accessor | `kernel/src/scan/state.rs` (`DvInfo::deletion_vector_descriptor`, `ScanFile::deletion_vector_descriptor`, `visit_scan_files` docs, unit tests); `kernel/tests/integration/features/dv_descriptor.rs` and its `mod` line in `features/mod.rs` | `DvInfo` keeps its descriptor `pub(crate)`, so Axon's coordinator visited the scan rows a second time to read `deletionVector.*`. The accessor is additive. The descriptor's fields and `absolute_path(table_root)` are already public upstream. |
+| Downstream wasm32 compile and runtime check | `wasm-check/` (own workspace and `Cargo.lock`) | A consumer of kernel with `default-features = false`. Its default `coordinator` feature adds `internal-api`, the feature set of Axon's coordinator planning types. `--no-default-features` builds kernel with no features, as Axon's scan leaf does. `tests/wasm_runtime.rs` runs in Node and checks that local paths and `file://` URIs return errors instead of panicking. It is outside the root workspace so root `--workspace` commands and feature unification are unchanged. |
+| wasm32 CI job | `.github/workflows/axon-wasm-check.yml` | Runs the wasm-check commands below, including the runtime test, on Rust 1.95.0, Axon's pinned compiler. |
+| This file | `AXON.md` | Records the divergences. |
+
+## Commands
+
+The wasm32 check, from the repository root. Kernel's `stacker` dependency builds `psm`, which
+needs a wasm32-capable clang and llvm-ar. Apple clang cannot target wasm32, so on macOS use
+Homebrew LLVM:
+
+```bash
+rustup target add wasm32-unknown-unknown
+export CC_wasm32_unknown_unknown=/opt/homebrew/opt/llvm/bin/clang
+export AR_wasm32_unknown_unknown=/opt/homebrew/opt/llvm/bin/llvm-ar
+# Coordinator feature set (kernel `internal-api`)
+cargo check --locked --manifest-path wasm-check/Cargo.toml --target wasm32-unknown-unknown
+# Leaf feature set (kernel without features)
+cargo check --locked --manifest-path wasm-check/Cargo.toml --target wasm32-unknown-unknown --no-default-features
+# Runtime test in Node; needs wasm-bindgen-cli 0.2.114, matching the locked wasm-bindgen
+CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER=wasm-bindgen-test-runner \
+  cargo test --locked --manifest-path wasm-check/Cargo.toml --target wasm32-unknown-unknown --test wasm_runtime
+```
+
+`wasm-check/Cargo.toml` selects the JS randomness backends (`getrandom` 0.3 `wasm_js`, `uuid`
+`js`) that any wasm32-unknown-unknown consumer of kernel must choose. Kernel itself does not.
+
+Upstream checks for the kernel crate, as `.github/workflows/build.yml` runs them:
+
+```bash
+cargo nextest run --locked -p delta_kernel --all-features -E 'not test(read_table_version_hdfs)'
+cargo test --locked -p delta_kernel --all-features --doc
+cargo clippy --locked -p delta_kernel --benches --tests --all-features -- -D warnings
+cargo +nightly fmt -- --check
+cargo +nightly fmt --manifest-path wasm-check/Cargo.toml -- --check
+```
+
+## Rebasing onto a newer upstream
+
+- Look for the gated calls with `rg 'AXON\('`. Drop the wasm32 gate once upstream compiles for
+  `wasm32-unknown-unknown` without it. Drop the accessor if upstream exposes an equivalent, and
+  update Axon to match.
+- Regenerate `wasm-check/Cargo.lock` from the root lock so versions match upstream's:
+  `cp Cargo.lock wasm-check/Cargo.lock`, then run
+  `cargo test --manifest-path wasm-check/Cargo.toml --target wasm32-unknown-unknown --no-run`
+  without `--locked`. Cargo prunes unused packages and adds only `wasm-bindgen-test` and its
+  dependencies. Keep `wasm-bindgen-test` and the CI `wasm-bindgen-cli` version paired with the
+  locked `wasm-bindgen`.
+- Keep the workflow toolchain at or above the kernel `rust-version`.
