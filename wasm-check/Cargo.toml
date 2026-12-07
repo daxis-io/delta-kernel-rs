@@ -1,0 +1,41 @@
+[package]
+name = "delta-kernel-wasm-check"
+description = "Compile-only downstream consumer that checks delta_kernel builds for wasm32-unknown-unknown."
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.95"
+license = "Apache-2.0"
+publish = false
+
+# A standalone workspace, like `integration-tests/`: a downstream consumer outside the root
+# workspace, so root `--workspace` commands and feature unification are unaffected.
+[workspace]
+
+[features]
+default = ["coordinator"]
+# Planning APIs used by Axon's scan coordinator, which enables kernel `internal-api`. Without it,
+# this crate builds kernel with no features at all, as Axon's scan leaf does.
+coordinator = ["delta_kernel/internal-api"]
+# Axon's scan leaf on kernel's Arrow-only pieces: Arrow 60 compute, `ArrowEngineData`, the Arrow
+# evaluator and the strict Parquet read plan, with `parquet` limited to its `arrow` feature. No
+# Parquet I/O, object_store, default engine, Tokio or TLS. Combine with `--no-default-features` for
+# the leaf's exact kernel feature set.
+arrow-leaf = ["delta_kernel/parquet-read-plan", "dep:bytes"]
+
+[dependencies]
+# Without `arrow-leaf`, no Arrow and no engine: Axon's coordinator planning types need neither.
+delta_kernel = { path = "../kernel", default-features = false }
+url = "2"
+# In-memory Parquet files for the `arrow-leaf` runtime checks.
+bytes = { version = "1", optional = true }
+
+# wasm32-unknown-unknown has no OS randomness source. As Axon does, select the JS backends for
+# kernel's `rand` (getrandom 0.3) and `uuid` dependencies.
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+getrandom = { version = "0.3", features = ["wasm_js"] }
+uuid = { version = "1", features = ["js"] }
+
+# `tests/wasm_runtime.rs` runs under `wasm-bindgen-test-runner`. This version requires
+# `wasm-bindgen =0.2.114`, the locked version; the runner (`wasm-bindgen-cli`) must match it.
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dev-dependencies]
+wasm-bindgen-test = "=0.3.64"

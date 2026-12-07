@@ -18,9 +18,9 @@ use crate::arrow::compute::cast;
 use crate::arrow::datatypes::{
     DataType as ArrowDataType, Field as ArrowField, FieldRef, Schema as ArrowSchema,
 };
+use crate::engine::arrow_conversion::PARQUET_FIELD_ID_META_KEY;
 use crate::engine::ensure_data_types::{DataTypeCompat, ValidationMode, ensure_data_types};
 use crate::error::KernelError;
-use crate::parquet::arrow::PARQUET_FIELD_ID_META_KEY;
 use crate::schema::{
     ArrayType, ColumnMetadataKey, DataType, FILE_FIELDS, MapType, Schema, StructField,
 };
@@ -93,6 +93,15 @@ fn transform_struct(
 ) -> KernelResult<StructArray> {
     let (input_fields, arrow_cols, nulls) = struct_array.clone().into_parts();
     let input_col_count = arrow_cols.len();
+    // AXON(arrow-only): `zip` below stops at the shorter side. The check after it catches extra
+    // columns; this one catches missing ones, which otherwise came back short instead of failing.
+    let target_fields: Vec<_> = target_fields.collect();
+    if target_fields.len() > input_col_count {
+        return Err(KernelError::generic(format!(
+            "Data has {input_col_count} columns, but the target schema has {} fields",
+            target_fields.len()
+        )));
+    }
     let result_iter = arrow_cols
         .into_iter()
         .zip(input_fields.iter())
@@ -554,11 +563,11 @@ mod apply_schema_validation_tests {
         TimestampMicrosecondType,
     };
     use crate::arrow::error::ArrowError;
+    use crate::engine::arrow_conversion::PARQUET_FIELD_ID_META_KEY;
     #[cfg(feature = "udt-in-dev")]
     use crate::engine::arrow_conversion::TryIntoArrow as _;
     use crate::engine::arrow_utils::{ReorderIndex, list_type_with_element, reorder_struct_array};
     use crate::engine::test_utils::{ListFlavor, struct_list_fixture_as};
-    use crate::parquet::arrow::PARQUET_FIELD_ID_META_KEY;
     use crate::schema::{
         ColumnMetadataKey, DataType, MetadataValue, StructField, StructType, schema,
     };

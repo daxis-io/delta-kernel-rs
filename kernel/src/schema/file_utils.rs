@@ -71,8 +71,9 @@ pub(crate) fn validate_file_type_feature_support(tc: &TableConfiguration) -> Ker
 /// The parts of a schema that lead to `file` values: each `file`, and the structs, arrays and maps
 /// that contain one. Other fields are left out, so validating and writing `file` values walk only
 /// these paths.
-// Validating and writing `file` values, the only users, need `default-engine-base`.
-#[cfg(feature = "default-engine-base")]
+// Validating and writing `file` values, the only users, need the Parquet helpers
+// (`default-engine-base` or `parquet-read-plan`).
+#[cfg(any(feature = "default-engine-base", feature = "parquet-read-plan"))]
 #[derive(Debug)]
 pub(crate) enum FilePaths {
     File,
@@ -83,7 +84,7 @@ pub(crate) enum FilePaths {
     Map(Box<FilePaths>),
 }
 
-#[cfg(feature = "default-engine-base")]
+#[cfg(any(feature = "default-engine-base", feature = "parquet-read-plan"))]
 impl FilePaths {
     /// Returns the paths to the `file` values in `schema`, or `None` if it has none. Each field is
     /// visited once. Fails if a map key contains a `file`.
@@ -205,7 +206,7 @@ mod tests {
 
     /// Building the paths to `file` values fails for a map whose key contains a `file`, which a
     /// table schema never has.
-    #[cfg(feature = "default-engine-base")]
+    #[cfg(any(feature = "default-engine-base", feature = "parquet-read-plan"))]
     #[rstest]
     #[case::file_key(MapType::new(DataType::file_type(), DataType::STRING, true))]
     #[case::array_of_files_key(MapType::new(

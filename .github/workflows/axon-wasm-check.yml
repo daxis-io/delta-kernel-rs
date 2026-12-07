@@ -1,0 +1,123 @@
+name: axon-wasm-check
+
+# Fork-only (daxis-io): compile and run the downstream wasm-check crate for wasm32-unknown-unknown,
+# lint kernel's Arrow-only feature sets without default features, and check that upstream's feature
+# sets resolve exactly as at upstream v0.31.0. See AXON.md. Restrict push to long-lived branches to avoid duplicate CI runs. See .github/CLAUDE.md.
+on:
+  push:
+    branches: [main, "axon/kernel-*"]
+  pull_request:
+  merge_group:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref || github.run_id }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_PROFILE_DEV_DEBUG: "0"
+
+jobs:
+  wasm-check:
+    name: wasm32 downstream check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - name: Install Rust 1.95.0 with clippy
+        uses: actions-rust-lang/setup-rust-toolchain@150fca883cd4034361b621bd4e6a9d34e5143606 # v1.15.4
+        with:
+          cache: false
+          toolchain: 1.95.0
+          components: clippy
+      - name: Add the wasm32 target
+        run: rustup target add --toolchain 1.95.0 wasm32-unknown-unknown
+      # Kernel's `stacker` dependency builds `psm`, which assembles wasm32 code with clang and
+      # archives it with llvm-ar.
+      - name: Install clang and llvm-ar for wasm32 build scripts
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends clang llvm
+          clang_path="$(command -v clang)"
+          llvm_ar_path="$(command -v llvm-ar)"
+          echo "CC_wasm32_unknown_unknown=$clang_path" >> "$GITHUB_ENV"
+          echo "AR_wasm32_unknown_unknown=$llvm_ar_path" >> "$GITHUB_ENV"
+      - name: check coordinator feature set (kernel internal-api)
+        run: cargo +1.95.0 check --locked --manifest-path wasm-check/Cargo.toml --target wasm32-unknown-unknown
+      - name: check leaf feature set (kernel without features)
+        run: cargo +1.95.0 check --locked --manifest-path wasm-check/Cargo.toml --target wasm32-unknown-unknown --no-default-features
+      - name: check Arrow-only leaf feature set (kernel parquet-read-plan)
+        run: |
+          cargo +1.95.0 check --locked --manifest-path wasm-check/Cargo.toml --target wasm32-unknown-unknown --no-default-features --features arrow-leaf
+          cargo +1.95.0 check --locked --manifest-path wasm-check/Cargo.toml --target wasm32-unknown-unknown --features arrow-leaf
+      - name: lint all feature sets
+        run: |
+          cargo +1.95.0 clippy --locked --manifest-path wasm-check/Cargo.toml --target wasm32-unknown-unknown --tests -- -D warnings
+          cargo +1.95.0 clippy --locked --manifest-path wasm-check/Cargo.toml --target wasm32-unknown-unknown --tests --no-default-features -- -D warnings
+          cargo +1.95.0 clippy --locked --manifest-path wasm-check/Cargo.toml --target wasm32-unknown-unknown --tests --no-default-features --features arrow-leaf -- -D warnings
+          cargo +1.95.0 clippy --locked --manifest-path wasm-check/Cargo.toml --target wasm32-unknown-unknown --tests --features arrow-leaf -- -D warnings
+      - name: run the Arrow-only leaf tests natively
+        run: cargo +1.95.0 test --locked --manifest-path wasm-check/Cargo.toml --no-default-features --features arrow-leaf
+      # The runner version must match the locked `wasm-bindgen`.
+      - name: Install wasm-bindgen-test-runner
+        run: cargo +1.95.0 install --locked wasm-bindgen-cli --version 0.2.114
+      - name: run wasm32 runtime tests in Node
+        env:
+          CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER: wasm-bindgen-test-runner
+        run: |
+          cargo +1.95.0 test --locked --manifest-path wasm-check/Cargo.toml --target wasm32-unknown-unknown --test wasm_runtime
+          cargo +1.95.0 test --locked --manifest-path wasm-check/Cargo.toml --target wasm32-unknown-unknown --no-default-features --features arrow-leaf --test arrow_leaf
+
+  arrow-only-lint:
+    name: kernel Arrow-only clippy (no default features)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - name: Install minimal stable with clippy
+        uses: actions-rust-lang/setup-rust-toolchain@150fca883cd4034361b621bd4e6a9d34e5143606 # v1.15.4
+        with:
+          cache: false
+          toolchain: stable
+          components: clippy
+      # Each set builds kernel alone, so no other package can add features through unification.
+      - name: lint kernel with no default features and arrow-only feature sets
+        run: |
+          cargo clippy --locked -p delta_kernel --lib --no-default-features --features arrow-only -- -D warnings
+          cargo clippy --locked -p delta_kernel --lib --no-default-features --features arrow-only,arrow-conversion -- -D warnings
+          cargo clippy --locked -p delta_kernel --lib --no-default-features --features arrow-only,arrow-expression -- -D warnings
+          cargo clippy --locked -p delta_kernel --lib --no-default-features --features parquet-read-plan -- -D warnings
+          cargo clippy --locked -p delta_kernel --lib --no-default-features --features parquet-read-plan,internal-api -- -D warnings
+
+  feature-parity:
+    name: native feature parity with upstream v0.31.0
+    runs-on: ubuntu-latest
+    steps:
+      # The full history includes the upstream v0.31.0 commit the script compares against.
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install minimal stable
+        uses: actions-rust-lang/setup-rust-toolchain@150fca883cd4034361b621bd4e6a9d34e5143606 # v1.15.4
+        with:
+          cache: false
+          toolchain: stable
+      - name: compare resolved features of upstream CI feature sets
+        run: .github/scripts/axon-feature-parity.sh
+      # Negative control: the self-test injects a fork-only kernel feature into the production FFI
+      # row and must report it (exit 1). Any other status fails the job.
+      - name: check that the parity check detects a leaked kernel feature
+        run: |
+          status=0
+          .github/scripts/axon-feature-parity.sh --self-test || status=$?
+          if [ "$status" -ne 1 ]; then
+            echo "The parity self-test exited $status instead of reporting the injected feature" >&2
+            exit 1
+          fi

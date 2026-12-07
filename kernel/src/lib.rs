@@ -76,11 +76,9 @@ extern crate self as delta_kernel;
 
 use std::any::Any;
 use std::cmp::Ordering;
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 use std::fs::DirEntry;
 use std::ops::Range;
 use std::sync::Arc;
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 use std::time::SystemTime;
 
 use bytes::Bytes;
@@ -141,7 +139,7 @@ pub(crate) mod row_tracking;
 pub(crate) mod clustering;
 
 mod arrow_compat;
-#[cfg(any(feature = "arrow-59", feature = "arrow-60"))]
+#[cfg(any(feature = "arrow-59", feature = "arrow-60", feature = "arrow-only"))]
 pub use arrow_compat::*;
 
 #[cfg(feature = "internal-api")]
@@ -277,7 +275,17 @@ impl PartialOrd for FileMeta {
     }
 }
 
+// AXON(wasm32): `Url::from_file_path` does not exist on wasm32-unknown-unknown.
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+fn local_file_url(path: &std::path::Path) -> KernelResult<Url> {
+    Url::from_file_path(path).map_err(|_| KernelError::generic(format!("Invalid path: {path:?}")))
+}
+
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+fn local_file_url(path: &std::path::Path) -> KernelResult<Url> {
+    Err(KernelError::generic(format!("Invalid path: {path:?}")))
+}
+
 impl TryFrom<DirEntry> for FileMeta {
     type Error = KernelError;
 
@@ -289,8 +297,7 @@ impl TryFrom<DirEntry> for FileMeta {
             .map_err(|_| {
                 KernelError::generic("Failed to convert file timestamp to milliseconds")
             })?;
-        let location = Url::from_file_path(ent.path())
-            .map_err(|_| KernelError::generic(format!("Invalid path: {:?}", ent.path())))?;
+        let location = local_file_url(&ent.path())?;
         let last_modified = last_modified.as_millis().try_into().map_err(|_| {
             KernelError::generic(format!(
                 "Failed to convert file modification time {:?} into i64",

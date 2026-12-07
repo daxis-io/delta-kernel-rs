@@ -8,7 +8,7 @@ use std::str::Utf8Error;
 use delta_kernel_derive::internal_api;
 
 use crate::Version;
-#[cfg(feature = "default-engine-base")]
+#[cfg(feature = "arrow-conversion")]
 use crate::arrow::error::ArrowError;
 #[cfg(feature = "default-engine-base")]
 use crate::object_store;
@@ -253,7 +253,8 @@ pub enum KernelError {
     },
 
     /// An error performing operations on arrow data
-    #[cfg(feature = "default-engine-base")]
+    // AXON(arrow-only): gated on the Arrow conversions rather than `default-engine-base`.
+    #[cfg(feature = "arrow-conversion")]
     #[error(transparent)]
     Arrow(ArrowError),
 
@@ -309,7 +310,7 @@ pub enum KernelError {
     InternalError(String),
 
     /// An error enountered while working with parquet data
-    #[cfg(feature = "default-engine-base")]
+    #[cfg(any(feature = "default-engine-base", feature = "parquet-read-plan"))]
     #[error("Arrow error: {0}")]
     Parquet(#[from] crate::parquet::errors::ParquetError),
 
@@ -763,7 +764,7 @@ from_with_backtrace!(
     (std::io::Error, IOError)
 );
 
-#[cfg(feature = "default-engine-base")]
+#[cfg(feature = "arrow-conversion")]
 impl From<ArrowError> for KernelError {
     fn from(value: ArrowError) -> Self {
         Self::Arrow(value).with_backtrace()

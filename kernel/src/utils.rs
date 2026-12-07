@@ -75,9 +75,6 @@ pub(crate) fn try_parse_uri(uri: impl AsRef<str>) -> KernelResult<Url> {
     let uri = uri.as_ref();
     let uri_type = resolve_uri_type(uri)?;
     let url = match uri_type {
-        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-        UriType::LocalPath(_) => return Err(KernelError::invalid_table_location(uri)),
-        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
         UriType::LocalPath(path) => {
             if !path.exists() {
                 // When we support writes, create a directory if we can
@@ -94,6 +91,12 @@ pub(crate) fn try_parse_uri(uri: impl AsRef<str>) -> KernelResult<Url> {
                 let msg = format!("Invalid table location: {uri} Error: {err:?}");
                 KernelError::InvalidTableLocation(msg)
             })?;
+            // AXON(wasm32): `Url::from_directory_path` does not exist on wasm32-unknown-unknown.
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+            return Err(KernelError::InvalidTableLocation(format!(
+                "local paths unsupported on wasm32-unknown-unknown: {path:?}"
+            )));
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
             Url::from_directory_path(path.clone()).map_err(|_| {
                 let msg = format!(
                     "Could not construct a URL from canonicalized path: {path:?}.\n\
@@ -140,6 +143,7 @@ fn resolve_uri_type(table_uri: impl AsRef<str>) -> KernelResult<UriType> {
     if let Ok(url) = Url::parse(&table_uri) {
         let scheme = url.scheme().to_string();
         if url.scheme() == "file" {
+            // AXON(wasm32): `Url::to_file_path` does not exist on wasm32-unknown-unknown.
             #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
             return Err(KernelError::invalid_table_location(table_uri));
             #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]

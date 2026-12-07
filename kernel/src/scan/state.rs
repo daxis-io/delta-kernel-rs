@@ -16,7 +16,9 @@ use crate::engine_data::{FilteredRowVisitor, GetData, RowIndexIterator, TypedGet
 use crate::scan::get_transform_for_row;
 use crate::schema::{ColumnName, ColumnNamesAndTypes, DataType, Schema, SchemaRef};
 use crate::utils::require;
-use crate::{Engine, EngineData, ExpressionRef, KernelError, KernelResult, Result};
+use crate::{
+    Engine, EngineData, EvaluationHandler, ExpressionRef, KernelError, KernelResult, Result,
+};
 
 /// Deletion-vector metadata used by an engine to materialize a selection vector.
 ///
@@ -40,6 +42,15 @@ pub struct Stats {
 }
 
 impl DvInfo {
+    /// Returns the file's deletion vector descriptor, or `None` if the file has no deletion vector.
+    ///
+    /// The descriptor carries the storage type, encoded location, offset, size and cardinality
+    /// exactly as the Delta log recorded them; this does not read the deletion vector itself. Use
+    /// [`DeletionVectorDescriptor::absolute_path`] with the table root to locate a stored vector.
+    pub fn deletion_vector_descriptor(&self) -> Option<&DeletionVectorDescriptor> {
+        self.deletion_vector.as_ref()
+    }
+
     /// Returns the number of rows the deletion vector removes, or `None` if there is no deletion
     /// vector. This reads the descriptor metadata without loading the deletion vector.
     ///
@@ -101,6 +112,9 @@ impl DvInfo {
 
 /// utility function for applying a transform expression to convert data from physical to logical
 /// format
+///
+/// Uses the engine's [`EvaluationHandler`]; see [`transform_to_logical_with_handler`]. Without a
+/// transform, the engine is not consulted.
 pub fn transform_to_logical(
     engine: &dyn Engine,
     physical_data: Box<dyn EngineData>,
@@ -108,9 +122,38 @@ pub fn transform_to_logical(
     logical_schema: &Schema,
     transform: Option<ExpressionRef>,
 ) -> KernelResult<Box<dyn EngineData>> {
+    let Some(transform) = transform else {
+        return Ok(physical_data);
+    };
+    transform_to_logical_with_handler(
+        engine.evaluation_handler().as_ref(),
+        physical_data,
+        physical_schema,
+        logical_schema,
+        Some(transform),
+    )
+}
+
+/// Converts one batch of a data file from physical to logical form with an [`EvaluationHandler`]
+/// alone, for readers that decode data files without a full [`Engine`].
+///
+/// `physical_data` must already be aligned to `physical_schema`, the scan's
+/// [`physical_schema`](crate::scan::Scan::physical_schema): the requested physical columns in
+/// order, with missing nullable columns filled with nulls. `engine::parquet_read_plan` (feature
+/// `parquet-read-plan`) produces such batches from decoded Parquet. `transform` is the file's
+/// transform from scan metadata ([`ScanFile::transform`]); it adds partition values and renames
+/// physical columns to logical ones. `None` returns `physical_data` unchanged.
+///
+/// AXON(arrow-only): `transform_to_logical` without the `Engine` requirement.
+pub fn transform_to_logical_with_handler(
+    evaluation_handler: &dyn EvaluationHandler,
+    physical_data: Box<dyn EngineData>,
+    physical_schema: &SchemaRef,
+    logical_schema: &Schema,
+    transform: Option<ExpressionRef>,
+) -> KernelResult<Box<dyn EngineData>> {
     match transform {
-        Some(transform) => engine
-            .evaluation_handler()
+        Some(transform) => evaluation_handler
             .new_expression_evaluator(
                 physical_schema.clone(),
                 transform,
@@ -141,6 +184,14 @@ pub struct ScanFile {
     pub partition_values: HashMap<String, String>,
 }
 
+impl ScanFile {
+    /// Returns this file's deletion vector descriptor, or `None` if the file has no deletion
+    /// vector. Equivalent to [`DvInfo::deletion_vector_descriptor`] on [`Self::dv_info`].
+    pub fn deletion_vector_descriptor(&self) -> Option<&DeletionVectorDescriptor> {
+        self.dv_info.deletion_vector_descriptor()
+    }
+}
+
 pub type ScanCallback<T> = fn(context: &mut T, scan_file: ScanFile);
 
 /// Request that the kernel call a callback on each valid file that needs to be read for the
@@ -149,7 +200,8 @@ pub type ScanCallback<T> = fn(context: &mut T, scan_file: ScanFile);
 /// The arguments to the callback are:
 /// * `context`: an `&mut context` argument. this can be anything that engine needs to pass through
 ///   to each call
-/// * `scan_file`: a [`ScanFile`] struct with all the information about the file
+/// * `scan_file`: a [`ScanFile`] struct with all the information about the file. Its
+///   [`ScanFile::deletion_vector_descriptor`] borrows the file's deletion vector descriptor.
 ///
 /// ## Context
 /// A note on the `context`. This can be any value the engine wants. This function takes ownership
@@ -242,13 +294,119 @@ impl<T> FilteredRowVisitor for ScanFileVisitor<'_, T> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use rstest::rstest;
 
-    use crate::KernelError;
     use crate::actions::deletion_vector::{DeletionVectorDescriptor, DeletionVectorStorageType};
+    use crate::arrow::array::{AsArray as _, Int32Array, RecordBatch};
+    use crate::arrow::datatypes::{
+        DataType as ArrowDataType, Field as ArrowField, Int32Type, Schema as ArrowSchema,
+    };
+    use crate::engine::PanicEngine;
+    use crate::engine::arrow_data::ArrowEngineData;
+    use crate::engine::arrow_expression::ArrowEvaluationHandler;
+    use crate::engine::sync::SyncEngine;
+    use crate::expressions::{Expression, ExpressionStructPatchBuilder, lit};
     use crate::scan::COMMIT_READ_SCHEMA;
-    use crate::scan::state::{DvInfo, ScanFile};
+    use crate::scan::state::{
+        DvInfo, ScanFile, transform_to_logical, transform_to_logical_with_handler,
+    };
     use crate::scan::test_utils::{add_batch_simple, run_with_validate_callback};
+    use crate::schema::{DataType, StructField, StructType};
+    use crate::{EngineData, KernelError, KernelResult};
+
+    /// Without a transform the physical batch is returned as is, and the engine is never asked
+    /// for an evaluation handler.
+    #[test]
+    fn transform_to_logical_without_transform_does_not_touch_the_engine() {
+        let schema = ArrowSchema::new(vec![ArrowField::new("a", ArrowDataType::Int32, true)]);
+        let column = Arc::new(Int32Array::from(vec![1, 2, 3]));
+        let batch = RecordBatch::try_new(schema.into(), vec![column]).unwrap();
+        let physical_schema = Arc::new(StructType::new_unchecked([StructField::nullable(
+            "a",
+            DataType::INTEGER,
+        )]));
+        let data = transform_to_logical(
+            &PanicEngine,
+            Box::new(ArrowEngineData::new(batch.clone())),
+            &physical_schema,
+            &physical_schema,
+            None,
+        )
+        .unwrap();
+        let data = ArrowEngineData::try_from_engine_data(data).unwrap();
+        assert_eq!(data.record_batch(), &batch);
+    }
+
+    /// A physical column `col-1` becomes logical `id`, and a partition literal is inserted after
+    /// it, as a column-mapped, partitioned table's per-file transform does.
+    #[rstest]
+    fn transform_to_logical_with_handler_matches_engine_path(
+        #[values(true, false)] with_transform: bool,
+    ) {
+        let physical_schema = Arc::new(StructType::new_unchecked([StructField::nullable(
+            "col-1",
+            DataType::INTEGER,
+        )]));
+        let (logical_schema, transform) = if with_transform {
+            let schema = StructType::new_unchecked([
+                StructField::nullable("id", DataType::INTEGER),
+                StructField::nullable("part", DataType::INTEGER),
+            ]);
+            let patch = ExpressionStructPatchBuilder::new().insert_after("col-1", lit(7));
+            (
+                schema,
+                Some(Arc::new(Expression::struct_patch(patch).unwrap())),
+            )
+        } else {
+            (physical_schema.as_ref().clone(), None)
+        };
+        let physical_batch = || -> Box<dyn EngineData> {
+            let schema =
+                ArrowSchema::new(vec![ArrowField::new("col-1", ArrowDataType::Int32, true)]);
+            let column = Arc::new(Int32Array::from(vec![1, 2, 3]));
+            let batch = RecordBatch::try_new(schema.into(), vec![column]).unwrap();
+            Box::new(ArrowEngineData::new(batch))
+        };
+
+        let with_handler = transform_to_logical_with_handler(
+            &ArrowEvaluationHandler,
+            physical_batch(),
+            &physical_schema,
+            &logical_schema,
+            transform.clone(),
+        )
+        .unwrap();
+        let with_engine = transform_to_logical(
+            &SyncEngine::new(),
+            physical_batch(),
+            &physical_schema,
+            &logical_schema,
+            transform,
+        )
+        .unwrap();
+
+        let with_handler = ArrowEngineData::try_from_engine_data(with_handler).unwrap();
+        let with_engine = ArrowEngineData::try_from_engine_data(with_engine).unwrap();
+        assert_eq!(with_handler.record_batch(), with_engine.record_batch());
+        let batch = with_handler.record_batch();
+        let names: Vec<_> = batch
+            .schema()
+            .fields()
+            .iter()
+            .map(|f| f.name().clone())
+            .collect();
+        let first: Vec<_> = batch.column(0).as_primitive::<Int32Type>().iter().collect();
+        assert_eq!(first, [Some(1), Some(2), Some(3)]);
+        if with_transform {
+            assert_eq!(names, ["id", "part"]);
+            let part: Vec<_> = batch.column(1).as_primitive::<Int32Type>().iter().collect();
+            assert_eq!(part, [Some(7), Some(7), Some(7)]);
+        } else {
+            assert_eq!(names, ["col-1"]);
+        }
+    }
 
     #[rstest]
     #[case::negative(-1)]
@@ -267,6 +425,54 @@ mod tests {
         assert_eq!(
             error.to_string(),
             "Deletion Vector error: cardinality must be non-negative"
+        );
+    }
+
+    #[test]
+    fn deletion_vector_descriptor_is_none_without_vector() {
+        let dv_info = DvInfo::default();
+        assert_eq!(dv_info.deletion_vector_descriptor(), None);
+    }
+
+    #[rstest]
+    #[case::inline(DeletionVectorDescriptor::try_new(
+        DeletionVectorStorageType::Inline,
+        "^Bg9^0rr910000000000iXQKl0rr91000005c8Xg##093",
+        None,
+        34,
+        1,
+    ))]
+    #[case::relative_uuid(DeletionVectorDescriptor::try_new(
+        DeletionVectorStorageType::PersistedRelative,
+        "ab^-aqEH.-t@S}K{vb[*k^",
+        Some(4),
+        40,
+        6,
+    ))]
+    #[case::absolute_path(DeletionVectorDescriptor::try_new(
+        DeletionVectorStorageType::PersistedAbsolute,
+        "s3://mytable/deletion_vector_d2c639aa-8816-431a-aaf6-d3fe2512ff61.bin",
+        Some(1),
+        36,
+        2,
+    ))]
+    fn deletion_vector_descriptor_borrows_stored_descriptor(
+        #[case] descriptor: KernelResult<DeletionVectorDescriptor>,
+    ) {
+        let descriptor = descriptor.unwrap();
+        let dv_info = DvInfo::from(descriptor.clone());
+
+        let borrowed = dv_info.deletion_vector_descriptor().unwrap();
+
+        assert_eq!(borrowed, &descriptor);
+        assert!(std::ptr::eq(
+            borrowed,
+            dv_info.deletion_vector.as_ref().unwrap()
+        ));
+        assert!(dv_info.has_vector());
+        assert_eq!(
+            dv_info.cardinality().unwrap(),
+            Some(descriptor.cardinality as u64)
         );
     }
 
@@ -340,6 +546,19 @@ mod tests {
         assert_eq!(scan_file.partition_values.get("non-existent"), None);
         assert_eq!(scan_file.dv_info.cardinality().unwrap(), Some(2_u64));
         assert!(scan_file.dv_info.deletion_vector.is_some());
+        let descriptor = scan_file.deletion_vector_descriptor().unwrap();
+        assert_eq!(
+            descriptor.storage_type,
+            DeletionVectorStorageType::PersistedRelative
+        );
+        assert_eq!(descriptor.path_or_inline_dv, "vBn[lx{q8@P<9BNH/isA");
+        assert_eq!(descriptor.offset, Some(1));
+        assert_eq!(descriptor.size_in_bytes, 36);
+        assert_eq!(descriptor.cardinality, 2);
+        assert!(std::ptr::eq(
+            descriptor,
+            scan_file.dv_info.deletion_vector.as_ref().unwrap()
+        ));
         let dv = scan_file.dv_info.deletion_vector.unwrap();
         assert_eq!(dv.legacy_unique_id(), "uvBn[lx{q8@P<9BNH/isA@1");
         assert!(scan_file.transform.is_none());

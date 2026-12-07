@@ -5,19 +5,49 @@
 
 mod cancellable_engine;
 pub(crate) use cancellable_engine::CancellableEngine;
-#[cfg(feature = "arrow-expression")]
+// AXON(arrow-only): items that need the `parquet` crate are gated on its presence rather than
+// on `arrow-expression` alone, which no longer implies Parquet.
+#[cfg(all(
+    feature = "arrow-expression",
+    any(
+        feature = "arrow-59",
+        feature = "arrow-60",
+        feature = "parquet-read-plan"
+    )
+))]
 use delta_kernel_derive::internal_api;
 
-#[cfg(feature = "arrow-expression")]
+#[cfg(all(
+    feature = "arrow-expression",
+    any(
+        feature = "arrow-59",
+        feature = "arrow-60",
+        feature = "parquet-read-plan"
+    )
+))]
 use crate::parquet::arrow::arrow_reader::ArrowReaderOptions;
-#[cfg(feature = "arrow-expression")]
+#[cfg(all(
+    feature = "arrow-expression",
+    any(
+        feature = "arrow-59",
+        feature = "arrow-60",
+        feature = "parquet-read-plan"
+    )
+))]
 use crate::parquet::arrow::arrow_writer::ArrowWriterOptions;
 
 /// Returns the standard [`ArrowReaderOptions`] for all default engine parquet reads.
 ///
 /// Skipping the embedded Arrow IPC schema avoids dependence on Arrow-specific metadata and
 /// ensures that type resolution is driven by the kernel schema rather than the file's schema.
-#[cfg(feature = "arrow-expression")]
+#[cfg(all(
+    feature = "arrow-expression",
+    any(
+        feature = "arrow-59",
+        feature = "arrow-60",
+        feature = "parquet-read-plan"
+    )
+))]
 #[internal_api]
 pub(crate) fn reader_options() -> ArrowReaderOptions {
     ArrowReaderOptions::new().with_skip_arrow_metadata(true)
@@ -27,7 +57,15 @@ pub(crate) fn reader_options() -> ArrowReaderOptions {
 ///
 /// Omitting the Arrow IPC schema from the file metadata keeps Delta files interoperable with
 /// non-Arrow readers and avoids encoding Arrow-specific type information.
-#[cfg(feature = "arrow-expression")]
+#[cfg(all(
+    feature = "arrow-expression",
+    any(
+        feature = "arrow-59",
+        feature = "arrow-60",
+        feature = "parquet-read-plan"
+    )
+))]
+#[cfg_attr(not(feature = "default-engine-base"), allow(dead_code))]
 #[internal_api]
 pub(crate) fn writer_options() -> ArrowWriterOptions {
     ArrowWriterOptions::new().with_skip_arrow_metadata(true)
@@ -62,14 +100,40 @@ pub use parquet_file_type::{FileGroup, file_groups};
 #[cfg(feature = "arrow-conversion")]
 pub mod arrow_conversion;
 
-#[cfg(all(feature = "arrow-expression", feature = "default-engine-base"))]
+// AXON(arrow-only): the Arrow data and evaluation modules need only Arrow compute, so they also
+// compile with `arrow-only` + `arrow-expression`. Pre-existing feature sets compile them exactly
+// when upstream does (with `default-engine-base`).
+#[cfg(any(
+    feature = "default-engine-base",
+    all(feature = "arrow-only", feature = "arrow-expression")
+))]
 pub mod arrow_expression;
-#[cfg(all(feature = "default-engine-base", feature = "internal-api"))]
+#[cfg(all(
+    feature = "internal-api",
+    any(
+        feature = "default-engine-base",
+        all(feature = "arrow-only", feature = "arrow-expression")
+    )
+))]
 pub mod arrow_utils;
-#[cfg(all(feature = "default-engine-base", not(feature = "internal-api")))]
+#[cfg(all(
+    not(feature = "internal-api"),
+    any(
+        feature = "default-engine-base",
+        all(feature = "arrow-only", feature = "arrow-expression")
+    )
+))]
 pub(crate) mod arrow_utils;
-#[cfg(all(feature = "default-engine-base", feature = "internal-api"))]
+#[cfg(all(
+    feature = "internal-api",
+    any(
+        feature = "default-engine-base",
+        all(feature = "arrow-only", feature = "arrow-expression")
+    )
+))]
 pub use self::arrow_utils::{parse_json, to_json_bytes};
+#[cfg(any(feature = "default-engine-base", feature = "parquet-read-plan"))]
+pub mod parquet_read_plan;
 
 // The plan executor support modules read Arrow data (`arrow_utils`, `arrow_data`), so they
 // require the Arrow engine base in addition to the declarative-plans IR.
@@ -90,14 +154,32 @@ mod test_delegating;
 #[cfg(any(test, feature = "test-utils"))]
 pub use test_delegating::{DelegatingEngine, PanicEngine};
 
-#[cfg(feature = "default-engine-base")]
+#[cfg(any(
+    feature = "default-engine-base",
+    all(feature = "arrow-only", feature = "arrow-expression")
+))]
 pub mod arrow_data;
-#[cfg(feature = "default-engine-base")]
+#[cfg(any(
+    feature = "default-engine-base",
+    all(feature = "arrow-only", feature = "arrow-expression")
+))]
 pub(crate) mod arrow_get_data;
 
-#[cfg(all(feature = "default-engine-base", feature = "internal-api"))]
+#[cfg(all(
+    feature = "internal-api",
+    any(
+        feature = "default-engine-base",
+        all(feature = "arrow-only", feature = "arrow-expression")
+    )
+))]
 pub mod ensure_data_types;
-#[cfg(all(feature = "default-engine-base", not(feature = "internal-api")))]
+#[cfg(all(
+    not(feature = "internal-api"),
+    any(
+        feature = "default-engine-base",
+        all(feature = "arrow-only", feature = "arrow-expression")
+    )
+))]
 pub(crate) mod ensure_data_types;
 #[cfg(feature = "default-engine-base")]
 // module is always pub; trait inside is gated by #[internal_api]
