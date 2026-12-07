@@ -419,6 +419,14 @@ jobs:
       - name: check without default features - kernel
         if: *run-fresh
         run: cargo check-no-default-kernel
+      - name: Check bare kernel for browser WASM
+        if: ${{ steps.reused.outcome != success && matrix.os == ubuntu-latest }}
+        env:
+          CC_wasm32_unknown_unknown: clang
+          AR_wasm32_unknown_unknown: llvm-ar
+        run: |
+          rustup target add wasm32-unknown-unknown
+          cargo check --locked -p delta_kernel --no-default-features --target wasm32-unknown-unknown
       # TODO(#3871): Consolidate minimal kernel feature checks into a shared configuration list.
       - name: check kernel test-utils feature-only build
         if: *run-fresh
