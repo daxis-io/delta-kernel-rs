@@ -1,13 +1,22 @@
 #!/usr/bin/env bash
 # Fork-only (daxis-io): checks that the feature sets upstream CI builds resolve to exactly the
 # package features they resolve to at upstream v0.31.0. The fork's new kernel features
-# (`arrow-only`, `parquet-read-plan`) may appear only where every feature is requested. See
-# AXON.md.
+# (`arrow-only`, `parquet-read-plan`) may appear only where kernel itself is built with every
+# feature. See AXON.md.
 #
-# Usage: .github/scripts/axon-feature-parity.sh [upstream-ref]
+# Usage: .github/scripts/axon-feature-parity.sh [--self-test] [upstream-ref]
 # The ref defaults to the v0.31.0 tag commit and must be present in the local repository.
+#
+# --self-test is a negative control: it compares only the FFI all-features set after injecting
+# `arrow-only` into the fork's resolved kernel features, so it must report a mismatch and exit
+# non-zero. An exit status of zero means the check cannot see a leaked kernel feature.
 set -euo pipefail
 
+self_test=false
+if [[ "${1:-}" == "--self-test" ]]; then
+  self_test=true
+  shift
+fi
 upstream_ref="${1:-33ffcb922ceee20428116c40514c760024cf3dc7}"
 new_kernel_features=(arrow-only parquet-read-plan)
 
@@ -20,37 +29,38 @@ cleanup() {
 trap cleanup EXIT
 git -C "$repo_root" worktree add --quiet --detach "$work_dir/upstream" "$upstream_ref"
 
-# Each entry is `name|cargo tree arguments`. Names ending in `all-features` may additionally carry
-# the fork's new kernel features.
+# Each entry is `name|kernel-all-features|cargo tree arguments`. Only entries whose middle field is
+# `yes` select kernel itself with `--all-features`, so only they may carry the fork's new kernel
+# features. A dependent crate's `--all-features` (such as the FFI's) must not enable them.
 feature_sets=(
   # build.yml: clippy, tests, docs and coverage with every feature
-  "workspace all-features|--workspace --all-features"
+  "workspace all-features|yes|--workspace --all-features"
   # build.yml: msrv-run-tests and the ffi/miri jobs' default builds
-  "workspace default|--workspace"
-  "kernel all-features|-p delta_kernel --all-features"
-  "ffi all-features|-p delta_kernel_ffi --all-features"
+  "workspace default|no|--workspace"
+  "kernel all-features|yes|-p delta_kernel --all-features"
+  "ffi all-features|no|-p delta_kernel_ffi --all-features"
   # build.yml: no-default-features split (cargo aliases in .cargo/config.toml)
-  "no-default kernel dependents|--workspace --no-default-features --exclude delta_kernel --exclude delta_kernel_ffi --exclude delta_kernel_derive --exclude delta_kernel_ffi_macros"
-  "no-default kernel|-p delta_kernel --no-default-features"
-  "no-default kernel leaves|-p delta_kernel_ffi -p delta_kernel_derive -p delta_kernel_ffi_macros --no-default-features"
-  "no-default engine + arrow|-p delta_kernel_default_engine --no-default-features --features arrow"
-  "kernel test-utils|-p delta_kernel --no-default-features --features test-utils"
-  "kernel test-utils + declarative-plans|-p delta_kernel --no-default-features --features test-utils,declarative-plans,vendored-protoc"
-  "kernel declarative-plans|-p delta_kernel --no-default-features --features declarative-plans,vendored-protoc"
-  "feature_tests native-tls|-p feature_tests --features default-engine-native-tls"
-  "feature_tests rustls|-p feature_tests --features default-engine-rustls"
-  "no-declarative-plans tests|-p delta_kernel -p acceptance --no-default-features --features internal-api,prettyprint,test-utils,integration-test,arrow,arrow-conversion,arrow-expression,schema-diff,check-constraints-in-dev,adaptive-metadata-in-dev,default-engine-base"
-  "ffi internal-api|-p delta_kernel_ffi --features internal-api"
-  "ffi c tests|-p delta_kernel_ffi --features default-engine-rustls,test-ffi,tracing,delta-kernel-unity-catalog,geo-type-in-dev,udt-in-dev"
-  "ffi miri|-p delta_kernel_ffi --features default-engine-rustls,delta-kernel-unity-catalog,declarative-plans,vendored-protoc,geo-type-in-dev"
+  "no-default kernel dependents|no|--workspace --no-default-features --exclude delta_kernel --exclude delta_kernel_ffi --exclude delta_kernel_derive --exclude delta_kernel_ffi_macros"
+  "no-default kernel|no|-p delta_kernel --no-default-features"
+  "no-default kernel leaves|no|-p delta_kernel_ffi -p delta_kernel_derive -p delta_kernel_ffi_macros --no-default-features"
+  "no-default engine + arrow|no|-p delta_kernel_default_engine --no-default-features --features arrow"
+  "kernel test-utils|no|-p delta_kernel --no-default-features --features test-utils"
+  "kernel test-utils + declarative-plans|no|-p delta_kernel --no-default-features --features test-utils,declarative-plans,vendored-protoc"
+  "kernel declarative-plans|no|-p delta_kernel --no-default-features --features declarative-plans,vendored-protoc"
+  "feature_tests native-tls|no|-p feature_tests --features default-engine-native-tls"
+  "feature_tests rustls|no|-p feature_tests --features default-engine-rustls"
+  "no-declarative-plans tests|no|-p delta_kernel -p acceptance --no-default-features --features internal-api,prettyprint,test-utils,integration-test,arrow,arrow-conversion,arrow-expression,schema-diff,check-constraints-in-dev,adaptive-metadata-in-dev,default-engine-base"
+  "ffi internal-api|no|-p delta_kernel_ffi --features internal-api"
+  "ffi c tests|no|-p delta_kernel_ffi --features default-engine-rustls,test-ffi,tracing,delta-kernel-unity-catalog,geo-type-in-dev,udt-in-dev"
+  "ffi miri|no|-p delta_kernel_ffi --features default-engine-rustls,delta-kernel-unity-catalog,declarative-plans,vendored-protoc,geo-type-in-dev"
   # Arrow version and Arrow interop combinations a downstream crate can select
-  "kernel arrow-60|-p delta_kernel --no-default-features --features arrow-60"
-  "kernel arrow-59|-p delta_kernel --no-default-features --features arrow-59"
-  "kernel arrow-60 + conversion|-p delta_kernel --no-default-features --features arrow-60,arrow-conversion"
-  "kernel arrow-59 + expression|-p delta_kernel --no-default-features --features arrow-59,arrow-expression"
-  "kernel arrow-60 + expression|-p delta_kernel --no-default-features --features arrow-60,arrow-expression"
-  "kernel arrow-59 + default-engine-base|-p delta_kernel --no-default-features --features arrow-59,default-engine-base"
-  "default engine arrow-59 + rustls|-p delta_kernel_default_engine --no-default-features --features arrow-59,rustls"
+  "kernel arrow-60|no|-p delta_kernel --no-default-features --features arrow-60"
+  "kernel arrow-59|no|-p delta_kernel --no-default-features --features arrow-59"
+  "kernel arrow-60 + conversion|no|-p delta_kernel --no-default-features --features arrow-60,arrow-conversion"
+  "kernel arrow-59 + expression|no|-p delta_kernel --no-default-features --features arrow-59,arrow-expression"
+  "kernel arrow-60 + expression|no|-p delta_kernel --no-default-features --features arrow-60,arrow-expression"
+  "kernel arrow-59 + default-engine-base|no|-p delta_kernel --no-default-features --features arrow-59,default-engine-base"
+  "default engine arrow-59 + rustls|no|-p delta_kernel_default_engine --no-default-features --features arrow-59,rustls"
 )
 
 # Prints `<package> <version> <features>` for every package in the resolved graph, without local
@@ -70,17 +80,31 @@ strip_new_kernel_features() {
   sed -E "/^delta_kernel v/ { s/(\[|,)($pattern)(,|\])/\1\3/g; s/,,/,/g; s/\[,/[/; s/,\]/]/; }"
 }
 
+# Simulates a leak for --self-test: adds `arrow-only` to the resolved kernel features.
+inject_new_kernel_feature() {
+  sed -E '/^delta_kernel v/ s/\[/[arrow-only,/; /^delta_kernel v/ s/,\]/]/'
+}
+
+if "$self_test"; then
+  feature_sets=("ffi all-features (self-test)|no|-p delta_kernel_ffi --all-features")
+fi
+
 failed=0
 for entry in "${feature_sets[@]}"; do
   name="${entry%%|*}"
+  rest="${entry#*|}"
+  kernel_all_features="${rest%%|*}"
   # Library builds resolve features without dev-dependencies; test builds unify them in (kernel's
   # dev-dependency on itself and on test_utils adds features). Compare both.
   for edges in "-e no-dev" ""; do
-    args="${entry#*|} $edges"
+    args="${rest#*|} $edges"
     if [[ -n "$edges" ]]; then label="$name (lib)"; else label="$name (tests)"; fi
     upstream="$(resolve "$work_dir/upstream" "$args")"
     fork="$(resolve "$repo_root" "$args")"
-    if [[ "$name" == *all-features ]]; then
+    if "$self_test"; then
+      fork="$(printf '%s\n' "$fork" | inject_new_kernel_feature)"
+    fi
+    if [[ "$kernel_all_features" == yes ]]; then
       fork="$(printf '%s\n' "$fork" | strip_new_kernel_features)"
     fi
     if diff_output="$(diff -u <(printf '%s\n' "$upstream") <(printf '%s\n' "$fork"))"; then
