@@ -601,3 +601,47 @@ async fn test_dv_update_stats_tight_bound(
 
     Ok(())
 }
+
+#[rstest::rstest]
+#[case::packed("cdf-table-with-cdc-and-dvs", 16, Some(43), &[1])]
+#[case::run("cdf-table-with-cdc-and-dvs", 24, Some(1), &[0,1,2,3,4,6])]
+#[case::inline_four("cdf-table-with-dv", 3, None, &[0,1,4,5])]
+#[case::inline_two("cdf-table-with-dv", 4, None, &[0,5])]
+fn standalone_decode_cdf_fixtures(
+    #[case] table: &str,
+    #[case] version: u64,
+    #[case] offset: Option<i32>,
+    #[case] expected: &[u64],
+) {
+    use delta_kernel::actions::deletion_vector::{
+        DeletionVectorDescriptor, DvDecodeLimits, DvFileFormat, decode_inline_deletion_vector,
+        decode_stored_deletion_vector,
+    };
+    // GIVEN: The actual Add descriptor from a committed CDF fixture.
+    let temp = test_utils::load_test_data("tests/data", table).unwrap();
+    let root = url::Url::from_directory_path(temp.path().join(table)).unwrap();
+    let descriptor: DeletionVectorDescriptor = read_actions_from_commit(&root, version, "add")
+        .unwrap()
+        .into_iter()
+        .filter_map(|mut add| add.as_object_mut().unwrap().remove("deletionVector"))
+        .map(|dv| serde_json::from_value::<DeletionVectorDescriptor>(dv).unwrap())
+        .find(|dv| dv.offset == offset)
+        .unwrap();
+    let limits = DvDecodeLimits::new(64, 10, 10);
+    // WHEN: The caller supplies precisely the indicated slices, or decodes the inline descriptor.
+    let rows = if let Some((url, range)) = descriptor.stored_range(&root).unwrap() {
+        let file = std::fs::read(url.to_file_path().unwrap()).unwrap();
+        let header = descriptor.stored_header_range(DvFileFormat::Delta).unwrap();
+        decode_stored_deletion_vector(
+            &file[header.start as usize..header.end as usize],
+            &file[range.start as usize..range.end as usize],
+            &descriptor,
+            &limits,
+        )
+    } else {
+        decode_inline_deletion_vector(&descriptor, &limits)
+    }
+    .unwrap();
+    // THEN: The standalone decoder returns the fixture's file-relative deleted positions.
+    assert!(rows.iter().eq(expected.iter().copied()));
+}

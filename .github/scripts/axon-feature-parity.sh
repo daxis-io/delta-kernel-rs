@@ -116,7 +116,8 @@ for entry in "${feature_sets[@]}"; do
     args="${rest#*|} $edges"
     if [[ -n "$edges" ]]; then label="$name (lib)"; else label="$name (tests)"; fi
     upstream="$(resolve "$work_dir/upstream" "$args")"
-    fork="$(resolve "$repo_root" "$args")"
+    # Omit the fork-only example's own row. Its resolved dependencies still participate.
+    fork="$(resolve "$repo_root" "$args" | sed -E '/^dv-decode v[^ ]+ \[\]$/d')"
     if "$self_test"; then
       fork="$(printf '%s\n' "$fork" | inject_new_kernel_feature)"
     fi
