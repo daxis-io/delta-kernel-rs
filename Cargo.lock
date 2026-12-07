@@ -1545,6 +1545,7 @@ dependencies = [
  "delta_kernel_derive",
  "derive_more",
  "futures",
+ "getrandom 0.3.4",
  "hdfs-native 0.13.5",
  "hdfs-native-object-store 0.16.0",
  "indexmap",
