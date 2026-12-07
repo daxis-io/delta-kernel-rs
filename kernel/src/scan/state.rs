@@ -303,7 +303,7 @@ mod tests {
     use crate::arrow::datatypes::{
         DataType as ArrowDataType, Field as ArrowField, Int32Type, Schema as ArrowSchema,
     };
-    use crate::engine::PanicEngine;
+    use crate::engine::CountingEngine;
     use crate::engine::arrow_data::ArrowEngineData;
     use crate::engine::arrow_expression::ArrowEvaluationHandler;
     use crate::engine::sync::SyncEngine;
@@ -316,10 +316,11 @@ mod tests {
     use crate::schema::{DataType, StructField, StructType};
     use crate::{EngineData, KernelError, KernelResult};
 
-    /// Without a transform the physical batch is returned as is, and the engine is never asked
-    /// for an evaluation handler.
+    /// Without a transform the physical batch is returned as is, and no engine handler operation
+    /// runs.
     #[test]
     fn transform_to_logical_without_transform_does_not_touch_the_engine() {
+        let engine = CountingEngine::new_no_io(Arc::new(SyncEngine::new()));
         let schema = ArrowSchema::new(vec![ArrowField::new("a", ArrowDataType::Int32, true)]);
         let column = Arc::new(Int32Array::from(vec![1, 2, 3]));
         let batch = RecordBatch::try_new(schema.into(), vec![column]).unwrap();
@@ -328,7 +329,7 @@ mod tests {
             DataType::INTEGER,
         )]));
         let data = transform_to_logical(
-            &PanicEngine,
+            &engine,
             Box::new(ArrowEngineData::new(batch.clone())),
             &physical_schema,
             &physical_schema,
@@ -337,6 +338,7 @@ mod tests {
         .unwrap();
         let data = ArrowEngineData::try_from_engine_data(data).unwrap();
         assert_eq!(data.record_batch(), &batch);
+        engine.assert_no_io();
     }
 
     /// A physical column `col-1` becomes logical `id`, and a partition literal is inserted after
