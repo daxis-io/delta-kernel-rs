@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # Fork-only (daxis-io): checks that the feature sets upstream CI builds resolve to exactly the
-# package features they resolve to at upstream v0.31.0. The fork's new kernel features
-# (`arrow-only`, `parquet-read-plan`) may appear only where kernel itself is built with every
-# feature. See AXON.md.
+# package features they resolve to at the upstream commit this branch line is based on. The fork's
+# new kernel features (`arrow-only`, `parquet-read-plan`) may appear only where kernel itself is
+# built with every feature. See AXON.md.
 #
 # Usage: .github/scripts/axon-feature-parity.sh [--self-test] [upstream-ref]
-# The ref defaults to the v0.31.0 tag commit and must be present in the local repository.
+# The ref defaults to the `AXON_UPSTREAM_BASE=<commit>` line in AXON.md, the single record of the
+# upstream base, and must be present in the local repository.
 #
 # --self-test is a negative control: it runs only the production "ffi all-features" row below,
 # after injecting `arrow-only` into the fork's resolved kernel features. It must report the
@@ -22,10 +23,15 @@ if [[ "${1:-}" == "--self-test" ]]; then
   self_test=true
   shift
 fi
-upstream_ref="${1:-33ffcb922ceee20428116c40514c760024cf3dc7}"
+repo_root="$(git rev-parse --show-toplevel)"
+upstream_base="$(sed -n -E 's/^AXON_UPSTREAM_BASE=([0-9a-f]{40})$/\1/p' "$repo_root/AXON.md")"
+if [[ ! "$upstream_base" =~ ^[0-9a-f]{40}$ ]]; then
+  echo "AXON.md must contain exactly one line AXON_UPSTREAM_BASE=<40-hex commit>" >&2
+  exit 2
+fi
+upstream_ref="${1:-$upstream_base}"
 new_kernel_features=(arrow-only parquet-read-plan)
 
-repo_root="$(git rev-parse --show-toplevel)"
 work_dir="$(mktemp -d)"
 cleanup() {
   git -C "$repo_root" worktree remove --force "$work_dir/upstream" >/dev/null 2>&1 || true
@@ -58,6 +64,8 @@ feature_sets=(
   "ffi internal-api|no|-p delta_kernel_ffi --features internal-api"
   "ffi c tests|no|-p delta_kernel_ffi --features default-engine-rustls,test-ffi,tracing,delta-kernel-unity-catalog,geo-type-in-dev,udt-in-dev"
   "ffi miri|no|-p delta_kernel_ffi --features default-engine-rustls,delta-kernel-unity-catalog,declarative-plans,vendored-protoc,geo-type-in-dev"
+  # build.yml unified-kernel job: unified-kernel/build-native.sh's FFI library
+  "ffi unified-kernel native|no|-p delta_kernel_ffi --features default-engine-rustls,declarative-plans,delta-kernel-unity-catalog,alloc-tracking,geo-type-in-dev,tracing,vendored-protoc,adaptive-metadata-in-dev,internal-api"
   # Arrow version and Arrow interop combinations a downstream crate can select
   "kernel arrow-60|no|-p delta_kernel --no-default-features --features arrow-60"
   "kernel arrow-59|no|-p delta_kernel --no-default-features --features arrow-59"
