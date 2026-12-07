@@ -124,7 +124,10 @@ impl ParquetReadPlan {
     /// does.
     ///
     /// Fails if a required field is missing from the file, if a matched field's type cannot be
-    /// read as the requested type, or if `matching` rejects the file's fields.
+    /// read as the requested type, or if `matching` rejects the file's fields. Dictionary-encoded
+    /// primitive and byte-array leaves are matched by their value type and decoded to it; a
+    /// dictionary of nested values anywhere in the file schema fails with
+    /// [`KernelError::Unsupported`].
     pub fn try_new(
         requested_schema: SchemaRef,
         file_metadata: &ArrowReaderMetadata,
@@ -150,6 +153,7 @@ impl ParquetReadPlan {
         file_parquet_schema: &SchemaDescriptor,
         matching: ParquetFieldMatching,
     ) -> KernelResult<Self> {
+        reject_nested_dictionaries(file_arrow_schema.fields(), "")?;
         let (reorder, projection) = parquet_read_plan_with_matching(
             &requested_schema,
             file_arrow_schema,
@@ -228,6 +232,7 @@ impl ParquetReadPlan {
         // names, IDs and types at every level first.
         let expected = self.projected_file_schema.fields();
         let actual = batch.schema_ref().fields();
+        reject_nested_dictionaries(actual, "")?;
         let check_ids = self.matching == ParquetFieldMatching::Id;
         if !fields_match(expected, actual, check_ids, false) {
             return Err(KernelError::generic(format!(
@@ -325,6 +330,56 @@ fn project_file_schema(
         )));
     }
     Ok(Arc::new(ArrowSchema::new(fields)))
+}
+
+/// Fails if any field, at any depth, is a dictionary whose values are nested (struct, list, map,
+/// union, dictionary or run-end encoded). The Parquet reader only dictionary-encodes primitive and
+/// byte-array leaves; for nested values, Arrow type comparison ignores the names and field IDs
+/// inside the dictionary and leaf numbering cannot follow them, so the plan fails closed.
+fn reject_nested_dictionaries(fields: &ArrowFields, parent: &str) -> KernelResult<()> {
+    for field in fields.iter() {
+        let path = if parent.is_empty() {
+            field.name().clone()
+        } else {
+            format!("{parent}.{}", field.name())
+        };
+        reject_nested_dictionary_type(field.data_type(), &path)?;
+    }
+    Ok(())
+}
+
+fn reject_nested_dictionary_type(data_type: &ArrowDataType, path: &str) -> KernelResult<()> {
+    match data_type {
+        ArrowDataType::Struct(fields) => reject_nested_dictionaries(fields, path),
+        ArrowDataType::List(field)
+        | ArrowDataType::LargeList(field)
+        | ArrowDataType::ListView(field)
+        | ArrowDataType::LargeListView(field)
+        | ArrowDataType::FixedSizeList(field, _)
+        | ArrowDataType::Map(field, _) => {
+            reject_nested_dictionary_type(field.data_type(), &format!("{path}.{}", field.name()))
+        }
+        ArrowDataType::Dictionary(_, value)
+            if matches!(
+                value.as_ref(),
+                ArrowDataType::Struct(_)
+                    | ArrowDataType::List(_)
+                    | ArrowDataType::LargeList(_)
+                    | ArrowDataType::ListView(_)
+                    | ArrowDataType::LargeListView(_)
+                    | ArrowDataType::FixedSizeList(..)
+                    | ArrowDataType::Map(..)
+                    | ArrowDataType::Union(..)
+                    | ArrowDataType::Dictionary(..)
+                    | ArrowDataType::RunEndEncoded(..)
+            ) =>
+        {
+            Err(KernelError::unsupported(format!(
+                "dictionary-encoded nested types are not supported: field '{path}' is {data_type}"
+            )))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Whether `actual` has the same fields as `expected`, in order and at every nesting level: names,
@@ -426,8 +481,8 @@ mod tests {
 
     use super::*;
     use crate::arrow::array::{
-        Array, ArrayRef, AsArray as _, BinaryArray, GenericListViewArray, Int32Array, Int64Array,
-        ListArray, MapArray, StringArray, StructArray,
+        Array, ArrayRef, AsArray as _, BinaryArray, DictionaryArray, GenericListViewArray,
+        Int32Array, Int64Array, ListArray, MapArray, StringArray, StructArray,
     };
     use crate::arrow::buffer::{NullBuffer, OffsetBuffer};
     use crate::arrow::compute::concat_batches;
@@ -1658,5 +1713,310 @@ mod tests {
         } else {
             assert_eq!(u.null_count(), 3);
         }
+    }
+
+    // === Dictionaries of nested values (fail closed) ===
+
+    fn dictionary_of(value: ArrowDataType) -> ArrowDataType {
+        ArrowDataType::Dictionary(Box::new(ArrowDataType::Int32), Box::new(value))
+    }
+
+    fn converted_parquet_schema(fields: Vec<ArrowField>) -> SchemaDescriptor {
+        crate::parquet::arrow::ArrowSchemaConverter::new()
+            .convert(&ArrowSchema::new(fields))
+            .unwrap()
+    }
+
+    fn assert_unsupported_nested_dictionary(err: &KernelError) {
+        assert!(
+            matches!(err.without_backtrace(), KernelError::Unsupported(_)),
+            "{err:?}"
+        );
+        assert!(
+            err.to_string()
+                .contains("dictionary-encoded nested types are not supported"),
+            "{err}"
+        );
+    }
+
+    fn int_map_field(name: &str, value: ArrowDataType, id: Option<i32>) -> ArrowField {
+        let entries = ArrowField::new(
+            "key_value",
+            struct_type(vec![
+                ArrowField::new("key", ArrowDataType::Int32, false),
+                ArrowField::new("value", value, true),
+            ]),
+            false,
+        );
+        file_field(name, ArrowDataType::Map(Arc::new(entries), false), id)
+    }
+
+    /// An external decoder's schema holds `d: Dictionary<Int32, Struct<x, y>>`. Comparing Arrow
+    /// types inside the dictionary ignores child names and IDs, so a batch with the children
+    /// swapped would be relabeled into wrong values; the plan refuses the schema instead.
+    #[test]
+    fn nested_dictionary_with_swapped_children_is_rejected() {
+        let children = |order: [&str; 2]| {
+            order
+                .map(|name| file_field(name, ArrowDataType::Int32, None))
+                .to_vec()
+        };
+        let parquet_schema = converted_parquet_schema(vec![file_field(
+            "d",
+            struct_type(children(["x", "y"])),
+            None,
+        )]);
+        let file_schema = ArrowSchema::new(vec![file_field(
+            "d",
+            dictionary_of(struct_type(children(["x", "y"]))),
+            None,
+        )]);
+        let schema = StructType::new_unchecked([requested(
+            "d",
+            StructType::new_unchecked([
+                requested("x", DataType::INTEGER, true, None),
+                requested("y", DataType::INTEGER, true, None),
+            ]),
+            true,
+            None,
+        )]);
+        let plan = match ParquetReadPlan::try_new_from_schemas(
+            schema.into(),
+            &file_schema,
+            &parquet_schema,
+            ParquetFieldMatching::Name,
+        ) {
+            Err(err) => return assert_unsupported_nested_dictionary(&err),
+            Ok(plan) => plan,
+        };
+        // Reached only if the plan accepted the schema: show what a swapped batch turns into.
+        let swapped = StructArray::new(
+            children(["y", "x"]).into(),
+            vec![ints(&[10, 20]), ints(&[1, 2])],
+            None,
+        );
+        let dictionary =
+            DictionaryArray::<Int32Type>::try_new(vec![0, 1].into(), Arc::new(swapped)).unwrap();
+        let batch = RecordBatch::try_new(
+            Arc::new(ArrowSchema::new(vec![file_field(
+                "d",
+                dictionary.data_type().clone(),
+                None,
+            )])),
+            vec![Arc::new(dictionary)],
+        )
+        .unwrap();
+        match plan.fixup(batch, None, None) {
+            Ok(data) => panic!(
+                "plan accepted the schema and relabeled: {:?}",
+                data.record_batch()
+            ),
+            Err(err) => panic!("plan accepted the schema; fixup failed with {err}"),
+        }
+    }
+
+    /// `s.old` is `Dictionary<Int32, Map<int, int>>` and only a new child of `s` is requested. The
+    /// placeholder for a map inside a dictionary would be its key leaf alone, which is not
+    /// decodable; the plan refuses the schema instead.
+    #[test]
+    fn map_inside_dictionary_is_rejected_instead_of_key_only_placeholder() {
+        let map = int_map_field("old", ArrowDataType::Int32, Some(2));
+        let parquet_schema = converted_parquet_schema(vec![file_field(
+            "s",
+            struct_type(vec![map.clone()]),
+            Some(1),
+        )]);
+        let old = file_field("old", dictionary_of(map.data_type().clone()), Some(2));
+        let file_schema = ArrowSchema::new(vec![file_field("s", struct_type(vec![old]), Some(1))]);
+        let schema = StructType::new_unchecked([requested(
+            "s",
+            StructType::new_unchecked([requested("new", DataType::INTEGER, true, Some(5))]),
+            true,
+            Some(1),
+        )]);
+        match ParquetReadPlan::try_new_from_schemas(
+            schema.into(),
+            &file_schema,
+            &parquet_schema,
+            ParquetFieldMatching::Id,
+        ) {
+            Err(err) => assert_unsupported_nested_dictionary(&err),
+            Ok(plan) => {
+                let mask = plan.projection_mask();
+                let leaves: Vec<_> = (0..parquet_schema.num_columns())
+                    .filter(|&leaf| mask.leaf_included(leaf))
+                    .collect();
+                panic!("plan accepted the schema and selects leaves {leaves:?}");
+            }
+        }
+    }
+
+    /// An unrequested `Dictionary<Int32, Struct<a, b>>` precedes the requested scalar `c`.
+    #[test]
+    fn unrequested_nested_dictionary_before_requested_scalar_is_rejected() {
+        let children = vec![
+            file_field("a", ArrowDataType::Int32, Some(2)),
+            file_field("b", ArrowDataType::Int32, Some(3)),
+        ];
+        let c = file_field("c", ArrowDataType::Int32, Some(4));
+        let parquet_schema = converted_parquet_schema(vec![
+            file_field("d", struct_type(children.clone()), Some(1)),
+            c.clone(),
+        ]);
+        let file_schema = ArrowSchema::new(vec![
+            file_field("d", dictionary_of(struct_type(children)), Some(1)),
+            c,
+        ]);
+        let schema = StructType::new_unchecked([requested("c", DataType::INTEGER, true, Some(4))]);
+        match ParquetReadPlan::try_new_from_schemas(
+            schema.into(),
+            &file_schema,
+            &parquet_schema,
+            ParquetFieldMatching::Id,
+        ) {
+            Err(err) => assert_unsupported_nested_dictionary(&err),
+            Ok(plan) => panic!("plan accepted the schema: {plan:?}"),
+        }
+    }
+
+    /// A decoded batch holding a dictionary of nested values is refused before any relabeling.
+    #[test]
+    fn fixup_rejects_batch_with_nested_dictionary() {
+        let children = vec![
+            file_field("x", ArrowDataType::Int32, Some(2)),
+            file_field("y", ArrowDataType::Int32, Some(3)),
+        ];
+        let file = parquet_file(
+            vec![file_field("s", struct_type(children.clone()), Some(1))],
+            vec![column_for(
+                &file_field("s", struct_type(children.clone()), Some(1)),
+                &[1, 2],
+            )],
+        );
+        let metadata =
+            ArrowReaderMetadata::load(&file, ParquetReadPlan::arrow_reader_options()).unwrap();
+        let requested_schema = StructType::try_from_arrow(metadata.schema().as_ref()).unwrap();
+        let plan =
+            ParquetReadPlan::try_new(requested_schema.into(), &metadata, ParquetFieldMatching::Id)
+                .unwrap();
+        let values = StructArray::new(children.into(), vec![ints(&[1]), ints(&[2])], None);
+        let dictionary =
+            DictionaryArray::<Int32Type>::try_new(vec![0, 0].into(), Arc::new(values)).unwrap();
+        let batch = RecordBatch::try_new(
+            Arc::new(ArrowSchema::new(vec![file_field(
+                "s",
+                dictionary.data_type().clone(),
+                Some(1),
+            )])),
+            vec![Arc::new(dictionary)],
+        )
+        .unwrap();
+        let Err(err) = plan.fixup(batch, None, None) else {
+            panic!("fixup accepted a dictionary of structs");
+        };
+        assert_unsupported_nested_dictionary(&err);
+    }
+
+    /// Dictionaries of strings, which the Parquet reader produces when the file's embedded Arrow
+    /// schema asks for them, keep working.
+    #[rstest]
+    fn dictionary_encoded_strings_still_read(
+        #[values(ParquetFieldMatching::Id, ParquetFieldMatching::Name)]
+        matching: ParquetFieldMatching,
+    ) {
+        let values = StringArray::from(vec!["x", "y"]);
+        let dictionary =
+            DictionaryArray::<Int32Type>::try_new(vec![0, 1, 0].into(), Arc::new(values)).unwrap();
+        let file = parquet_file(
+            vec![file_field("t", dictionary.data_type().clone(), Some(1))],
+            vec![Arc::new(dictionary)],
+        );
+        // Keep the embedded Arrow schema so the reader decodes a dictionary.
+        let metadata = ArrowReaderMetadata::load(&file, ArrowReaderOptions::new()).unwrap();
+        assert!(matches!(
+            metadata.schema().field(0).data_type(),
+            ArrowDataType::Dictionary(..)
+        ));
+        let schema = StructType::new_unchecked([requested("t", DataType::STRING, true, Some(1))]);
+        let plan = ParquetReadPlan::try_new(schema.into(), &metadata, matching).unwrap();
+        let batch = ParquetRecordBatchReaderBuilder::new_with_metadata(file, metadata)
+            .with_projection(plan.projection_mask())
+            .build()
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap();
+        let batch: RecordBatch = plan.fixup(batch, None, None).unwrap().into();
+        let t = crate::arrow::compute::cast(batch.column(0), &ArrowDataType::Utf8).unwrap();
+        let t: Vec<_> = t.as_string::<i32>().iter().collect();
+        assert_eq!(t, [Some("x"), Some("y"), Some("x")]);
+    }
+
+    /// `l` (ID 1) is `array<map<int, struct<a (ID 2), b (ID 3)>>>` and the request reverses the
+    /// value struct's children: reordering descends through the list into the map.
+    #[rstest]
+    fn reordering_map_values_inside_lists(
+        #[values(ParquetFieldMatching::IdOrName, ParquetFieldMatching::Id)]
+        matching: ParquetFieldMatching,
+    ) {
+        let value_fields = vec![
+            file_field("a", ArrowDataType::Int32, Some(2)),
+            file_field("b", ArrowDataType::Int32, Some(3)),
+        ];
+        let map = int_map_field("element", struct_type(value_fields.clone()), None);
+        let ArrowDataType::Map(entries_field, _) = map.data_type() else {
+            unreachable!()
+        };
+        let ArrowDataType::Struct(entry_fields) = entries_field.data_type() else {
+            unreachable!()
+        };
+        let values = StructArray::new(
+            value_fields.into(),
+            vec![ints(&[1, 3]), ints(&[2, 4])],
+            None,
+        );
+        let entries = StructArray::new(
+            entry_fields.clone(),
+            vec![ints(&[10, 11]), Arc::new(values)],
+            None,
+        );
+        let maps = MapArray::new(
+            entries_field.clone(),
+            OffsetBuffer::new(vec![0, 1, 2].into()),
+            entries,
+            None,
+            false,
+        );
+        let element = Arc::new(map.with_nullable(true));
+        let list = ListArray::new(
+            element.clone(),
+            OffsetBuffer::new(vec![0, 2].into()),
+            Arc::new(maps),
+            None,
+        );
+        let file = parquet_file(
+            vec![file_field("l", ArrowDataType::List(element), Some(1))],
+            vec![Arc::new(list)],
+        );
+        let value = StructType::new_unchecked([
+            requested("b", DataType::INTEGER, true, Some(3)),
+            requested("a", DataType::INTEGER, true, Some(2)),
+        ]);
+        let schema = StructType::new_unchecked([requested(
+            "l",
+            ArrayType::new(MapType::new(DataType::INTEGER, value, true), true),
+            true,
+            Some(1),
+        )]);
+
+        let batch = read(file, schema, matching).unwrap();
+        let l = batch.column_by_name("l").unwrap().as_list::<i32>();
+        assert_eq!(l.value_offsets(), &[0, 2]);
+        let maps = l.values().as_map();
+        assert_eq!(int_values(maps.keys().as_ref()), [Some(10), Some(11)]);
+        let values = maps.values().as_struct();
+        assert_eq!(values.column_names(), ["b", "a"]);
+        assert_eq!(int_values(values.column(0).as_ref()), [Some(2), Some(4)]);
+        assert_eq!(int_values(values.column(1).as_ref()), [Some(1), Some(3)]);
     }
 }

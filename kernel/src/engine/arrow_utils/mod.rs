@@ -794,11 +794,22 @@ fn get_indices(
                     // We don't care about matching on nullability or metadata here. These can
                     // differ between the delta schema and the parquet schema without causing
                     // issues in reading the data. We fix them up in expression evaluation later.
+                    //
+                    // AXON(arrow-only): a decoder that keeps the file's embedded Arrow schema can
+                    // return a dictionary-encoded leaf. Match it by its value type and decode it to
+                    // that type. The read plan refuses dictionaries of nested values.
+                    let (file_type, dictionary_encoded) = match field.data_type() {
+                        ArrowDataType::Dictionary(_, value) => (value.as_ref(), true),
+                        other => (other, false),
+                    };
                     match super::ensure_data_types::ensure_data_types(
                         &requested_field.data_type,
-                        field.data_type(),
+                        file_type,
                         super::ensure_data_types::ValidationMode::TypesAndNames,
                     )? {
+                        DataTypeCompat::Identical if dictionary_encoded => {
+                            reorder_indices.push(ReorderIndex::cast(index, file_type.clone()))
+                        }
                         DataTypeCompat::Identical => {
                             reorder_indices.push(ReorderIndex::identity(index))
                         }
