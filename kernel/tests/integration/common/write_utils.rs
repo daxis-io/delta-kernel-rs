@@ -7,37 +7,78 @@
 #![allow(dead_code)]
 
 use std::collections::HashMap;
+use std::fs::File;
+use std::io::Write;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use delta_kernel::actions::deletion_vector::{DeletionVectorDescriptor, DeletionVectorStorageType};
+use delta_kernel::actions::deletion_vector_writer::{
+    KernelDeletionVector, StreamingDeletionVectorWriter,
+};
+use delta_kernel::actions::{MAX_VALUES, MIN_VALUES};
 use delta_kernel::arrow::array::{Int32Array, StructArray};
 use delta_kernel::arrow::record_batch::RecordBatch;
-use delta_kernel::committer::FileSystemCommitter;
 use delta_kernel::engine::arrow_conversion::TryIntoArrow as _;
 use delta_kernel::engine::arrow_data::ArrowEngineData;
-use delta_kernel::engine::default::executor::tokio::TokioBackgroundExecutor;
-use delta_kernel::engine::default::DefaultEngine;
+#[cfg(feature = "declarative-plans")]
+use delta_kernel::engine::sync::SyncEngine;
+#[cfg(feature = "declarative-plans")]
+use delta_kernel::engine::sync::plan::SyncPlanExecutor;
+#[cfg(feature = "declarative-plans")]
+use delta_kernel::engine::{CountingEngine, DelegatingEngine};
 use delta_kernel::engine_data::FilteredEngineData;
 use delta_kernel::object_store::path::Path;
-use delta_kernel::object_store::DynObjectStore;
+use delta_kernel::object_store::{DynObjectStore, ObjectStore, ObjectStoreExt};
 use delta_kernel::parquet::file::reader::{FileReader, SerializedFileReader};
 use delta_kernel::parquet::schema::types::Type as ParquetType;
 use delta_kernel::path::ParsedLogPath;
-use delta_kernel::schema::{DataType, SchemaRef, StructField, StructType};
+use delta_kernel::schema::{SchemaRef, StructType, schema_ref};
 use delta_kernel::table_features::ColumnMappingMode;
-use delta_kernel::transaction::CommitResult;
-use delta_kernel::{DeltaResult, Engine, Snapshot, Version};
+use delta_kernel::transaction::{
+    BoundWriteContext, CommitResult, Transaction, UpdateTableOperation,
+};
+use delta_kernel::{Engine, KernelError, KernelResult, Snapshot, Version};
 use serde_json::json;
-use test_utils::{create_add_files_metadata, create_table, engine_store_setup};
+use test_utils::delta_kernel_default_engine::DefaultEngine;
+use test_utils::delta_kernel_default_engine::executor::tokio::TokioBackgroundExecutor;
+use test_utils::{
+    AddFilePartitionKeyModify, create_add_files_metadata, create_table, engine_store_setup,
+    into_record_batch, modify_add_file_partition_keys,
+};
 use url::Url;
 use uuid::Uuid;
 
 /// Deterministic placeholder for test commit JSON comparisons.
 pub const ZERO_UUID: &str = "00000000-0000-0000-0000-000000000000";
 
+/// Simulates an external writer by rewriting a complete local commit with `edit`.
+///
+/// Keeps action wrappers and unedited actions. Reload the snapshot after calling this helper.
+/// Returns I/O or JSON errors, including errors returned by `edit`.
+pub fn rewrite_commit(
+    table_path: &str,
+    version: Version,
+    mut edit: impl FnMut(&mut serde_json::Value) -> Result<(), Box<dyn std::error::Error>>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let path = std::path::Path::new(table_path).join(format!("_delta_log/{version:020}.json"));
+    let mut actions = serde_json::Deserializer::from_reader(File::open(&path)?)
+        .into_iter::<serde_json::Value>()
+        .collect::<Result<Vec<_>, _>>()?;
+    for action in &mut actions {
+        edit(action)?;
+    }
+    let mut file = File::create(path)?;
+    for action in actions {
+        serde_json::to_writer(&mut file, &action)?;
+        file.write_all(b"\n")?;
+    }
+    Ok(())
+}
+
 /// Single-column nullable `id: int` schema.
 pub fn get_simple_schema() -> SchemaRef {
-    Arc::new(StructType::try_new(vec![StructField::new("id", DataType::INTEGER, true)]).unwrap())
+    schema_ref! { nullable "id": INTEGER }
 }
 
 /// Builds a `RecordBatch` matching [`get_simple_schema`] from a vector of `id` values.
@@ -61,7 +102,7 @@ pub fn load_existing_single_file_checkpoint_path(
     for entry in std::fs::read_dir(&log_dir).expect("failed to read _delta_log") {
         let entry = entry.unwrap();
         let url = Url::from_file_path(entry.path()).expect("entry path to url");
-        let Some(parsed) = ParsedLogPath::try_from(url).expect("parse log path") else {
+        let Some(parsed) = ParsedLogPath::new(url) else {
             continue;
         };
         if parsed.is_checkpoint() && parsed.version == version {
@@ -72,7 +113,7 @@ pub fn load_existing_single_file_checkpoint_path(
 }
 
 /// Open a parquet file and return its root schema.
-fn read_parquet_root_schema(parquet_file: &std::path::Path) -> ParquetType {
+pub fn read_parquet_root_schema(parquet_file: &std::path::Path) -> ParquetType {
     let file = std::fs::File::open(parquet_file).unwrap();
     let reader = SerializedFileReader::new(file).unwrap();
     reader
@@ -158,7 +199,7 @@ pub fn validate_timestamp(commit_info: &serde_json::Value) {
 /// Check that the timestamps in commit_info and add actions are within 10s of SystemTime::now().
 pub fn check_action_timestamps<'a>(
     parsed_commits: impl Iterator<Item = &'a serde_json::Value>,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> KernelResult<(), Box<dyn std::error::Error>> {
     let now: i64 = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_millis()
@@ -191,9 +232,11 @@ pub async fn get_and_check_all_parquet_sizes(store: Arc<DynObjectStore>, path: &
         .collect::<Vec<_>>();
     assert_eq!(parquet_files.len(), 2);
     let size = parquet_files.first().unwrap().as_ref().unwrap().size;
-    assert!(parquet_files
-        .iter()
-        .all(|f| f.as_ref().unwrap().size == size));
+    assert!(
+        parquet_files
+            .iter()
+            .all(|f| f.as_ref().unwrap().size == size)
+    );
     size
 }
 
@@ -203,15 +246,18 @@ pub async fn write_data_and_check_result_and_stats(
     schema: SchemaRef,
     engine: Arc<DefaultEngine<TokioBackgroundExecutor>>,
     expected_since_commit: u64,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let snapshot = Snapshot::builder_for(table_url.clone()).build(engine.as_ref())?;
-    let committer = Box::new(FileSystemCommitter::new());
-    let mut txn = snapshot
-        .transaction(committer, engine.as_ref())?
-        .with_data_change(true);
+) -> delta_kernel::Result<()> {
+    let mut txn = test_utils::load_and_begin_transaction_with(
+        table_url.clone(),
+        engine.as_ref(),
+        UpdateTableOperation::Write,
+        "test-engine",
+        true,
+        |builder| builder,
+    )?;
 
     // create two new arrow record batches to append
-    let append_data = [[1, 2, 3], [4, 5, 6]].map(|data| -> DeltaResult<_> {
+    let append_data = [[1, 2, 3], [4, 5, 6]].map(|data| -> KernelResult<_> {
         let data = RecordBatch::try_new(
             Arc::new(schema.as_ref().try_into_arrow()?),
             vec![Arc::new(Int32Array::from(data.to_vec()))],
@@ -220,7 +266,7 @@ pub async fn write_data_and_check_result_and_stats(
     });
 
     // write data out by spawning async tasks to simulate executors
-    let write_context = Arc::new(txn.unpartitioned_write_context().unwrap());
+    let write_context = Arc::new(txn.write_state()?.write_context_builder().build()?);
     let tasks = append_data.into_iter().map(|data| {
         // arc clones
         let engine = engine.clone();
@@ -239,7 +285,7 @@ pub async fn write_data_and_check_result_and_stats(
 
     // commit!
     match txn.commit(engine.as_ref())? {
-        CommitResult::CommittedTransaction(committed) => {
+        CommitResult::Committed(committed) => {
             assert_eq!(committed.commit_version(), expected_since_commit as Version);
             assert_eq!(
                 committed.post_commit_stats().commits_since_checkpoint,
@@ -258,7 +304,7 @@ pub async fn write_data_and_check_result_and_stats(
 
 /// A simple schema with a single nullable INTEGER column named `number`.
 pub fn get_simple_int_schema() -> Arc<StructType> {
-    Arc::new(StructType::try_new(vec![StructField::nullable("number", DataType::INTEGER)]).unwrap())
+    schema_ref! { nullable "number": INTEGER }
 }
 
 /// Write a metadata-update commit that sets a table property on the existing table.
@@ -270,9 +316,10 @@ pub fn set_table_properties(
     engine: &dyn Engine,
     current_version: Version,
     properties: &[(&str, &str)],
-) -> Result<Arc<Snapshot>, Box<dyn std::error::Error>> {
+) -> delta_kernel::Result<Arc<Snapshot>> {
     let v0_path = std::path::Path::new(table_path).join("_delta_log/00000000000000000000.json");
-    let mut meta: serde_json::Value = std::fs::read_to_string(&v0_path)?
+    let mut meta: serde_json::Value = std::fs::read_to_string(&v0_path)
+        .map_err(KernelError::from)?
         .lines()
         .find_map(|line| {
             serde_json::from_str::<serde_json::Value>(line)
@@ -287,8 +334,9 @@ pub fn set_table_properties(
 
     let new_commit = std::path::Path::new(table_path)
         .join(format!("_delta_log/{:020}.json", current_version + 1));
-    std::fs::write(&new_commit, serde_json::to_string(&meta)?)?;
-    Ok(Snapshot::builder_for(table_url.clone()).build(engine)?)
+    let meta = serde_json::to_string(&meta).map_err(KernelError::from)?;
+    std::fs::write(&new_commit, meta).map_err(KernelError::from)?;
+    Snapshot::builder_for(table_url.clone()).build(engine)
 }
 
 /// Assert that the snapshot's column mapping mode matches the given `cm_mode` string,
@@ -349,38 +397,38 @@ pub fn assert_min_max_stats(
     expected_max: impl Into<serde_json::Value>,
 ) {
     assert_eq!(
-        *resolve_json_path(&stats["minValues"], physical_path),
+        *resolve_json_path(&stats[MIN_VALUES], physical_path),
         expected_min.into()
     );
     assert_eq!(
-        *resolve_json_path(&stats["maxValues"], physical_path),
+        *resolve_json_path(&stats[MAX_VALUES], physical_path),
         expected_max.into()
     );
 }
 
-/// Creates a table with deletion vector support and writes the specified files.
+/// Creates a table with deletion vector support and writes files with `partition_values`.
+/// An empty `partition_values` creates an unpartitioned table.
 pub async fn create_dv_table_with_files(
     table_name: &str,
     schema: Arc<StructType>,
+    partition_values: &[(&str, Option<&str>)],
     file_paths: &[&str],
-) -> Result<
-    (
-        Arc<DynObjectStore>,
-        Arc<dyn delta_kernel::Engine>,
-        Url,
-        Vec<String>,
-    ),
-    Box<dyn std::error::Error>,
-> {
+) -> delta_kernel::Result<(
+    Arc<DynObjectStore>,
+    Arc<dyn delta_kernel::Engine>,
+    Url,
+    Vec<String>,
+)> {
     let (store, engine, table_url) = engine_store_setup(table_name, None);
     let engine = Arc::new(engine);
+    let partition_columns: Vec<_> = partition_values.iter().map(|(key, _)| *key).collect();
 
     // Create table with DV support (protocol 3/7 with deletionVectors feature)
     create_table(
         store.clone(),
         table_url.clone(),
         schema.clone(),
-        &[],
+        &partition_columns,
         true, // use_37_protocol
         vec!["deletionVectors"],
         vec!["deletionVectors"],
@@ -390,16 +438,16 @@ pub async fn create_dv_table_with_files(
     // Write files
     let snapshot = Snapshot::builder_for(table_url.clone()).build(engine.as_ref())?;
     let mut txn = snapshot
-        .clone()
-        .transaction(Box::new(FileSystemCommitter::new()), engine.as_ref())?
-        .with_engine_info("test engine")
-        .with_operation("WRITE".to_string())
-        .with_data_change(true);
+        .update_table(UpdateTableOperation::Write, "test engine", true)
+        .build(
+            engine.as_ref(),
+            Box::new(delta_kernel::committer::FileSystemCommitter::new()),
+        )?;
 
     let add_files_schema = txn.add_files_schema();
 
     // Build metadata for all files at once
-    let files: Vec<(&str, i64, i64, i64)> = file_paths
+    let files: Vec<(&str, i64, i64, Option<i64>)> = file_paths
         .iter()
         .enumerate()
         .map(|(i, &path)| {
@@ -407,11 +455,23 @@ pub async fn create_dv_table_with_files(
                 path,
                 1024 + i as i64 * 100, // size
                 1000000 + i as i64,    // mod_time
-                3,                     // num_records
+                Some(3),               // num_records
             )
         })
         .collect();
     let metadata = create_add_files_metadata(add_files_schema, files)?;
+    let metadata = if partition_values.is_empty() {
+        metadata
+    } else {
+        let modifications: Vec<_> = partition_values
+            .iter()
+            .map(|(key, value)| AddFilePartitionKeyModify::Insert { key, value: *value })
+            .collect();
+        Box::new(ArrowEngineData::new(modify_add_file_partition_keys(
+            into_record_batch(metadata),
+            &modifications,
+        )))
+    };
     txn.add_files(metadata);
 
     let _ = txn.commit(engine.as_ref())?;
@@ -420,11 +480,33 @@ pub async fn create_dv_table_with_files(
     Ok((store, engine, table_url, paths))
 }
 
+/// Build a `path -> descriptor` map assigning each file a distinct synthetic DV descriptor.
+pub fn sequential_dv_descriptors(
+    file_paths: &[String],
+) -> HashMap<String, DeletionVectorDescriptor> {
+    file_paths
+        .iter()
+        .enumerate()
+        .map(|(idx, path)| {
+            (
+                path.clone(),
+                DeletionVectorDescriptor {
+                    storage_type: DeletionVectorStorageType::PersistedRelative,
+                    path_or_inline_dv: format!("dv_file_{idx}.bin"),
+                    offset: Some(idx as i32 * 10),
+                    size_in_bytes: 40 + idx as i32,
+                    cardinality: idx as i64 + 1,
+                },
+            )
+        })
+        .collect()
+}
+
 /// Extracts scan files from a snapshot for use in deletion vector updates.
 pub fn get_scan_files(
     snapshot: Arc<Snapshot>,
     engine: &dyn delta_kernel::Engine,
-) -> DeltaResult<Vec<FilteredEngineData>> {
+) -> delta_kernel::Result<Vec<FilteredEngineData>> {
     let scan = snapshot.scan_builder().build()?;
     let all_scan_metadata: Vec<_> = scan.scan_metadata(engine)?.collect::<Result<Vec<_>, _>>()?;
 
@@ -432,4 +514,72 @@ pub fn get_scan_files(
         .into_iter()
         .map(|sm| sm.scan_files)
         .collect())
+}
+
+/// Serialize a deletion vector, write it to the object store, and return its descriptor.
+pub async fn write_deletion_vector_to_store(
+    store: &Arc<dyn ObjectStore>,
+    write_context: &BoundWriteContext,
+    dv: KernelDeletionVector,
+    prefix: &str,
+) -> KernelResult<DeletionVectorDescriptor> {
+    let dv_path = write_context.new_deletion_vector_path(String::from(prefix));
+    let dv_object_path = Path::parse(dv_path.absolute_path()?.path())?;
+
+    let mut dv_buffer = Vec::new();
+    let mut dv_writer = StreamingDeletionVectorWriter::new(&mut dv_buffer);
+    let dv_write_result = dv_writer.write_deletion_vector(dv)?;
+    dv_writer.finalize()?;
+
+    ObjectStoreExt::put(store, &dv_object_path, dv_buffer.into()).await?;
+
+    Ok(dv_write_result.to_descriptor(&dv_path))
+}
+
+/// Begin a transaction set up for deletion vector updates.
+pub fn create_dv_update_transaction(
+    table_url: &Url,
+    engine: &dyn Engine,
+) -> delta_kernel::Result<Transaction> {
+    Snapshot::builder_for(table_url.clone())
+        .build(engine)?
+        .update_table(UpdateTableOperation::Delete, "test engine", true)
+        .build(
+            engine,
+            Box::new(delta_kernel::committer::FileSystemCommitter::new()),
+        )
+}
+
+/// Writes a log compaction with the declarative planner when enabled, otherwise
+/// [`LogCompactionWriter`](delta_kernel::LogCompactionWriter).
+pub fn write_log_compaction(
+    snapshot: &Arc<Snapshot>,
+    engine: &dyn Engine,
+    store: Arc<DynObjectStore>,
+    start: Version,
+    end: Version,
+) -> delta_kernel::Result<Url> {
+    #[cfg(feature = "declarative-plans")]
+    {
+        let _ = engine;
+        // Use file URL handling to preserve Windows drive letters in listed paths.
+        let store = (snapshot.table_root().scheme() != "file").then_some(store);
+        // Use a counting engine to ensure that the plan executor does all the I/O.
+        let inner = CountingEngine::new_no_io(Arc::new(SyncEngine::new()));
+        let engine = DelegatingEngine::new(Arc::new(inner))
+            .with_plan_executor(Arc::new(SyncPlanExecutor::new(store)));
+        Ok(snapshot.compact_log(&engine, start, end)?.location)
+    }
+    #[cfg(not(feature = "declarative-plans"))]
+    {
+        let _ = store;
+        let mut writer = snapshot.clone().log_compaction_writer(start, end)?;
+        let path = writer.compaction_path().clone();
+        engine.json_handler().write_json_file(
+            &path,
+            Box::new(writer.compaction_data(engine)?),
+            false,
+        )?;
+        Ok(path)
+    }
 }

@@ -1,0 +1,12 @@
+Reading table at ../../../../acceptance/workloads/column_mapping_rename_column/delta/
+version: 3
+
+Schema:
+├─ id: integer (column mapping id: 1)
+└─ new_name: string (column mapping id: 2)
+
+new_name:  [
+  "charlie",
+  "alice",
+  "bob"
+]

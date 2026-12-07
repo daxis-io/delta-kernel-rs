@@ -1,32 +1,230 @@
 //! A number of utilities useful for testing that we want to use in multiple crates
 
+pub mod column_mapping_fixtures;
 pub mod counting_reporter;
+pub mod engine_contract;
+pub mod json_read_capture;
+pub mod log_compaction;
 pub mod table_builder;
-use std::collections::HashMap;
+
+/// Helper macro to extract a typed column from a RecordBatch or StructArray.
+#[macro_export]
+macro_rules! get_column {
+    ($source:expr, $name:expr, $ty:ty) => {
+        $source
+            .column_by_name($name)
+            .unwrap_or_else(|| panic!("should have column '{}'", $name))
+            .as_any()
+            .downcast_ref::<$ty>()
+            .unwrap_or_else(|| panic!("column '{}' should be {}", $name, stringify!($ty)))
+    };
+}
+
+/// Sorts formatted table rows in place, preserving the header and footer.
+#[macro_export]
+macro_rules! sort_lines {
+    ($lines: expr) => {{
+        // sort except for header + footer
+        let num_lines = $lines.len();
+        if num_lines > 3 {
+            $lines.as_mut_slice()[2..num_lines - 1].sort_unstable()
+        }
+    }};
+}
+
+/// Asserts that `batches` match pre-sorted formatted lines, ignoring row and batch order.
+/// Panics on a mismatch or a formatting error. Use [`sort_lines!`] to sort expected lines.
+#[macro_export]
+macro_rules! assert_batches_sorted_eq {
+    ($expected_lines_sorted: expr, $batches: expr) => {
+        let formatted = delta_kernel::arrow::util::pretty::pretty_format_batches($batches)
+            .unwrap()
+            .to_string();
+        // fix for windows: \r\n -->
+        let mut actual_lines: Vec<&str> = formatted.trim().lines().collect();
+        $crate::sort_lines!(actual_lines);
+        assert_eq!(
+            $expected_lines_sorted, actual_lines,
+            "\n\nexpected:\n\n{:#?}\nactual:\n\n{:#?}\n\n",
+            $expected_lines_sorted, actual_lines
+        );
+    };
+}
+
+// `rstest` and the `table_builder` factories appear inside the `define_sweeps!`
+// invocation below. Macro bodies are token streams that are only resolved when
+// consumer crates apply the emitted templates, so rustc doesn't see these uses.
+#[allow(unused_imports)]
+use rstest::rstest;
+pub use rstest_reuse;
+use rstest_reuse::template;
+#[allow(unused_imports)]
+use table_builder::*;
+
+/// Emits canonical sweep templates from a single source of truth.
+///
+/// Generates one `default_sweep` template (full Cartesian product of all five axes)
+/// plus one per-axis template (`log_state_sweep`, `feature_set_sweep`,
+/// `data_layout_sweep`, `table_config_sweep`, `version_target_sweep`). Each per-axis
+/// template only supplies its own axis; the consumer test fills in the others with
+/// inline `#[values(...)]` to control combination count.
+///
+/// Templates are emitted at crate root so the generated `#[macro_export]` macros
+/// are reachable cross-crate as `test_utils::<name>` via `#[rstest_reuse::apply]`.
+///
+/// ```ignore
+/// // Iterate only the LogState axis; fix everything else.
+/// #[apply(log_state_sweep)]
+/// fn my_test(
+///     log_state: LogState,
+///     #[values(no_features())] feature_set: FeatureSet,
+///     #[values(unpartitioned())] data_layout: DataLayoutConfig,
+///     #[values(checkpoint_json_stats())] table_config: TableConfig,
+///     #[values(version_latest())] version_target: VersionTarget,
+/// ) { /* ... */ }
+/// ```
+macro_rules! define_sweeps {
+    (
+        log_state_values = $ls:tt,
+        feature_set_values = $fs:tt,
+        data_layout_values = $dl:tt,
+        table_config_values = $tc:tt,
+        layout_config_values = $lc:tt,
+        version_target_values = $vt:tt $(,)?
+    ) => {
+        #[template]
+        #[export]
+        #[rstest]
+        pub fn default_sweep(
+            #[values $ls] log_state: LogState,
+            #[values $fs] feature_set: FeatureSet,
+            #[values $lc] layout_config: (DataLayoutConfig, TableConfig),
+            #[values $vt] version_target: VersionTarget,
+        ) {
+        }
+
+        #[template]
+        #[export]
+        #[rstest]
+        pub fn log_state_sweep(#[values $ls] log_state: LogState) {}
+
+        #[template]
+        #[export]
+        #[rstest]
+        pub fn feature_set_sweep(#[values $fs] feature_set: FeatureSet) {}
+
+        #[template]
+        #[export]
+        #[rstest]
+        pub fn data_layout_sweep(#[values $dl] data_layout: DataLayoutConfig) {}
+
+        #[template]
+        #[export]
+        #[rstest]
+        pub fn table_config_sweep(#[values $tc] table_config: TableConfig) {}
+
+        #[template]
+        #[export]
+        #[rstest]
+        pub fn version_target_sweep(#[values $vt] version_target: VersionTarget) {}
+    };
+}
+
+define_sweeps! {
+    // TODO: Schema history (add/drop/rename) (needs schema-evolution support).
+    log_state_values = (
+        commits_only(),
+        compaction_at_end(),
+        interior_compactions(),
+        compaction_after_checkpoint(),
+        checkpoint_at_end(),
+        checkpoint_at_end_no_hint(),
+        checkpoint_mid(),
+        checkpoint_mid_no_hint(),
+        two_checkpoints_stale_hint(),
+        crc_at_end(),
+        crc_at_mid(),
+        checkpoint_at_end_crc_at_end(),
+        checkpoint_at_end_post_cleanup(),
+        checkpoint_at_end_no_hint_post_cleanup(),
+        checkpoint_mid_post_cleanup(),
+        checkpoint_mid_no_hint_post_cleanup(),
+        two_checkpoints_stale_hint_post_cleanup(),
+        checkpoint_mid_crc_at_mid_post_cleanup(),
+        checkpoint_mid_crc_above_mid_post_cleanup(),
+        checkpoint_mid_crc_at_end_post_cleanup()
+    ),
+    // TODO: max-CM=id / max-CM=name full set (needs checkpointProtection, clustering,
+    //       materializePartitionColumns, invariants, checkConstraints, generatedColumns,
+    //       allowColumnDefaults, identityColumns, NTZ/variant (schema-driven),
+    //       catalogManaged, collations for CM=name).
+    // TODO: iceV2+writer (needs icebergCompatV2 + icebergWriterCompatV1).
+    // TODO: iceV3 (needs icebergCompatV3).
+    feature_set_values = (no_features(), all_features_cm_id(), all_features_cm_name()),
+    // TODO: null-distribution and partition-by-timestamp-with-CM rows.
+    data_layout_values = (unpartitioned(), partitioned(), clustered()),
+    table_config_values = (
+        checkpoint_json_stats(),
+        checkpoint_struct_stats(),
+        no_checkpoint_stats()
+    ),
+    // Data layout and stats config are bundled into one axis rather than crossed: this
+    // sweep round-trips each pairing with no predicate, so the stats config can't affect
+    // the version or row-count assertions, and crossing the two would add cases without
+    // adding coverage. Skipping behavior is asserted in predicate-bearing unit tests.
+    layout_config_values = (
+        (unpartitioned(), no_checkpoint_stats()),
+        (partitioned(), with_json_stats(num_indexed_cols_zero())),
+        (clustered(), with_struct_stats(num_indexed_cols_zero())),
+        (unpartitioned(), with_json_stats(num_indexed_cols_narrow())),
+        (partitioned(), with_struct_stats(num_indexed_cols_narrow())),
+        (clustered(), with_json_stats(num_indexed_cols_all())),
+        (unpartitioned(), with_struct_stats(num_indexed_cols_all())),
+        (partitioned(), with_json_stats(stats_columns_empty())),
+        (clustered(), with_struct_stats(stats_columns_empty())),
+        (unpartitioned(), with_json_stats(stats_columns_reordered())),
+        (partitioned(), with_struct_stats(stats_columns_reordered()))
+    ),
+    // `version_at_timestamp_max()` is the only timestamp row; see its docs for why
+    // intermediate-version resolution lives in a dedicated test instead.
+    version_target_values = (
+        version_latest(),
+        version_at_mid(),
+        version_incremental_from_mid_to_latest(),
+        version_incremental_from_mid_to_pre_latest(),
+        version_at_timestamp_max()
+    ),
+}
+use std::collections::{HashMap, HashSet};
+use std::num::NonZero;
 use std::sync::{Arc, Mutex};
 
 pub use counting_reporter::{
+    CapturingReporter, CountingReporter, RelaxedCounter, SnapshotCompletionStatus,
     ensure_metrics_compatible_global_subscriber, install_thread_local_metrics_reporter,
-    CountingReporter, RelaxedCounter,
 };
-use delta_kernel::actions::get_log_add_schema;
+use delta_kernel::actions::deletion_vector::DeletionVectorDescriptor;
+use delta_kernel::actions::{
+    LOG_ADD_SCHEMA, MAX_VALUES, MIN_VALUES, NULL_COUNT, NUM_RECORDS, TIGHT_BOUNDS,
+};
 use delta_kernel::arrow::array::{
-    Array, ArrayRef, BooleanArray, Float64Array, Int32Array, Int64Array, MapArray, RecordBatch,
-    StringArray, StructArray,
+    Array, ArrayRef, AsArray, BooleanArray, Float64Array, Int32Array, Int64Array, MapArray,
+    MapBuilder, RecordBatch, StringArray, StringBuilder, StructArray,
 };
-use delta_kernel::arrow::buffer::OffsetBuffer;
-use delta_kernel::arrow::datatypes::{DataType as ArrowDataType, Field, Schema as ArrowSchema};
+use delta_kernel::arrow::buffer::{NullBuffer, OffsetBuffer};
+use delta_kernel::arrow::compute::concat;
+use delta_kernel::arrow::datatypes::{
+    DataType as ArrowDataType, Field, Int64Type, Schema as ArrowSchema,
+};
 use delta_kernel::arrow::error::ArrowError;
 use delta_kernel::arrow::util::pretty::pretty_format_batches;
-use delta_kernel::committer::FileSystemCommitter;
-use delta_kernel::engine::arrow_conversion::TryFromKernel;
-use delta_kernel::engine::arrow_data::{ArrowEngineData, EngineDataArrowExt};
-use delta_kernel::engine::default::executor::tokio::{
-    TokioBackgroundExecutor, TokioMultiThreadExecutor,
+use delta_kernel::committer::{
+    CommitMetadata, CommitResponse, Committer, FileSystemCommitter, PublishMetadata,
 };
-use delta_kernel::engine::default::executor::TaskExecutor;
-use delta_kernel::engine::default::storage::store_from_url;
-use delta_kernel::engine::default::{DefaultEngine, DefaultEngineBuilder};
+use delta_kernel::engine::DelegatingEngine;
+use delta_kernel::engine::arrow_conversion::{TryFromKernel, TryIntoArrow};
+use delta_kernel::engine::arrow_data::{ArrowEngineData, EngineDataArrowExt};
+pub use delta_kernel::engine::{CountingEngine, CountingHandler};
 use delta_kernel::expressions::Scalar;
 use delta_kernel::object_store::local::LocalFileSystem;
 use delta_kernel::object_store::memory::InMemory;
@@ -35,21 +233,38 @@ use delta_kernel::object_store::{DynObjectStore, ObjectStoreExt as _};
 use delta_kernel::parquet::arrow::arrow_writer::ArrowWriter;
 use delta_kernel::parquet::file::properties::WriterProperties;
 use delta_kernel::scan::Scan;
-use delta_kernel::schema::{DataType, SchemaRef, StructField, StructType};
-use delta_kernel::transaction::CommitResult;
-use delta_kernel::{try_parse_uri, DeltaResult, Engine, EngineData, FileMeta, LogPath, Snapshot};
+use delta_kernel::schema::{
+    ColumnMetadataKey, DataType, MetadataValue, SchemaRef, StructType, ToSchema, schema_ref,
+};
+use delta_kernel::table_features::{assign_column_mapping_metadata, find_max_column_id_in_schema};
+use delta_kernel::transaction::{
+    CommitResult, Transaction, UpdateTableOperation, UpdateTableTransactionBuilder,
+};
+use delta_kernel::{
+    CancellationToken, CancellationTokenRef, CancelledFuture, Engine, EngineData,
+    FileDataReadResultIterator, FileMeta, FileSize, FilteredEngineData, JsonHandler, KernelError,
+    KernelResult, KernelResultIterator, LogPath, ParquetFooter, ParquetHandler, PredicateRef,
+    Result, Snapshot, try_parse_uri,
+};
+// Re-export `delta_kernel_default_engine` so kernel's integration tests can access it without
+// taking a direct dev-dep on the new crate (which would create a cycle via this crate).
+pub use delta_kernel_default_engine;
+use delta_kernel_default_engine::executor::TaskExecutor;
+use delta_kernel_default_engine::executor::tokio::{
+    TokioBackgroundExecutor, TokioMultiThreadExecutor,
+};
+use delta_kernel_default_engine::storage::store_from_url;
+use delta_kernel_default_engine::{DefaultEngine, DefaultEngineBuilder};
 use itertools::Itertools;
-use serde_json::{json, to_vec, Deserializer};
+pub use json_read_capture::JsonReadCapture;
+use serde_json::{Deserializer, json, to_vec};
 use tracing::subscriber::DefaultGuard;
 use tracing_subscriber::layer::SubscriberExt;
 use url::Url;
 
 /// unpack the test data from {test_parent_dir}/{test_name}.tar.zst into a temp dir, and return the
 /// dir it was unpacked into
-pub fn load_test_data(
-    test_parent_dir: &str,
-    test_name: &str,
-) -> Result<tempfile::TempDir, Box<dyn std::error::Error>> {
+pub fn load_test_data(test_parent_dir: &str, test_name: &str) -> KernelResult<tempfile::TempDir> {
     let path = format!("{test_parent_dir}/{test_name}.tar.zst");
     let tar = zstd::Decoder::new(std::fs::File::open(path)?)?;
     let mut archive = tar::Archive::new(tar);
@@ -74,10 +289,7 @@ pub fn load_test_data(
 /// This function copies ALL files and subdirectories, including any test artifacts
 /// that may have been created in the source directory. Ensure the source directory
 /// contains only the intended baseline data.
-pub fn copy_directory(
-    source: &std::path::Path,
-    dest: &std::path::Path,
-) -> Result<(), Box<dyn std::error::Error>> {
+pub fn copy_directory(source: &std::path::Path, dest: &std::path::Path) -> KernelResult<()> {
     std::fs::create_dir_all(dest)?;
 
     for entry in std::fs::read_dir(source)? {
@@ -195,36 +407,36 @@ pub fn record_batch_to_bytes_with_props(
 
 /// Anything that implements `IntoArray` can turn itself into a reference to an arrow array
 pub trait IntoArray {
-    fn into_array(self) -> ArrayRef;
+    fn into_arrow_array(self) -> ArrayRef;
 }
 
 impl IntoArray for Vec<i32> {
-    fn into_array(self) -> ArrayRef {
+    fn into_arrow_array(self) -> ArrayRef {
         Arc::new(Int32Array::from(self))
     }
 }
 
 impl IntoArray for Vec<i64> {
-    fn into_array(self) -> ArrayRef {
+    fn into_arrow_array(self) -> ArrayRef {
         Arc::new(Int64Array::from(self))
     }
 }
 
 impl IntoArray for Vec<bool> {
-    fn into_array(self) -> ArrayRef {
+    fn into_arrow_array(self) -> ArrayRef {
         Arc::new(BooleanArray::from(self))
     }
 }
 
 impl IntoArray for Vec<&'static str> {
-    fn into_array(self) -> ArrayRef {
+    fn into_arrow_array(self) -> ArrayRef {
         Arc::new(StringArray::from(self))
     }
 }
 
 /// Generate a record batch from an iterator over (name, array) pairs. Each pair specifies a column
 /// name and the array to associate with it
-pub fn generate_batch<I, F>(items: I) -> Result<RecordBatch, ArrowError>
+pub fn generate_batch<I, F>(items: I) -> KernelResult<RecordBatch, ArrowError>
 where
     I: IntoIterator<Item = (F, ArrayRef)>,
     F: AsRef<str>,
@@ -234,10 +446,10 @@ where
 
 /// Generate a RecordBatch with two columns (id: int, val: str), with values "1,2,3" and "a,b,c"
 /// respectively
-pub fn generate_simple_batch() -> Result<RecordBatch, ArrowError> {
+pub fn generate_simple_batch() -> KernelResult<RecordBatch, ArrowError> {
     generate_batch(vec![
-        ("id", vec![1, 2, 3].into_array()),
-        ("val", vec!["a", "b", "c"].into_array()),
+        ("id", vec![1, 2, 3].into_arrow_array()),
+        ("val", vec!["a", "b", "c"].into_arrow_array()),
     ])
 }
 
@@ -273,7 +485,10 @@ pub fn compacted_log_path_for_versions(start_version: u64, end_version: u64, suf
 }
 
 // Resolve a table from a root and relative path
-fn resolve_table_path(table_root: impl AsRef<str>, relative: &Path) -> DeltaResult<Path> {
+pub(crate) fn resolve_table_path(
+    table_root: impl AsRef<str>,
+    relative: &Path,
+) -> KernelResult<Path> {
     let url = try_parse_uri(table_root)?;
     Ok(Path::from_url_path(url.join(relative.as_ref())?.path())?)
 }
@@ -294,7 +509,7 @@ pub async fn add_commit(
     store: &DynObjectStore,
     version: u64,
     data: String,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> KernelResult<()> {
     let relative_path = delta_path_for_version(version, "json");
     let table_path = resolve_table_path(table_root, &relative_path)?;
     store.put(&table_path, data.into()).await?;
@@ -320,7 +535,7 @@ pub async fn add_staged_commit(
     store: &DynObjectStore,
     version: u64,
     data: String,
-) -> Result<Path, Box<dyn std::error::Error>> {
+) -> KernelResult<Path> {
     let relative_path = staged_commit_path_for_version(version);
     let table_path = resolve_table_path(table_root, &relative_path)?;
     store.put(&table_path, data.into()).await?;
@@ -335,14 +550,191 @@ pub fn into_record_batch(engine_data: Box<dyn EngineData>) -> RecordBatch {
         .into()
 }
 
+/// A modification to an add-file batch's `partitionValues` keys.
+#[derive(Clone, Copy)]
+pub enum AddFilePartitionKeyModify<'a> {
+    Drop {
+        key: &'a str,
+    },
+    Insert {
+        key: &'a str,
+        value: Option<&'a str>,
+    },
+}
+
+/// Applies `modifications` in order to every `partitionValues` row in an add-file batch.
+///
+/// `Drop` removes every entry with the given key. `Insert` appends a new entry.
+///
+/// # Panics
+///
+/// Panics when `batch` does not contain a string-keyed and string-valued `partitionValues` map, or
+/// when the modified batch cannot be constructed.
+pub fn modify_add_file_partition_keys(
+    batch: RecordBatch,
+    modifications: &[AddFilePartitionKeyModify<'_>],
+) -> RecordBatch {
+    if modifications.is_empty() {
+        return batch;
+    }
+
+    let index = batch
+        .schema()
+        .index_of("partitionValues")
+        .expect("partitionValues field in add-file batch");
+    let map = batch.column(index).as_map();
+    let (entry_field, ordered) = match map.data_type() {
+        ArrowDataType::Map(entry_field, ordered) => (entry_field.clone(), *ordered),
+        _ => unreachable!("partitionValues column must be a map"),
+    };
+    let (key_field, value_field) = map.entries_fields();
+    let mut builder = MapBuilder::new(None, StringBuilder::new(), StringBuilder::new())
+        .with_keys_field(key_field.clone())
+        .with_values_field(value_field.clone());
+    for row in 0..map.len() {
+        let entries = map.value(row);
+        let keys = entries.column(0).as_string::<i32>();
+        let values = entries.column(1).as_string::<i32>();
+        let mut partition_values: Vec<(&str, Option<&str>)> = (0..keys.len())
+            .map(|i| (keys.value(i), values.is_valid(i).then(|| values.value(i))))
+            .collect();
+        for modification in modifications {
+            match *modification {
+                AddFilePartitionKeyModify::Drop { key } => {
+                    partition_values.retain(|(existing_key, _)| *existing_key != key);
+                }
+                AddFilePartitionKeyModify::Insert { key, value } => {
+                    partition_values.push((key, value));
+                }
+            }
+        }
+        for (key, value) in partition_values {
+            builder.keys().append_value(key);
+            match value {
+                Some(value) => builder.values().append_value(value),
+                None => builder.values().append_null(),
+            }
+        }
+        builder
+            .append(true)
+            .expect("failed to append partition-values map row");
+    }
+    let (_, offsets, entries, nulls, _) = builder.finish().into_parts();
+    let new_map: ArrayRef = Arc::new(
+        MapArray::try_new(entry_field, offsets, entries, nulls, ordered)
+            .expect("failed to rebuild partition-values map"),
+    );
+
+    let mut columns = batch.columns().to_vec();
+    columns[index] = new_map;
+    RecordBatch::try_new(batch.schema(), columns)
+        .expect("failed to rebuild add-file batch after modifying a partition key")
+}
+
+/// Replaces one row in an Arrow array with a one-row array of the same type.
+///
+/// # Panics
+///
+/// Panics if `replacement` does not contain exactly one row, `row` is out of bounds, or the arrays
+/// cannot be concatenated.
+pub fn replace_array_row(column: &ArrayRef, replacement: ArrayRef, row: usize) -> ArrayRef {
+    assert_eq!(
+        replacement.len(),
+        1,
+        "replacement must contain exactly one row"
+    );
+    let slices = [
+        column.slice(0, row),
+        replacement,
+        column.slice(row + 1, column.len() - row - 1),
+    ];
+    let arrays: Vec<&dyn Array> = slices.iter().map(|array| array.as_ref()).collect();
+    concat(&arrays).expect("replacement value must match the modified column type")
+}
+
+/// Builds nullable deletion-vector values (`addFile.deletionVector` or `removeFile.deletionVector`)
+/// for tests.
+///
+/// Each entry supplies `pathOrInlineDv`; `None` produces a null descriptor. Present descriptors
+/// have no offset and use placeholder size and cardinality values.
+///
+/// # Panics
+///
+/// Panics if the deletion-vector schema cannot be converted to Arrow.
+pub fn deletion_vector_array(
+    storage_type: &str,
+    paths_or_inline_dvs: &[Option<&str>],
+) -> StructArray {
+    let schema: ArrowSchema = (&DeletionVectorDescriptor::to_schema())
+        .try_into_arrow()
+        .expect("deletion-vector schema should convert to Arrow");
+    let row_count = paths_or_inline_dvs.len();
+
+    StructArray::new(
+        schema.fields().clone(),
+        vec![
+            Arc::new(StringArray::from(
+                paths_or_inline_dvs
+                    .iter()
+                    .map(|path| path.map(|_| storage_type))
+                    .collect::<Vec<_>>(),
+            )), // storageType
+            Arc::new(StringArray::from(paths_or_inline_dvs.to_vec())), // pathOrInlineDv
+            Arc::new(Int32Array::from(vec![None; row_count])),         // offset
+            Arc::new(Int32Array::from(
+                paths_or_inline_dvs
+                    .iter()
+                    .map(|path| path.map(|_| 1))
+                    .collect::<Vec<_>>(),
+            )), // sizeInBytes
+            Arc::new(Int64Array::from(
+                paths_or_inline_dvs
+                    .iter()
+                    .map(|path| path.map(|_| 1))
+                    .collect::<Vec<_>>(),
+            )), // cardinality
+        ],
+        Some(NullBuffer::from(
+            paths_or_inline_dvs
+                .iter()
+                .map(Option::is_some)
+                .collect::<Vec<_>>(),
+        )),
+    )
+}
+
+/// Returns a copy of `batch` with `field` replaced by `column`.
+///
+/// # Panics
+///
+/// Panics if `field` does not exist or `column` is incompatible with the batch schema.
+pub fn replace_column(batch: &RecordBatch, field: &str, column: ArrayRef) -> RecordBatch {
+    let schema = batch.schema();
+    let index = schema.index_of(field).expect("field in schema");
+    let mut columns = batch.columns().to_vec();
+    columns[index] = column;
+    RecordBatch::try_new(schema, columns).expect("replacement column must match the batch schema")
+}
+
+pub fn create_default_engine(
+    table_root: &url::Url,
+) -> KernelResult<Arc<DefaultEngine<TokioBackgroundExecutor>>> {
+    create_default_engine_with_batch(table_root, None)
+}
+
 /// Helper to create a DefaultEngine with the default executor for tests.
 ///
 /// Uses `TokioBackgroundExecutor` as the default executor.
-pub fn create_default_engine(
+pub fn create_default_engine_with_batch(
     table_root: &url::Url,
-) -> DeltaResult<Arc<DefaultEngine<TokioBackgroundExecutor>>> {
+    batch_size: Option<usize>,
+) -> KernelResult<Arc<DefaultEngine<TokioBackgroundExecutor>>> {
     let store = store_from_url(table_root)?;
-    Ok(Arc::new(DefaultEngineBuilder::new(store).build()))
+    let mut builder = DefaultEngineBuilder::new(store);
+    if let Some(batch_size) = batch_size {
+        builder = builder.with_batch_size(NonZero::new(batch_size).unwrap());
+    }
+    Ok(Arc::new(builder.build()))
 }
 
 /// Helper to create a DefaultEngine with the default executor for tests.
@@ -350,7 +742,7 @@ pub fn create_default_engine(
 /// Uses `TokioBackgroundExecutor` as the default executor.
 pub fn create_default_engine_mt_executor(
     table_root: &url::Url,
-) -> DeltaResult<Arc<DefaultEngine<TokioMultiThreadExecutor>>> {
+) -> KernelResult<Arc<DefaultEngine<TokioMultiThreadExecutor>>> {
     let store = store_from_url(table_root)?;
     let task_executor = Arc::new(TokioMultiThreadExecutor::new(
         tokio::runtime::Handle::current(),
@@ -373,19 +765,20 @@ pub fn create_default_engine_mt_executor(
 /// ```ignore
 /// let (_temp_dir, table_path, engine) = test_table_setup()?;
 /// ```
-pub fn test_table_setup() -> DeltaResult<(
+pub fn test_table_setup() -> KernelResult<(
     tempfile::TempDir,
     String,
     Arc<DefaultEngine<TokioBackgroundExecutor>>,
 )> {
-    let temp_dir = tempfile::tempdir().map_err(|e| delta_kernel::Error::generic(e.to_string()))?;
+    let temp_dir =
+        tempfile::tempdir().map_err(|e| delta_kernel::KernelError::generic(e.to_string()))?;
     let table_path = temp_dir
         .path()
         .to_str()
-        .ok_or_else(|| delta_kernel::Error::generic("Invalid path"))?
+        .ok_or_else(|| delta_kernel::KernelError::generic("Invalid path"))?
         .to_string();
     let table_url = url::Url::from_directory_path(&table_path)
-        .map_err(|_| delta_kernel::Error::generic("Invalid URL"))?;
+        .map_err(|_| delta_kernel::KernelError::generic("Invalid URL"))?;
     let engine = create_default_engine(&table_url)?;
     Ok((temp_dir, table_path, engine))
 }
@@ -395,19 +788,20 @@ pub fn test_table_setup() -> DeltaResult<(
 ///
 /// Returns `(temp_dir, table_path, engine)` for use in integration tests.
 /// The `temp_dir` must be kept alive for the duration of the test to prevent cleanup.
-pub fn test_table_setup_mt() -> DeltaResult<(
+pub fn test_table_setup_mt() -> KernelResult<(
     tempfile::TempDir,
     String,
     Arc<DefaultEngine<TokioMultiThreadExecutor>>,
 )> {
-    let temp_dir = tempfile::tempdir().map_err(|e| delta_kernel::Error::generic(e.to_string()))?;
+    let temp_dir =
+        tempfile::tempdir().map_err(|e| delta_kernel::KernelError::generic(e.to_string()))?;
     let table_path = temp_dir
         .path()
         .to_str()
-        .ok_or_else(|| delta_kernel::Error::generic("Invalid path"))?
+        .ok_or_else(|| delta_kernel::KernelError::generic("Invalid path"))?
         .to_string();
     let table_url = url::Url::from_directory_path(&table_path)
-        .map_err(|_| delta_kernel::Error::generic("Invalid URL"))?;
+        .map_err(|_| delta_kernel::KernelError::generic("Invalid URL"))?;
     let engine = create_default_engine_mt_executor(&table_url)?;
     Ok((temp_dir, table_path, engine))
 }
@@ -437,8 +831,14 @@ pub fn engine_store_setup(
     (storage, engine, url)
 }
 
+/// Fixed in-commit timestamp (milliseconds since the Unix epoch) written by [`create_table`] when
+/// the `inCommitTimestamp` writer feature is enabled.
+pub const TEST_ICT_ENABLEMENT_TIMESTAMP: i64 = 1612345678;
+
 // we provide this table creation function since we only do appends to existing tables for now.
 // this will just create an empty table with the given schema. (just protocol + metadata actions)
+// For property-gated writer features, this helper also writes the corresponding enablement
+// property when the writer feature is requested.
 #[allow(clippy::too_many_arguments)]
 pub async fn create_table(
     store: Arc<DynObjectStore>,
@@ -448,8 +848,95 @@ pub async fn create_table(
     use_37_protocol: bool,
     reader_features: Vec<&str>,
     writer_features: Vec<&str>,
-) -> Result<Url, Box<dyn std::error::Error>> {
+) -> KernelResult<Url> {
+    create_table_impl(
+        store,
+        table_path,
+        schema,
+        partition_columns,
+        use_37_protocol,
+        reader_features,
+        writer_features,
+        "name",
+    )
+    .await
+}
+
+/// Like [`create_table`], but writes `delta.columnMapping.mode` as `column_mapping_mode` instead
+/// of always `"name"`. No-op when `columnMapping` isn't in `reader_features`.
+#[allow(clippy::too_many_arguments)]
+pub async fn create_table_with_column_mapping_mode(
+    store: Arc<DynObjectStore>,
+    table_path: Url,
+    schema: SchemaRef,
+    partition_columns: &[&str],
+    use_37_protocol: bool,
+    reader_features: Vec<&str>,
+    writer_features: Vec<&str>,
+    column_mapping_mode: &str,
+) -> KernelResult<Url> {
+    create_table_impl(
+        store,
+        table_path,
+        schema,
+        partition_columns,
+        use_37_protocol,
+        reader_features,
+        writer_features,
+        column_mapping_mode,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn create_table_impl(
+    store: Arc<DynObjectStore>,
+    table_path: Url,
+    schema: SchemaRef,
+    partition_columns: &[&str],
+    use_37_protocol: bool,
+    mut reader_features: Vec<&str>,
+    mut writer_features: Vec<&str>,
+    column_mapping_mode: &str,
+) -> KernelResult<Url> {
     let table_id = "test_id";
+
+    // IcebergCompatV3 requires ColumnMapping, RowTracking, and DomainMetadata. Add them so callers
+    // can pass just `icebergCompatV3` (plus e.g. `allowColumnDefaults`) and get a loadable table.
+    let enable_iceberg_compat_v3 = writer_features.contains(&"icebergCompatV3");
+    if enable_iceberg_compat_v3 {
+        if !reader_features.contains(&"columnMapping") {
+            reader_features.push("columnMapping");
+        }
+        for f in ["columnMapping", "rowTracking", "domainMetadata"] {
+            if !writer_features.contains(&f) {
+                writer_features.push(f);
+            }
+        }
+    }
+
+    // adaptiveMetadata auto-enables its dependencies (see `enable_adaptive_metadata_dependencies`)
+    // so callers can pass just `adaptiveMetadata-preview` and get a loadable table.
+    let enable_adaptive_metadata = reader_features.contains(&"adaptiveMetadata-preview")
+        || writer_features.contains(&"adaptiveMetadata-preview");
+    if enable_adaptive_metadata {
+        enable_adaptive_metadata_dependencies(&mut reader_features, &mut writer_features);
+    }
+
+    // Column mapping requires per-field `id`/`physicalName` metadata, without which snapshot load
+    // fails. Assign it here (with nested ids for iceberg v3 / adaptiveMetadata); `max_column_id`
+    // feeds `delta.columnMapping.maxColumnId` below.
+    let (schema, max_column_id) = if reader_features.contains(&"columnMapping") {
+        let mut max_id = find_max_column_id_in_schema(&schema).unwrap_or(0);
+        let schema = assign_column_mapping_metadata(
+            &schema,
+            &mut max_id,
+            enable_iceberg_compat_v3 || enable_adaptive_metadata,
+        )?;
+        (Arc::new(schema), max_id)
+    } else {
+        (schema, 0i64)
+    };
     let schema = serde_json::to_string(&schema)?;
 
     let protocol = if use_37_protocol {
@@ -474,7 +961,17 @@ pub async fn create_table(
         let mut config = serde_json::Map::new();
 
         if reader_features.contains(&"columnMapping") {
-            config.insert("delta.columnMapping.mode".to_string(), json!("name"));
+            config.insert(
+                "delta.columnMapping.mode".to_string(),
+                json!(column_mapping_mode),
+            );
+            config.insert(
+                "delta.columnMapping.maxColumnId".to_string(),
+                json!(max_column_id.to_string()),
+            );
+        }
+        if writer_features.contains(&"icebergCompatV3") {
+            config.insert("delta.enableIcebergCompatV3".to_string(), json!("true"));
         }
         if writer_features.contains(&"rowTracking") {
             config.insert("delta.enableRowTracking".to_string(), json!("true"));
@@ -495,11 +992,14 @@ pub async fn create_table(
             );
             config.insert(
                 "delta.inCommitTimestampEnablementTimestamp".to_string(),
-                json!("1612345678"),
+                json!(TEST_ICT_ENABLEMENT_TIMESTAMP.to_string()),
             );
         }
         if writer_features.contains(&"changeDataFeed") {
             config.insert("delta.enableChangeDataFeed".to_string(), json!("true"));
+        }
+        if writer_features.contains(&"deletionVectors") {
+            config.insert("delta.enableDeletionVectors".to_string(), json!("true"));
         }
         if reader_features.contains(&"catalogManaged") {
             config.insert("io.unitycatalog.tableId".to_string(), json!(table_id));
@@ -525,7 +1025,7 @@ pub async fn create_table(
     // Add commitInfo with ICT if ICT is enabled
     let commit_info = if writer_features.contains(&"inCommitTimestamp") {
         // When ICT is enabled from version 0, we need to include it in the initial commit
-        let timestamp = 1612345678i64; // Use a fixed timestamp for testing
+        let timestamp = TEST_ICT_ENABLEMENT_TIMESTAMP;
         Some(json!({
             "commitInfo": {
                 "timestamp": timestamp,
@@ -566,6 +1066,115 @@ pub async fn create_table(
     Ok(table_path)
 }
 
+/// Adds the features `adaptiveMetadata-preview` depends on to `reader_features` and
+/// `writer_features` (each only if not already present).
+///
+/// adaptiveMetadata requires column mapping (in `id` mode, set by the caller) plus RowTracking,
+/// DomainMetadata, DeletionVectors, and InCommitTimestamp. The ReaderWriter dependencies are
+/// mirrored into both feature lists; the writer-only dependencies are added to `writer_features`.
+fn enable_adaptive_metadata_dependencies<'a>(
+    reader_features: &mut Vec<&'a str>,
+    writer_features: &mut Vec<&'a str>,
+) {
+    // ReaderWriter features must appear in both reader and writer feature lists.
+    for f in [
+        "adaptiveMetadata-preview",
+        "columnMapping",
+        "deletionVectors",
+    ] {
+        if !reader_features.contains(&f) {
+            reader_features.push(f);
+        }
+        if !writer_features.contains(&f) {
+            writer_features.push(f);
+        }
+    }
+    for f in ["rowTracking", "domainMetadata", "inCommitTimestamp"] {
+        if !writer_features.contains(&f) {
+            writer_features.push(f);
+        }
+    }
+}
+
+/// Returns a copy of `schema` with `CURRENT_DEFAULT` metadata attached to the named top-level
+/// fields.
+///
+/// `column_defaults` maps `column_name -> default_sql`. The raw SQL is stored verbatim; this
+/// helper does not parse or validate it.
+///
+/// # Errors
+///
+/// Returns an error if `column_defaults` names a column that is not a top-level field of `schema`.
+pub fn schema_with_column_defaults(
+    schema: &StructType,
+    mut column_defaults: HashMap<&str, &str>,
+) -> KernelResult<SchemaRef> {
+    let augmented_fields: Vec<_> = schema
+        .fields()
+        .map(|field| match column_defaults.remove(field.name.as_str()) {
+            Some(sql) => field.clone().add_metadata([(
+                ColumnMetadataKey::CurrentDefault.as_ref().to_string(),
+                MetadataValue::String(sql.to_string()),
+            )]),
+            None => field.clone(),
+        })
+        .collect();
+    if !column_defaults.is_empty() {
+        return Err(KernelError::generic(format!(
+            "column defaults reference unknown top-level columns: {:?}",
+            column_defaults.into_keys().collect::<Vec<_>>()
+        )));
+    }
+
+    Ok(Arc::new(StructType::try_new(augmented_fields)?))
+}
+
+/// Creates an empty test table using protocol version (3, 7).
+///
+/// # Parameters
+///
+/// - `schema`: The table schema.
+/// - `partition_columns`: The table's partition columns.
+/// - `local_directory`: The local table directory, or `None` for an in-memory table.
+/// - `table_base_name`: The table name prefix.
+///
+/// # Returns
+///
+/// The table URL, engine, object store, and table label.
+///
+/// # Errors
+///
+/// Returns an error if the table cannot be created.
+pub async fn setup_test_table_p37(
+    schema: SchemaRef,
+    partition_columns: &[&str],
+    local_directory: Option<&Url>,
+    table_base_name: &str,
+) -> KernelResult<(
+    Url,
+    DefaultEngine<TokioBackgroundExecutor>,
+    Arc<DynObjectStore>,
+    &'static str,
+)> {
+    let table_name = format!("{table_base_name}_37");
+    let (store, engine, table_location) = engine_store_setup(table_name.as_str(), local_directory);
+    Ok((
+        create_table(
+            store.clone(),
+            table_location,
+            schema,
+            partition_columns,
+            true,
+            vec![],
+            vec![],
+        )
+        .await?,
+        engine,
+        store,
+        "test_table_37",
+    ))
+}
+
 /// Creates two empty test tables, one with 37 protocol and one with 11 protocol.  the tables will
 /// be named {table_base_name}_11 and {table_base_name}_37. The local_directory param can be set to
 /// write out the tables to the local filesystem, passing in None will create in-memory tables
@@ -574,37 +1183,26 @@ pub async fn setup_test_tables(
     partition_columns: &[&str],
     local_directory: Option<&Url>,
     table_base_name: &str,
-) -> Result<
+) -> KernelResult<
     Vec<(
         Url,
         DefaultEngine<TokioBackgroundExecutor>,
         Arc<DynObjectStore>,
         &'static str,
     )>,
-    Box<dyn std::error::Error>,
 > {
     let table_name_11 = format!("{table_base_name}_11");
-    let table_name_37 = format!("{table_base_name}_37");
     let (store_11, engine_11, table_location_11) =
         engine_store_setup(table_name_11.as_str(), local_directory);
-    let (store_37, engine_37, table_location_37) =
-        engine_store_setup(table_name_37.as_str(), local_directory);
+    let table_37 = setup_test_table_p37(
+        schema.clone(),
+        partition_columns,
+        local_directory,
+        table_base_name,
+    )
+    .await?;
     Ok(vec![
-        (
-            create_table(
-                store_37.clone(),
-                table_location_37,
-                schema.clone(),
-                partition_columns,
-                true,
-                vec![],
-                vec![],
-            )
-            .await?,
-            engine_37,
-            store_37,
-            "test_table_37",
-        ),
+        table_37,
         (
             create_table(
                 store_11.clone(),
@@ -623,10 +1221,10 @@ pub async fn setup_test_tables(
     ])
 }
 
-pub fn read_scan(scan: &Scan, engine: Arc<dyn Engine>) -> DeltaResult<Vec<RecordBatch>> {
+pub fn read_scan(scan: &Scan, engine: Arc<dyn Engine>) -> Result<Vec<RecordBatch>> {
     let scan_results = scan.execute(engine)?;
     scan_results
-        .map(EngineDataArrowExt::try_into_record_batch)
+        .map(|batch| batch.and_then(|batch| batch.try_into_record_batch().map_err(Into::into)))
         .try_collect()
 }
 
@@ -634,7 +1232,7 @@ pub fn test_read(
     expected: &ArrowEngineData,
     url: &Url,
     engine: Arc<dyn Engine>,
-) -> DeltaResult<()> {
+) -> delta_kernel::Result<()> {
     let snapshot = Snapshot::builder_for(url.clone()).build(engine.as_ref())?;
     let scan = snapshot.scan_builder().build()?;
     let batches = read_scan(&scan, engine)?;
@@ -667,16 +1265,55 @@ pub async fn insert_data<E: TaskExecutor>(
     snapshot: Arc<Snapshot>,
     engine: &Arc<DefaultEngine<E>>,
     columns: Vec<ArrayRef>,
-) -> DeltaResult<CommitResult> {
-    let arrow_schema = TryFromKernel::try_from_kernel(snapshot.schema().as_ref())?;
-    let batch = RecordBatch::try_new(Arc::new(arrow_schema), columns)
-        .map_err(|e| delta_kernel::Error::generic(e.to_string()))?;
-    let mut txn = snapshot
-        .transaction(Box::new(FileSystemCommitter::new()), engine.as_ref())?
-        .with_operation("WRITE".to_string())
-        .with_data_change(true);
+) -> Result<CommitResult> {
+    insert_data_with(
+        snapshot,
+        engine,
+        columns,
+        Box::new(FileSystemCommitter::new()),
+        "WRITE",
+        /* data_change */ true,
+        /* is_blind_append */ false,
+    )
+    .await
+}
 
-    let write_context = txn.unpartitioned_write_context()?;
+/// Like [`insert_data`] but with the `committer` and the commit's `operation`, `data_change`, and
+/// blind-append flag configurable. Pass [`TestCatalogCommitter`] for catalog-managed tables.
+#[allow(clippy::too_many_arguments)]
+pub async fn insert_data_with<E: TaskExecutor>(
+    snapshot: Arc<Snapshot>,
+    engine: &Arc<DefaultEngine<E>>,
+    columns: Vec<ArrayRef>,
+    committer: Box<dyn Committer>,
+    operation: &str,
+    data_change: bool,
+    is_blind_append: bool,
+) -> Result<CommitResult> {
+    let arrow_schema = TryFromKernel::try_from_kernel(snapshot.schema().as_ref())
+        .map_err(delta_kernel::KernelError::from)?;
+    let batch = RecordBatch::try_new(Arc::new(arrow_schema), columns)
+        .map_err(|e| delta_kernel::KernelError::generic(e.to_string()))?;
+    let operation = match operation {
+        "WRITE" => UpdateTableOperation::Write,
+        "STREAMING UPDATE" => UpdateTableOperation::StreamingUpdate,
+        "ALTER TABLE" => UpdateTableOperation::AlterTable,
+        "DELETE" => UpdateTableOperation::Delete,
+        "UPDATE" => UpdateTableOperation::Update,
+        "MERGE" => UpdateTableOperation::Merge,
+        "OPTIMIZE" => UpdateTableOperation::Optimize,
+        "REORG" => UpdateTableOperation::Reorg,
+        operation => UpdateTableOperation::Custom(operation.to_string()),
+    };
+    let mut builder = snapshot.update_table(operation, "test-utils", data_change);
+    if is_blind_append {
+        builder = builder.with_blind_append();
+    }
+    let mut txn = builder.build(engine.as_ref(), committer)?;
+    txn.ack_column_defaults();
+
+    let write_state = txn.write_state()?;
+    let write_context = write_state.write_context_builder().build()?;
     let add_files_metadata = engine
         .write_parquet(&ArrowEngineData::new(batch), &write_context)
         .await?;
@@ -685,12 +1322,113 @@ pub async fn insert_data<E: TaskExecutor>(
     txn.commit(engine.as_ref())
 }
 
+/// Starts a `WRITE` transaction using the passed snapshot and a [`FileSystemCommitter`].
+pub fn begin_transaction(snapshot: Arc<Snapshot>, engine: &dyn Engine) -> Result<Transaction> {
+    begin_transaction_with(
+        snapshot,
+        engine,
+        UpdateTableOperation::Write,
+        "test-utils",
+        true,
+        |builder| builder,
+    )
+}
+
+/// Starts a transaction with `operation`, `engine_info`, and `data_change` after applying
+/// `configure`.
+///
+/// Uses `snapshot` as the read state and `engine` for build validation. Returns the built
+/// transaction using a [`FileSystemCommitter`], or an error if the configured intent is invalid.
+pub fn begin_transaction_with(
+    snapshot: Arc<Snapshot>,
+    engine: &dyn Engine,
+    operation: UpdateTableOperation,
+    engine_info: impl Into<String>,
+    data_change: bool,
+    configure: impl FnOnce(UpdateTableTransactionBuilder) -> UpdateTableTransactionBuilder,
+) -> Result<Transaction> {
+    configure(snapshot.update_table(operation, engine_info, data_change))
+        .build(engine, Box::new(FileSystemCommitter::new()))
+}
+
+/// A catalog [`Committer`] for tests: writes every commit directly to the published Delta log
+/// path, so catalog-managed tables can be created and appended to without a real catalog.
+pub struct TestCatalogCommitter;
+
+impl Committer for TestCatalogCommitter {
+    fn commit(
+        &self,
+        engine: &dyn Engine,
+        actions: Box<dyn KernelResultIterator<FilteredEngineData> + '_>,
+        commit_metadata: CommitMetadata,
+    ) -> KernelResult<CommitResponse> {
+        let path = commit_metadata.published_commit_path()?;
+        let written_size =
+            engine
+                .json_handler()
+                .write_json_file(&path, Box::new(actions), false)?;
+        Ok(CommitResponse::Committed {
+            file_meta: FileMeta::new(path, commit_metadata.in_commit_timestamp(), written_size),
+        })
+    }
+
+    fn is_catalog_committer(&self) -> bool {
+        true
+    }
+
+    fn publish(&self, _: &dyn Engine, _: PublishMetadata) -> KernelResult<()> {
+        Ok(())
+    }
+}
+
+/// Load latest snapshot from `table_url` and start a transaction using a [`FileSystemCommitter`].
+///
+/// Convenience for the common test pattern of building a fresh snapshot just to start a
+/// transaction, when the snapshot itself is not needed afterward.
+pub fn load_and_begin_transaction(
+    table_url: impl AsRef<str>,
+    engine: &dyn Engine,
+) -> delta_kernel::Result<Transaction> {
+    load_and_begin_transaction_with(
+        table_url,
+        engine,
+        UpdateTableOperation::Write,
+        "test-utils",
+        true,
+        |builder| builder,
+    )
+}
+
+/// Loads the latest snapshot from `table_url` and starts a transaction with `operation` and
+/// `engine_info` and `data_change`.
+///
+/// Applies `configure` to the builder and uses `engine` for snapshot loading and build validation.
+/// Returns the built transaction, or propagates snapshot loading and builder validation errors.
+pub fn load_and_begin_transaction_with(
+    table_url: impl AsRef<str>,
+    engine: &dyn Engine,
+    operation: UpdateTableOperation,
+    engine_info: impl Into<String>,
+    data_change: bool,
+    configure: impl FnOnce(UpdateTableTransactionBuilder) -> UpdateTableTransactionBuilder,
+) -> delta_kernel::Result<Transaction> {
+    let snapshot = Snapshot::builder_for(table_url).build(engine)?;
+    begin_transaction_with(
+        snapshot,
+        engine,
+        operation,
+        engine_info,
+        data_change,
+        configure,
+    )
+}
+
 // Helper function to set json values in a serde_json Values
 pub fn set_json_value(
     value: &mut serde_json::Value,
     path: &str,
     new_value: serde_json::Value,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> KernelResult<(), Box<dyn std::error::Error>> {
     let mut path_string = path.replace(".", "/");
     path_string.insert(0, '/');
     let v = value
@@ -703,28 +1441,25 @@ pub fn set_json_value(
 /// Returns a nested schema with 6 top-level fields including a nested struct:
 /// `[row_number: long, name: string, score: double, address: {street: string, city: string}, tag:
 /// string, value: int]`
-pub fn nested_schema() -> Result<SchemaRef, Box<dyn std::error::Error>> {
-    Ok(Arc::new(StructType::try_new(vec![
-        StructField::nullable("row_number", DataType::LONG),
-        StructField::nullable("name", DataType::STRING),
-        StructField::nullable("score", DataType::DOUBLE),
-        StructField::nullable(
-            "address",
-            StructType::try_new(vec![
-                StructField::nullable("street", DataType::STRING),
-                StructField::nullable("city", DataType::STRING),
-            ])?,
-        ),
-        StructField::nullable("tag", DataType::STRING),
-        StructField::nullable("value", DataType::INTEGER),
-    ])?))
+pub fn nested_schema() -> KernelResult<SchemaRef> {
+    Ok(schema_ref! {
+        nullable "row_number": LONG,
+        nullable "name": STRING,
+        nullable "score": DOUBLE,
+        nullable "address": {
+            nullable "street": STRING,
+            nullable "city": STRING,
+        },
+        nullable "tag": STRING,
+        nullable "value": INTEGER,
+    })
 }
 
 /// Returns two [`RecordBatch`]es with hardcoded test data matching [`nested_schema`].
 ///
 /// Batch 1: rows 1..3, names alice/bob/charlie, streets st1..st3
 /// Batch 2: rows 4..6, names dave/eve/frank, streets st4..st6
-pub fn nested_batches() -> Result<Vec<RecordBatch>, Box<dyn std::error::Error>> {
+pub fn nested_batches() -> KernelResult<Vec<RecordBatch>> {
     let schema = nested_schema()?;
     let arrow_schema: ArrowSchema = TryFromKernel::try_from_kernel(schema.as_ref())?;
     let address_fields = match arrow_schema.field_with_name("address").unwrap().data_type() {
@@ -739,7 +1474,7 @@ pub fn nested_batches() -> Result<Vec<RecordBatch>, Box<dyn std::error::Error>> 
                  cities: Vec<Option<&str>>,
                  tags: Vec<Option<&str>>,
                  values: Vec<Option<i32>>|
-     -> Result<RecordBatch, Box<dyn std::error::Error>> {
+     -> KernelResult<RecordBatch> {
         let address_array = StructArray::new(
             address_fields.clone(),
             vec![
@@ -789,34 +1524,30 @@ pub fn nested_batches() -> Result<Vec<RecordBatch>, Box<dyn std::error::Error>> 
 
 /// Schema with one column of the given type: `(id INT, col <dtype>)`.
 pub fn schema_with_type(dtype: DataType) -> SchemaRef {
-    Arc::new(StructType::new_unchecked(vec![
-        StructField::new("id", DataType::INTEGER, true),
-        StructField::new("col", dtype, true),
-    ]))
+    schema_ref! {
+        nullable "id": INTEGER,
+        nullable "col": (dtype),
+    }
 }
 
 /// Schema with the given type nested inside a struct:
 /// `(id INT, nested STRUCT<inner <dtype>>)`.
 pub fn nested_schema_with_type(dtype: DataType) -> SchemaRef {
-    Arc::new(StructType::new_unchecked(vec![
-        StructField::new("id", DataType::INTEGER, true),
-        StructField::new(
-            "nested",
-            DataType::Struct(Box::new(StructType::new_unchecked(vec![StructField::new(
-                "inner", dtype, true,
-            )]))),
-            true,
-        ),
-    ]))
+    schema_ref! {
+        nullable "id": INTEGER,
+        nullable "nested": {
+            nullable "inner": (dtype),
+        },
+    }
 }
 
 /// Schema with two columns of the given type: `(id INT, col1 <dtype>, col2 <dtype>)`.
 pub fn multi_schema_with_type(dtype: DataType) -> SchemaRef {
-    Arc::new(StructType::new_unchecked(vec![
-        StructField::new("id", DataType::INTEGER, true),
-        StructField::new("col1", dtype.clone(), true),
-        StructField::new("col2", dtype, true),
-    ]))
+    schema_ref! {
+        nullable "id": INTEGER,
+        nullable "col1": (dtype.clone()),
+        nullable "col2": (dtype),
+    }
 }
 
 pub fn top_level_ntz_schema() -> SchemaRef {
@@ -843,6 +1574,18 @@ pub fn multiple_variant_schema() -> SchemaRef {
     multi_schema_with_type(DataType::unshredded_variant())
 }
 
+pub fn top_level_file_schema() -> SchemaRef {
+    schema_with_type(DataType::file_type())
+}
+
+pub fn nested_file_schema() -> SchemaRef {
+    nested_schema_with_type(DataType::file_type())
+}
+
+pub fn multiple_file_schema() -> SchemaRef {
+    multi_schema_with_type(DataType::file_type())
+}
+
 /// Returns column mapping table properties for the given mode, or empty for `"none"`.
 pub fn cm_properties(mode: &str) -> Vec<(&str, &str)> {
     if mode == "none" {
@@ -857,7 +1600,7 @@ pub fn cm_properties(mode: &str) -> Vec<(&str, &str)> {
 pub fn resolve_field<'a>(
     schema: &'a delta_kernel::schema::StructType,
     path: &[impl AsRef<str>],
-) -> Result<&'a delta_kernel::schema::StructField, String> {
+) -> KernelResult<&'a delta_kernel::schema::StructField, String> {
     let path_str: Vec<&str> = path.iter().map(|s| s.as_ref()).collect();
     let display = path_str.join(".");
     let (last, rest) = path.split_last().ok_or_else(|| "empty path".to_string())?;
@@ -889,7 +1632,7 @@ pub fn assert_schema_has_field(schema: &delta_kernel::schema::StructType, path: 
     resolve_field(schema, path).unwrap();
 }
 
-pub fn assert_result_error_with_message<T, E: ToString>(res: Result<T, E>, message: &str) {
+pub fn assert_result_error_with_message<T, E: ToString>(res: KernelResult<T, E>, message: &str) {
     match res {
         Ok(_) => panic!("Expected error, but got Ok result"),
         Err(error) => {
@@ -902,12 +1645,41 @@ pub fn assert_result_error_with_message<T, E: ToString>(res: Result<T, E>, messa
     }
 }
 
+/// Collect `row_id` values from scan batches produced with a `MetadataColumnSpec::RowId` schema.
+pub fn collect_row_ids(batches: &[RecordBatch]) -> Vec<i64> {
+    batches
+        .iter()
+        .flat_map(|b| {
+            b.column_by_name("row_id")
+                .expect("row_id column not found in batch")
+                .as_primitive::<Int64Type>()
+                .values()
+                .to_vec()
+        })
+        .collect()
+}
+
+/// Assert every `row_id` across the batches is unique.
+pub fn assert_row_ids_unique(batches: &[RecordBatch]) {
+    let row_ids = collect_row_ids(batches);
+    let unique: HashSet<i64> = row_ids.iter().copied().collect();
+    assert_eq!(
+        unique.len(),
+        row_ids.len(),
+        "row IDs must be globally unique: found {} duplicate(s) among {} row(s)",
+        row_ids.len() - unique.len(),
+        row_ids.len(),
+    );
+}
+
 /// Creates add file metadata for one or more files without partition values.
-/// Each tuple contains: (file_path, file_size, mod_time, num_records)
+///
+/// Each tuple contains `(file_path, file_size, mod_time, num_records)`. `num_records` is
+/// `Option<i64>` so callers can produce a NULL `stats.numRecords` cell.
 pub fn create_add_files_metadata(
     add_files_schema: &SchemaRef,
-    files: Vec<(&str, i64, i64, i64)>,
-) -> Result<Box<dyn delta_kernel::EngineData>, Box<dyn std::error::Error>> {
+    files: Vec<(&str, i64, i64, Option<i64>)>,
+) -> KernelResult<Box<dyn delta_kernel::EngineData>> {
     let num_files = files.len();
 
     // Build arrays for each file
@@ -959,12 +1731,12 @@ pub fn create_add_files_metadata(
 
     let stats_struct = StructArray::from(vec![
         (
-            Arc::new(Field::new("numRecords", ArrowDataType::Int64, true)),
+            Arc::new(Field::new(NUM_RECORDS, ArrowDataType::Int64, true)),
             Arc::new(num_records_array) as ArrayRef,
         ),
         (
             Arc::new(Field::new(
-                "nullCount",
+                NULL_COUNT,
                 ArrowDataType::Struct(empty_struct_fields.clone()),
                 true,
             )),
@@ -972,7 +1744,7 @@ pub fn create_add_files_metadata(
         ),
         (
             Arc::new(Field::new(
-                "minValues",
+                MIN_VALUES,
                 ArrowDataType::Struct(empty_struct_fields.clone()),
                 true,
             )),
@@ -980,14 +1752,14 @@ pub fn create_add_files_metadata(
         ),
         (
             Arc::new(Field::new(
-                "maxValues",
+                MAX_VALUES,
                 ArrowDataType::Struct(empty_struct_fields),
                 true,
             )),
             Arc::new(empty_struct) as ArrayRef,
         ),
         (
-            Arc::new(Field::new("tightBounds", ArrowDataType::Boolean, true)),
+            Arc::new(Field::new(TIGHT_BOUNDS, ArrowDataType::Boolean, true)),
             Arc::new(tight_bounds_array) as ArrayRef,
         ),
     ]);
@@ -1010,30 +1782,34 @@ pub fn create_add_files_metadata(
 /// snapshot.
 pub async fn write_batch_to_table(
     snapshot: &Arc<Snapshot>,
-    engine: &DefaultEngine<impl delta_kernel::engine::default::executor::TaskExecutor>,
+    engine: &DefaultEngine<impl delta_kernel_default_engine::executor::TaskExecutor>,
     data: RecordBatch,
     partition_values: HashMap<String, Scalar>,
-) -> Result<Arc<Snapshot>, Box<dyn std::error::Error>> {
+) -> Result<Arc<Snapshot>> {
     let mut txn = snapshot
         .clone()
-        .transaction(Box::new(FileSystemCommitter::new()), engine)?
-        .with_engine_info("DefaultEngine")
-        .with_data_change(true);
+        .update_table(UpdateTableOperation::Write, "DefaultEngine", true)
+        .build(engine, Box::new(FileSystemCommitter::new()))?;
+    txn.ack_column_defaults();
+    let write_state = txn.write_state()?;
     let write_context = if txn.logical_partition_columns().is_empty() {
         assert!(
             partition_values.is_empty(),
             "partition_values should be empty for unpartitioned tables"
         );
-        txn.unpartitioned_write_context()?
+        write_state.write_context_builder().build()?
     } else {
-        txn.partitioned_write_context(partition_values)?
+        write_state
+            .write_context_builder()
+            .with_partition_values(partition_values)
+            .build()?
     };
     let add_meta = engine
         .write_parquet(&ArrowEngineData::new(data), &write_context)
         .await?;
     txn.add_files(add_meta);
     match txn.commit(engine)? {
-        delta_kernel::transaction::CommitResult::CommittedTransaction(c) => Ok(c
+        delta_kernel::transaction::CommitResult::Committed(c) => Ok(c
             .post_commit_snapshot()
             .expect("Failed to get post_commit_snapshot")
             .clone()),
@@ -1045,6 +1821,210 @@ pub async fn write_batch_to_table(
 pub struct AddInfo {
     pub path: String,
     pub stats: Option<serde_json::Value>,
+}
+
+/// A [`CancellationToken`] for tests. Start uncancelled and flip it with
+/// [`cancel`](Self::cancel), or construct one already cancelled with
+/// [`cancelled`](Self::cancelled).
+///
+/// The [`cancelled_future`](CancellationToken::cancelled_future) future is backed by a
+/// [`tokio::sync::Notify`] so it resolves when [`cancel`](Self::cancel) fires even from another
+/// thread -- this drives the default engine's mid-read cancellation race, not just the synchronous
+/// `is_cancelled` poll.
+#[derive(Debug, Default)]
+pub struct TestCancellationToken {
+    cancelled: std::sync::atomic::AtomicBool,
+    notify: tokio::sync::Notify,
+}
+
+impl TestCancellationToken {
+    /// A token that is already cancelled.
+    pub fn cancelled() -> Self {
+        let token = Self::default();
+        token.cancel();
+        token
+    }
+
+    /// Request cancellation, waking any future returned by
+    /// [`cancelled_future`](CancellationToken::cancelled_future).
+    pub fn cancel(&self) {
+        self.cancelled
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.notify.notify_waiters();
+    }
+}
+
+impl CancellationToken for TestCancellationToken {
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn cancelled_future(&self) -> CancelledFuture<'_> {
+        Box::pin(async move {
+            // `notified()` must be registered before the cancellation check to avoid missing a
+            // `notify_waiters` that races between the two; an already-cancelled token still
+            // returns immediately via the check.
+            let notified = self.notify.notified();
+            if self.is_cancelled() {
+                return;
+            }
+            notified.await;
+        })
+    }
+}
+
+/// Wraps `inner` to record cancellation tokens passed to JSON and Parquet reads.
+///
+/// The returned engine delegates other handlers and non-cancellation reads to `inner` and reports
+/// no plan executor. The recording fixture shares the installed handlers, so tests can inspect
+/// the original token allocations after reading through the engine.
+pub fn token_capturing_engine(inner: Arc<dyn Engine>) -> (DelegatingEngine, CapturedReadTokens) {
+    let json_handler = Arc::new(CapturingJsonHandler {
+        inner: inner.json_handler(),
+        seen: Mutex::new(None),
+    });
+    let parquet_handler = Arc::new(CapturingParquetHandler {
+        inner: inner.parquet_handler(),
+        seen: Mutex::new(None),
+    });
+    let engine = DelegatingEngine::new(inner)
+        .with_json_handler(json_handler.clone())
+        .with_parquet_handler(parquet_handler.clone())
+        .without_plan_executor();
+    (
+        engine,
+        CapturedReadTokens {
+            json_handler,
+            parquet_handler,
+        },
+    )
+}
+
+/// Tokens recorded by the JSON and Parquet handlers installed by [`token_capturing_engine`].
+///
+/// Each handler retains the first non-`None` token by `Arc` identity. Later reads, including reads
+/// without a token, leave it intact.
+pub struct CapturedReadTokens {
+    json_handler: Arc<CapturingJsonHandler>,
+    parquet_handler: Arc<CapturingParquetHandler>,
+}
+
+impl CapturedReadTokens {
+    /// Returns the first JSON read token, or `None` if no read supplied one.
+    pub fn json_token(&self) -> Option<CancellationTokenRef> {
+        self.json_handler.seen.lock().unwrap().clone()
+    }
+
+    /// Returns the first Parquet read token, or `None` if no read supplied one.
+    pub fn parquet_token(&self) -> Option<CancellationTokenRef> {
+        self.parquet_handler.seen.lock().unwrap().clone()
+    }
+}
+
+/// Records the first token handed to a `Mutex`-guarded slot, leaving a token already there intact.
+fn capture_first_token(
+    seen: &Mutex<Option<CancellationTokenRef>>,
+    token: &Option<CancellationTokenRef>,
+) {
+    let mut seen = seen.lock().unwrap();
+    if seen.is_none() {
+        seen.clone_from(token);
+    }
+}
+
+struct CapturingJsonHandler {
+    inner: Arc<dyn JsonHandler>,
+    seen: Mutex<Option<CancellationTokenRef>>,
+}
+
+impl JsonHandler for CapturingJsonHandler {
+    fn parse_json(
+        &self,
+        json_strings: Box<dyn EngineData>,
+        output_schema: SchemaRef,
+    ) -> KernelResult<Box<dyn EngineData>> {
+        self.inner.parse_json(json_strings, output_schema)
+    }
+
+    fn read_json_files(
+        &self,
+        files: &[FileMeta],
+        physical_schema: SchemaRef,
+        predicate: Option<PredicateRef>,
+    ) -> KernelResult<FileDataReadResultIterator> {
+        self.inner
+            .read_json_files(files, physical_schema, predicate)
+    }
+
+    fn read_json_files_with_cancellation(
+        &self,
+        files: &[FileMeta],
+        physical_schema: SchemaRef,
+        predicate: Option<PredicateRef>,
+        cancellation_token: Option<CancellationTokenRef>,
+    ) -> KernelResult<FileDataReadResultIterator> {
+        capture_first_token(&self.seen, &cancellation_token);
+        self.inner.read_json_files_with_cancellation(
+            files,
+            physical_schema,
+            predicate,
+            cancellation_token,
+        )
+    }
+
+    fn write_json_file(
+        &self,
+        path: &Url,
+        data: Box<dyn KernelResultIterator<FilteredEngineData> + '_>,
+        overwrite: bool,
+    ) -> KernelResult<u64> {
+        self.inner.write_json_file(path, data, overwrite)
+    }
+}
+
+struct CapturingParquetHandler {
+    inner: Arc<dyn ParquetHandler>,
+    seen: Mutex<Option<CancellationTokenRef>>,
+}
+
+impl ParquetHandler for CapturingParquetHandler {
+    fn read_parquet_files(
+        &self,
+        files: &[FileMeta],
+        physical_schema: SchemaRef,
+        predicate: Option<PredicateRef>,
+    ) -> KernelResult<FileDataReadResultIterator> {
+        self.inner
+            .read_parquet_files(files, physical_schema, predicate)
+    }
+
+    fn read_parquet_files_with_cancellation(
+        &self,
+        files: &[FileMeta],
+        physical_schema: SchemaRef,
+        predicate: Option<PredicateRef>,
+        cancellation_token: Option<CancellationTokenRef>,
+    ) -> KernelResult<FileDataReadResultIterator> {
+        capture_first_token(&self.seen, &cancellation_token);
+        self.inner.read_parquet_files_with_cancellation(
+            files,
+            physical_schema,
+            predicate,
+            cancellation_token,
+        )
+    }
+
+    fn write_parquet_file(
+        &self,
+        location: Url,
+        data: FileDataReadResultIterator,
+    ) -> KernelResult<FileSize> {
+        self.inner.write_parquet_file(location, data)
+    }
+
+    fn read_parquet_footer(&self, file: &FileMeta) -> KernelResult<ParquetFooter> {
+        self.inner.read_parquet_footer(file)
+    }
 }
 
 /// Reads all [`AddInfo`]s from a snapshot's log segment.
@@ -1059,11 +2039,8 @@ pub struct AddInfo {
 /// ```text
 /// vec![AddInfo { path: "part-00000.parquet", stats: Some({"numRecords": 10}) }]
 /// ```
-pub fn read_add_infos(
-    snapshot: &Snapshot,
-    engine: &impl Engine,
-) -> Result<Vec<AddInfo>, Box<dyn std::error::Error>> {
-    let schema = get_log_add_schema().clone();
+pub fn read_add_infos(snapshot: &Snapshot, engine: &impl Engine) -> KernelResult<Vec<AddInfo>> {
+    let schema = LOG_ADD_SCHEMA.clone();
     let batches = snapshot.log_segment().read_actions(engine, schema)?;
     let mut actions = Vec::new();
     for batch_result in batches {
@@ -1108,11 +2085,11 @@ pub fn create_table_and_load_snapshot(
     schema: SchemaRef,
     engine: &dyn Engine,
     properties: &[(&str, &str)],
-) -> DeltaResult<Arc<Snapshot>> {
+) -> delta_kernel::Result<Arc<Snapshot>> {
     use delta_kernel::committer::FileSystemCommitter;
     use delta_kernel::transaction::create_table::create_table;
 
-    let _ = create_table(table_path, schema, "Test/1.0")
+    let _ = create_table(table_path, schema, "Test/1.0", true)
         .with_table_properties(properties.to_vec())
         .build(engine, Box::new(FileSystemCommitter::new()))?
         .commit(engine)?;
@@ -1170,7 +2147,7 @@ pub fn read_actions_from_commit(
     table_url: &Url,
     version: u64,
     action_type: &str,
-) -> Result<Vec<serde_json::Value>, Box<dyn std::error::Error>> {
+) -> KernelResult<Vec<serde_json::Value>> {
     let table_path = table_url.to_file_path().expect("should be a file URL");
     let commit_path = table_path.join(format!("_delta_log/{version:020}.json"));
     let content = std::fs::read_to_string(commit_path)?;
@@ -1184,6 +2161,7 @@ pub fn read_actions_from_commit(
 }
 
 /// Row tracking fields extracted from a single add action in a commit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AddActionRowTracking {
     /// The base row ID assigned to the first row in the file.
     pub base_row_id: Option<i64>,
@@ -1196,7 +2174,7 @@ pub struct AddActionRowTracking {
 pub fn get_row_tracking_add_actions(
     table_url: &Url,
     version: u64,
-) -> Result<Vec<AddActionRowTracking>, Box<dyn std::error::Error>> {
+) -> KernelResult<Vec<AddActionRowTracking>> {
     let mut actions: Vec<AddActionRowTracking> =
         read_actions_from_commit(table_url, version, "add")?
             .into_iter()
@@ -1222,7 +2200,7 @@ pub struct MaterializedRowTrackingColumnNames {
 pub fn get_materialized_row_tracking_column_names(
     table_url: &Url,
     version: u64,
-) -> Result<MaterializedRowTrackingColumnNames, Box<dyn std::error::Error>> {
+) -> KernelResult<MaterializedRowTrackingColumnNames> {
     let metadata_actions = read_actions_from_commit(table_url, version, "metaData")?;
     let config = metadata_actions
         .first()
@@ -1233,11 +2211,40 @@ pub fn get_materialized_row_tracking_column_names(
         row_id_column_name: config["delta.rowTracking.materializedRowIdColumnName"]
             .as_str()
             .map(str::to_owned),
-        row_commit_version_column_name: config
-            ["delta.rowTracking.materializedRowCommitVersionColumnName"]
-            .as_str()
-            .map(str::to_owned),
+        row_commit_version_column_name:
+            config["delta.rowTracking.materializedRowCommitVersionColumnName"]
+                .as_str()
+                .map(str::to_owned),
     })
+}
+
+/// Reads the `metaData.configuration` map from commit `version` directly through a
+/// [`DynObjectStore`]. Works with any backing store (`file://`, `memory://`, etc.) since
+/// it bypasses [`read_actions_from_commit`]'s `to_file_path()` requirement.
+///
+/// Returns an empty map when the commit contains no `metaData` action, or when the
+/// action has an empty/absent `configuration` field. Errors if any configuration value is
+/// not a string (the spec requires all configuration entries to be strings).
+/// Propagates object-store errors when the commit file is missing or unreadable.
+pub async fn read_metadata_configuration_from_store(
+    store: &DynObjectStore,
+    version: u64,
+) -> KernelResult<HashMap<String, String>> {
+    let path =
+        delta_kernel::object_store::path::Path::from(format!("_delta_log/{version:020}.json"));
+    let get_result = store.get(&path).await?;
+    let bytes = get_result.bytes().await?;
+    let mut config = HashMap::new();
+    for line in std::str::from_utf8(&bytes)?.lines() {
+        let v: serde_json::Value = serde_json::from_str(line)?;
+        if let Some(c) = v.get("metaData").and_then(|m| m.get("configuration"))
+            && c.is_object()
+        {
+            let entries: HashMap<String, String> = serde_json::from_value(c.clone())?;
+            config.extend(entries);
+        }
+    }
+    Ok(config)
 }
 
 /// Removes all scan files from the snapshot, commits the transaction, and returns
@@ -1246,23 +2253,26 @@ pub fn remove_all_and_get_remove_actions(
     snapshot: &Arc<Snapshot>,
     table_url: &Url,
     engine: &impl Engine,
-) -> Result<Vec<serde_json::Value>, Box<dyn std::error::Error>> {
+) -> Result<Vec<serde_json::Value>> {
     let scan = snapshot.clone().scan_builder().build()?;
-    let all_scan_metadata: Vec<_> = scan.scan_metadata(engine)?.collect::<Result<Vec<_>, _>>()?;
+    let all_scan_metadata: Vec<_> = scan.scan_metadata(engine)?.collect::<Result<Vec<_>>>()?;
 
     let mut txn = snapshot
         .clone()
-        .transaction(Box::new(FileSystemCommitter::new()), engine)?
-        .with_engine_info("DefaultEngine")
-        .with_data_change(true);
+        .update_table(UpdateTableOperation::Write, "DefaultEngine", true)
+        .build(engine, Box::new(FileSystemCommitter::new()))?;
     for sm in all_scan_metadata {
         txn.remove_files(sm.scan_files);
     }
     let committed = match txn.commit(engine)? {
-        CommitResult::CommittedTransaction(c) => c,
+        CommitResult::Committed(c) => c,
         _ => panic!("Transaction should be committed"),
     };
-    read_actions_from_commit(table_url, committed.commit_version(), "remove")
+    Ok(read_actions_from_commit(
+        table_url,
+        committed.commit_version(),
+        "remove",
+    )?)
 }
 
 /// Build a `serde_json::Value` mapping nested dot-paths to ids.
@@ -1290,4 +2300,52 @@ pub fn assert_partition_values(action: &serde_json::Value, key: &str, expected_v
         "partitionValues should contain key '{key}', got: {pv:?}"
     );
     assert_eq!(pv[key], expected_value);
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use delta_kernel::object_store::memory::InMemory;
+    use delta_kernel::schema::schema_ref;
+    use delta_kernel::{CancellationTokenRef, Engine, KernelResult};
+    use delta_kernel_default_engine::DefaultEngineBuilder;
+    use rstest::rstest;
+
+    use super::{TestCancellationToken, token_capturing_engine};
+
+    #[rstest]
+    #[case::json(false)]
+    #[case::parquet(true)]
+    fn token_recording_retains_first_supplied_token(#[case] parquet: bool) -> KernelResult<()> {
+        let inner = Arc::new(DefaultEngineBuilder::new(Arc::new(InMemory::new())).build());
+        let (engine, captured) = token_capturing_engine(inner);
+        let first: CancellationTokenRef = Arc::new(TestCancellationToken::default());
+        let second: CancellationTokenRef = Arc::new(TestCancellationToken::default());
+        let schema = schema_ref! { not_null "id": INTEGER };
+
+        // Empty requests exercise the installed recording handlers without reading storage.
+        for token in [None, Some(first.clone()), None, Some(second)] {
+            let mut batches = if parquet {
+                engine
+                    .parquet_handler()
+                    .read_parquet_files_with_cancellation(&[], schema.clone(), None, token)?
+            } else {
+                engine.json_handler().read_json_files_with_cancellation(
+                    &[],
+                    schema.clone(),
+                    None,
+                    token,
+                )?
+            };
+            assert!(batches.next().is_none());
+        }
+        let recorded = if parquet {
+            captured.parquet_token()
+        } else {
+            captured.json_token()
+        };
+        assert!(Arc::ptr_eq(&recorded.unwrap(), &first));
+        Ok(())
+    }
 }

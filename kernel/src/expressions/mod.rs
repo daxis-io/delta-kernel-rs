@@ -1,32 +1,86 @@
 //! Definitions and functions to create and manipulate kernel expressions
 
-use std::collections::{HashMap, HashSet};
-use std::fmt::{Display, Formatter};
+use std::collections::HashSet;
+use std::fmt::{Debug, Display, Formatter};
 use std::sync::Arc;
 
+use bytes::Bytes;
+use delta_kernel_derive::internal_api;
+use derive_more::From;
 use itertools::Itertools;
-use serde::{de, ser, Deserialize, Deserializer, Serialize, Serializer};
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de, ser};
 
+#[doc(hidden)]
+pub use self::column_names::{__require_valid_simple_column_segment, column_expr};
 pub use self::column_names::{
-    column_expr, column_expr_ref, column_name, column_pred, joined_column_expr, joined_column_name,
-    ColumnName,
+    ColumnName, col, column_expr_ref, column_name, column_pred, joined_column_expr,
+    joined_column_name,
 };
-pub use self::scalars::{ArrayData, DecimalData, MapData, Scalar, StructData};
+#[doc(inline)]
+pub use self::macros::expr;
+pub(crate) use self::scalars::MONTHS_PER_YEAR;
+pub use self::scalars::{
+    ArrayData, DecimalData, IntervalDayTimeData, IntervalYearMonthData, MapData, Scalar, StructData,
+};
 use crate::kernel_predicates::{
     DirectDataSkippingPredicateEvaluator, DirectPredicateEvaluator,
     IndirectDataSkippingPredicateEvaluator,
 };
+use crate::mumbling::MumblingBitmap;
 use crate::schema::SchemaRef;
-use crate::transforms::{transform_output_type, ExpressionTransform};
-use crate::{DataType, DeltaResult, DynPartialEq};
+pub use crate::struct_patch::{ExpressionFieldPatch, ExpressionStructPatch};
+use crate::transforms::{ExpressionTransform, transform_output_type};
+use crate::utils::CollectInto;
+use crate::{DataType, DynPartialEq, KernelError, KernelResult};
 
 mod column_names;
-pub(crate) mod literal_expression_transform;
-pub(crate) use literal_expression_transform::literal_expression_transform;
+mod macros;
 mod scalars;
+#[cfg_attr(not(feature = "internal-api"), allow(dead_code))]
+pub(crate) mod struct_rows;
+#[cfg(feature = "internal-api")]
+pub use struct_rows::TryFromStructRows;
+mod sql;
+pub(crate) use self::sql::parse_sql;
 
 pub type ExpressionRef = std::sync::Arc<Expression>;
 pub type PredicateRef = std::sync::Arc<Predicate>;
+
+/// Build an [`Expression::Literal`] from anything that converts into a [`Scalar`].
+///
+/// Concise alternative to [`Expression::literal`] for plan builders. Accepts the same value
+/// types [`Scalar`] does (`i32`, `i64`, `&str`, `bool`, ...).
+///
+/// ```
+/// use delta_kernel::expressions::lit;
+/// let _zero = lit(0i64);
+/// ```
+pub fn lit(value: impl Into<Scalar>) -> Expression {
+    Expression::literal(value)
+}
+
+/// Build a typed NULL [`Expression::Literal`].
+///
+/// Prefer this over `lit(Scalar::Null(...))`. Accepts anything convertible into a [`DataType`]
+/// (including container types like [`StructType`](crate::schema::StructType)), so callers can
+/// skip an explicit `DataType::from(...)` wrapper.
+///
+/// ```
+/// # use delta_kernel::expressions::{lit, null_lit, Scalar};
+/// # use delta_kernel::schema::DataType;
+/// assert_eq!(
+///     lit(Scalar::Null(DataType::LONG)),
+///     null_lit(DataType::LONG),
+/// );
+/// ```
+pub fn null_lit(data_type: impl Into<DataType>) -> Expression {
+    Expression::Literal(Scalar::null(data_type))
+}
+
+/// A [`StructPatchBuilder`](crate::struct_patch::StructPatchBuilder) whose emitted items are
+/// expressions, lowered into an [`ExpressionStructPatch`] that can be embedded in an
+/// [`Expression`].
+pub type ExpressionStructPatchBuilder = crate::struct_patch::StructPatchBuilder<ExpressionRef>;
 
 ////////////////////////////////////////////////////////////////////////
 // Operators
@@ -35,58 +89,204 @@ pub type PredicateRef = std::sync::Arc<Predicate>;
 /// A unary predicate operator.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub enum UnaryPredicateOp {
-    /// Unary Is Null
+    /// SQL `expr IS NULL`: `true` when the input is null and `false` otherwise, never null itself.
+    /// A wrapping `NOT` inverts it to `IS NOT NULL`.
     IsNull,
+    /// `true` when a STRING URI reference begins with a scheme followed by `:`, per
+    /// [RFC 3986 section 3.1]: `ALPHA *( ALPHA / DIGIT / "+" / "-" / "." ) ":"`. Equivalent to
+    /// `regexp_like(expr, '^[A-Za-z][A-Za-z0-9+.\-]*:')`. A reference without a scheme is
+    /// relative. A NULL input yields NULL, and so does its `NOT`. Other input types are an error.
+    ///
+    /// ```text
+    /// HAS_URI_SCHEME('s3://bucket/a b.parquet')  -- true
+    /// HAS_URI_SCHEME('C:/data')                  -- true
+    /// HAS_URI_SCHEME('data/a:b.parquet')         -- false
+    /// HAS_URI_SCHEME('1abc:/a')                  -- false
+    /// ```
+    ///
+    /// [RFC 3986 section 3.1]: https://datatracker.ietf.org/doc/html/rfc3986#section-3.1
+    HasUriScheme,
 }
 
 /// A binary predicate operator.
+///
+/// The ordering and equality comparisons follow SQL three-valued logic, so a NULL operand yields
+/// NULL rather than `false`. [`MapHasKey`](Self::MapHasKey) also yields NULL for a NULL operand.
+/// [`Distinct`](Self::Distinct) and [`In`](Self::In) instead tolerate NULL and always answer
+/// `true` or `false`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum BinaryPredicateOp {
-    /// Comparison Less Than
+    /// `left < right`.
     LessThan,
-    /// Comparison Greater Than
+    /// `left > right`.
     GreaterThan,
-    /// Comparison Equal
+    /// `left = right`.
     Equal,
-    /// Distinct
+    /// SQL `left IS DISTINCT FROM right`: null-safe inequality, treating NULL as an ordinary
+    /// value. `DISTINCT(1, 1)` and `DISTINCT(NULL, NULL)` are `false`; `DISTINCT(NULL, 1)` is
+    /// `true`.
     Distinct,
-    /// IN
+    /// SQL `left IN (elements)`: returns `false` when `left` is NULL. Otherwise, it returns `true`
+    /// when `left` equals any element and `false` when none match. NULL elements never match.
+    /// `left` must be a literal, and the elements are either a list-typed column or an
+    /// [`Expression::Literal`] holding a [`Scalar::Array`], never a list of expressions or a
+    /// subquery:
+    ///
+    /// ```sql
+    /// 2 IN (1, 2, 3)         -- literal elements
+    /// 2 IN (SELECT ...)      -- unsupported: no subquery form
+    /// col IN (1, 2, 3)       -- unsupported: the left operand must be a literal
+    /// ```
+    ///
+    /// Testing a literal against a list column is the shape data skipping uses, and it is the
+    /// reason the operands sit this way around rather than the more familiar
+    /// column-on-the-left form.
     In,
+    /// `MAP_HAS_KEY(map, key)`: `true` when the map contains `key` and `false` otherwise. The
+    /// left operand is a map and the right operand is a value of the map's key type. A NULL map or
+    /// a NULL key yields NULL. An entry whose value is NULL still counts as present.
+    ///
+    /// Map keys must have a non-nested type. Keys compare with the same equality as
+    /// [`Equal`](Self::Equal). A non-map left operand or a key of a different type is an error.
+    MapHasKey,
 }
 
 /// A unary expression operator.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum UnaryExpressionOp {
-    /// Convert struct data to JSON-encoded strings
-    ToJson,
+    /// SQL `to_json(expr)`: encode a struct as a JSON object string, one string per row. The input
+    /// must be a struct and the output is STRING. A NULL input row produces a NULL string rather
+    /// than `"null"`. This is the inverse of [`ParseJsonExpression`] for every type except
+    /// timestamps, whose sub-millisecond precision this operator discards unless
+    /// `full_precision_timestamps` is set (see below).
+    ///
+    /// Nested structs and arrays encode as JSON objects and arrays. Binary encodes as lowercase
+    /// hex rather than base64, two digits per byte in the order the bytes appear, so
+    /// `{ b: 0xABCD, l: [1, 2], n: { z: 7 } }` becomes:
+    ///
+    /// ```text
+    /// {"b":"abcd","l":[1,2],"n":{"z":7}}
+    /// ```
+    ///
+    /// Timestamps must encode with exactly three fractional digits, truncated toward negative
+    /// infinity, because kernel writes `add.stats` with this operator and [Per-file Statistics]
+    /// truncates timestamp statistics down to milliseconds. TIMESTAMP takes a literal `Z` suffix
+    /// and TIMESTAMP_NTZ takes no offset, so `{ ts: 2026-07-02T15:55:55.298677Z }` becomes
+    /// `{"ts":"2026-07-02T15:55:55.298Z"}`. Emitting more digits, or rounding up, makes readers
+    /// prune files that hold matching rows.
+    ///
+    /// When `full_precision_timestamps` is set, timestamps instead encode with exactly six
+    /// fractional digits, so the same value becomes `{"ts":"2026-07-02T15:55:55.298677Z"}` and the
+    /// operator is the exact inverse of [`ParseJsonExpression`].
+    ///
+    /// [Per-file Statistics]: https://github.com/delta-io/delta/blob/master/PROTOCOL.md#per-file-statistics
+    ToJson {
+        /// Encode timestamps with all six microsecond digits instead of three.
+        full_precision_timestamps: bool,
+    },
+    /// Percent-encodes the path of a raw (unencoded) STRING URI reference per [RFC 3986]. Each
+    /// character that may not appear literally in a path ([section 3.3]), such as space, `#`, `%`
+    /// and `?`, becomes `%XX` ([section 2.1]), and a non-ASCII character becomes one `%XX` per
+    /// byte of its UTF-8 encoding. All other characters, including `/`, `.`, `:` and `@`, are kept.
+    ///
+    /// When the reference begins with a scheme (see [`UnaryPredicateOp::HasUriScheme`]), its
+    /// `scheme:` and any `//authority` (up to the next `/`) are kept verbatim. Existing `%XX`
+    /// escapes are not recognized, so an already-encoded input is encoded again. The output is
+    /// STRING, a NULL input yields NULL, and other input types are an error.
+    ///
+    /// ```text
+    /// URI_ENCODE_FILE_LOCATION('data/a b.parquet')         -- 'data/a%20b.parquet'
+    /// URI_ENCODE_FILE_LOCATION('s3://bucket/a#1.parquet')  -- 's3://bucket/a%231.parquet'
+    /// URI_ENCODE_FILE_LOCATION('data/München')             -- 'data/M%C3%BCnchen'
+    /// URI_ENCODE_FILE_LOCATION('data/a%20b.parquet')       -- 'data/a%2520b.parquet'
+    /// ```
+    ///
+    /// [RFC 3986]: https://datatracker.ietf.org/doc/html/rfc3986
+    /// [section 2.1]: https://datatracker.ietf.org/doc/html/rfc3986#section-2.1
+    /// [section 3.3]: https://datatracker.ietf.org/doc/html/rfc3986#section-3.3
+    // TODO(#2423): decide whether this keeps percent-encoding non-ASCII if `add.path` stops doing
+    // so.
+    UriEncodeFileLocation,
+    /// `MAP_LEN(map)`: the number of entries in a map, as an INTEGER. A NULL map yields NULL. An
+    /// empty map yields `0`. A non-map input is an error.
+    MapLen,
 }
 
-/// A binary expression operator.
+impl UnaryExpressionOp {
+    /// [`ToJson`](Self::ToJson) with timestamps truncated to milliseconds.
+    pub const TO_JSON: Self = Self::ToJson {
+        full_precision_timestamps: false,
+    };
+}
+
+/// A binary arithmetic operator over two numeric operands.
+///
+/// Both operands share a numeric type and the result takes that type. Kernel inserts no implicit
+/// casts, so widening a result (decimal precision or scale, for instance) needs an explicit
+/// [`Expression::cast`] to match a declared output type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum BinaryExpressionOp {
-    /// Arithmetic Plus
+    /// `left + right`.
     Plus,
-    /// Arithmetic Minus
+    /// `left - right`.
     Minus,
-    /// Arithmetic Multiply
+    /// `left * right`.
     Multiply,
-    /// Arithmetic Divide
+    /// `left / right`. A zero divisor never yields NULL.
+    ///
+    /// Integer operands divide truncating toward zero, and a zero divisor fails. Float operands
+    /// follow IEEE 754: `+/-inf` for a non-zero numerator, `NaN` for `0.0 / 0.0`. In a dialect
+    /// whose `/` is always fractional, the integer case is the other division operator:
+    ///
+    /// ```sql
+    /// 7 DIV 2      -- 3, this operator over integers
+    /// 7 / 2        -- 3.5, NOT this operator
+    /// ```
     Divide,
 }
 
 /// A variadic expression operator.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum VariadicExpressionOp {
-    /// Collapse multiple values into one by taking the first non-null value
+    /// SQL `COALESCE(exprs...)`: the first non-null argument value per row, or NULL when every
+    /// argument is NULL. Requires at least one argument.
+    ///
+    /// For COALESCE expressions generated internally, Kernel guarantees that every argument has
+    /// the same logical data type as the result. Engines may translate these expressions to native
+    /// ANSI SQL COALESCE, including native type resolution and implicit casts, while preserving
+    /// the result type and value semantics.
+    ///
+    /// Caller-constructed expressions may have different argument types if the evaluator supports
+    /// implicit conversion to a common result type. The result has that type regardless of which
+    /// argument supplies a value. Supported type combinations and conversions depend on the
+    /// engine; an engine may require all arguments to have the same type. Callers that need
+    /// portable expressions should use arguments with the same type.
+    ///
+    /// The Arrow evaluator used by the default engine does not insert implicit COALESCE
+    /// conversions and requires evaluated argument arrays to have matching Arrow types.
     Coalesce,
+    /// SQL `ARRAY(exprs...)`: an array built by evaluating each input per row, so
+    /// `ARRAY(1, 1 + 2, my_int_col)` yields `[1, 3, <my_int_col value>]`. All inputs must share
+    /// the same element type. Requires at least one element; the element type is inferred from
+    /// the inputs.
+    ///
+    /// For static array literals whose elements are all compile-time constants, use
+    /// [`Scalar::Array`] instead. The difference is that `Array` is evaluated at runtime, while
+    /// `Scalar::Array` is evaluated at compile time.
+    Array,
 }
 
-/// A junction (AND/OR) predicate operator.
+/// A junction (AND/OR) predicate operator over N child predicates.
+///
+/// Both use SQL three-valued (Kleene) logic, treating a NULL child as unknown rather than false: a
+/// decisive child wins over a NULL sibling, so `AND` is `false` and `OR` is `true` despite the
+/// NULL, and only an undecided junction yields NULL. [`Predicate::junction`] folds an empty
+/// junction to its operator's identity, `true` for `AND` and `false` for `OR`.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub enum JunctionPredicateOp {
-    /// Conjunction
+    /// SQL `a AND b AND ...`: true when every child is true.
     And,
-    /// Disjunction
+    /// SQL `a OR b OR ...`: true when any child is true.
     Or,
 }
 
@@ -118,7 +318,7 @@ pub trait OpaqueExpressionOp: DynPartialEq + std::fmt::Debug {
         &self,
         eval_expr: &ScalarExpressionEvaluator<'_>,
         exprs: &[Expression],
-    ) -> DeltaResult<Scalar>;
+    ) -> KernelResult<Scalar>;
 }
 
 /// An opaque predicate operation (ie defined and implemented by the engine).
@@ -144,7 +344,7 @@ pub trait OpaquePredicateOp: DynPartialEq + std::fmt::Debug {
         eval_pred: &DirectPredicateEvaluator<'_>,
         exprs: &[Expression],
         inverted: bool,
-    ) -> DeltaResult<Option<bool>>;
+    ) -> KernelResult<Option<bool>>;
 
     /// Evaluates this (possibly inverted) opaque predicate for data skipping on behalf of a
     /// [`DirectDataSkippingPredicateEvaluator`], e.g. for parquet row group skipping.
@@ -236,15 +436,120 @@ pub struct VariadicExpression {
     pub exprs: Vec<Expression>,
 }
 
-/// An expression that parses a JSON string into a struct with the given schema.
-/// This is the inverse of `ToJson` - it converts a JSON-encoded string column into a
-/// struct column.
+/// A searched SQL `CASE WHEN` expression.
+///
+/// Conditions are checked in order. The first TRUE condition selects its result expression;
+/// FALSE and NULL conditions fall through to the next branch. Only the selected result is
+/// evaluated for each row. If no condition is TRUE, `else_expr` is evaluated.
+/// An empty branch list evaluates to `else_expr`.
+/// Every THEN result and `else_expr` must have the same logical data type, including typed NULLs.
+/// For example, integer results require an integer ELSE or a NULL typed as [`DataType::INTEGER`].
+/// No implicit casts or numeric widening are applied. The Arrow evaluator requires evaluated
+/// results to have identical Arrow types, including string representations and nested fields.
+/// Runtime type validation checks evaluated results; unused branches are not evaluated to check
+/// their types.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CaseWhenExpression {
+    /// Ordered condition/result pairs.
+    pub branches: Vec<(Predicate, Expression)>,
+    /// The fallback expression when no condition is TRUE.
+    pub else_expr: Box<Expression>,
+}
+
+/// An expression that parses a JSON string column into a struct column of `output_schema`, the
+/// inverse of [`UnaryExpressionOp::ToJson`] except for the sub-millisecond timestamp precision
+/// that operator discards unless `full_precision_timestamps` is set.
+///
+/// A SQL NULL input or the JSON literal `null` produces a NULL struct. Required fields are
+/// checked only for present objects.
+///
+/// For `p = ParseJson(input)` with a nullable `a: BIGINT` and successful batch decoding:
+///
+/// | Input          | `p`         | `p IS NULL` | `COALESCE(p, {a: 42})` |
+/// | -------------- | ----------- | ----------- | ---------------------- |
+/// | SQL `NULL`     | `NULL`      | `true`      | `{a: 42}`              |
+/// | `'{}'`         | `{a: NULL}` | `false`     | `{a: NULL}`            |
+/// | `'{"a":null}'` | `{a: NULL}` | `false`     | `{a: NULL}`            |
+/// | `'{"a":1}'`    | `{a: 1}`    | `false`     | `{a: 1}`               |
+///
+/// Unparseable input must degrade to NULL rather than fail the query, because kernel parses
+/// `add.stats` with this operator and data skipping reads null stats as "include the file". The
+/// required part is that it does not error; whether an unparseable row comes back as a null struct
+/// or as a struct of null fields is unspecified, since data skipping treats the two alike.
+///
+/// An empty string is not valid JSON here, so it is unparseable. This operator does not share
+/// [`MapToStructExpression`]'s empty-string-to-NULL behavior. It is SQL `from_json(json_expr,
+/// output_schema)` in a dialect whose `from_json` is permissive rather than strict.
+///
+/// # Default engine behavior
+///
+/// `arrow-json`'s typed decoders reject a whole batch when one cell fails to parse. The default
+/// engine works around that for the leaf types that fail most often (timestamp, date, decimal) by
+/// decoding them as strings and safe-casting back, so a bad value in one of those degrades to a
+/// NULL for that field alone. Anything the workaround does not cover, namely structurally invalid
+/// JSON and a type mismatch on any other leaf, falls back to nulling the entire batch rather than
+/// the offending row.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ParseJsonExpression {
     /// The expression that evaluates to a STRING column containing JSON objects.
     pub json_expr: Box<Expression>,
     /// The schema defining the structure to parse the JSON into.
     pub output_schema: SchemaRef,
+}
+
+/// An expression that casts a child expression to a target type.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CastExpression {
+    /// The expression whose value is cast.
+    pub expr: Box<Expression>,
+    /// The type the value is cast to.
+    pub target: DataType,
+    /// How the cast behaves; see [`CastOptions`].
+    // Omitted when default so readers without `options` still accept safe casts.
+    #[serde(default, skip_serializing_if = "CastOptions::is_default")]
+    pub options: CastOptions,
+}
+
+/// Options that control how a [`CastExpression`] casts its input.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct CastOptions {
+    #[serde(default, skip_serializing_if = "CastMode::is_safe")]
+    mode: CastMode,
+}
+
+/// How a [`CastExpression`] handles a value that cannot be represented in the target type, such as
+/// an integer that overflows or a string that does not parse.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum CastMode {
+    /// The value becomes NULL, like SQL `TRY_CAST`.
+    #[default]
+    Safe,
+    /// Evaluation fails, like ANSI SQL `CAST`. A type pair the evaluator cannot cast also fails.
+    /// Nested and dictionary-encoded inputs are checked value by value as stored, so a value under
+    /// a NULL struct or list entry, outside an array slice, or unreferenced in a dictionary can
+    /// also fail the cast.
+    Strict,
+}
+
+/// A predicate that is TRUE when a serialized Iceberg Mumbling bitmap contains `value`, a LONG.
+///
+/// The bitmap (for example an adaptiveMetadata manifest deletion vector) is parsed when the
+/// predicate is built. The predicate is NULL when `value` is NULL, and FALSE for a `value` outside
+/// 0 to 2,097,151, the values a Mumbling bitmap can hold.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MumblingBitmapContainsPredicate {
+    bitmap: ParsedMumblingBitmap,
+    value: Box<Expression>,
+}
+
+/// A serialized Mumbling bitmap and its parse. Serializes as its bytes and parses them again on
+/// deserialization.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(try_from = "Vec<u8>", into = "Vec<u8>")]
+struct ParsedMumblingBitmap {
+    bytes: Bytes,
+    #[cfg_attr(not(feature = "default-engine-base"), allow(dead_code))]
+    parsed: Arc<MumblingBitmap>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -269,14 +574,16 @@ pub struct OpaquePredicate {
 fn fail_serialize_opaque_predicate<S>(
     _value: &OpaquePredicate,
     _serializer: S,
-) -> Result<S::Ok, S::Error>
+) -> KernelResult<S::Ok, S::Error>
 where
     S: Serializer,
 {
     Err(ser::Error::custom("Cannot serialize an Opaque Predicate"))
 }
 
-fn fail_deserialize_opaque_predicate<'de, D>(_deserializer: D) -> Result<OpaquePredicate, D::Error>
+fn fail_deserialize_opaque_predicate<'de, D>(
+    _deserializer: D,
+) -> KernelResult<OpaquePredicate, D::Error>
 where
     D: Deserializer<'de>,
 {
@@ -318,7 +625,7 @@ impl OpaqueExpression {
 fn fail_serialize_opaque_expression<S>(
     _value: &OpaqueExpression,
     _serializer: S,
-) -> Result<S::Ok, S::Error>
+) -> KernelResult<S::Ok, S::Error>
 where
     S: Serializer,
 {
@@ -327,144 +634,59 @@ where
 
 fn fail_deserialize_opaque_expression<'de, D>(
     _deserializer: D,
-) -> Result<OpaqueExpression, D::Error>
+) -> KernelResult<OpaqueExpression, D::Error>
 where
     D: Deserializer<'de>,
 {
     Err(de::Error::custom("Cannot deserialize an Opaque Expression"))
 }
 
-/// A transformation affecting a single field (one pieces of a [`Transform`]). The transformation
-/// could insert 0+ new fields after the target, or could replace the target with 0+ a new fields).
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
-pub struct FieldTransform {
-    /// The list of expressions this field transform emits at the target location.
-    pub exprs: Vec<ExpressionRef>,
-    /// If true, the output expressions replace the input field instead of following after it.
-    pub is_replace: bool,
-    /// If true, this transform is silently ignored when the target field does not exist in the
-    /// input. Otherwise, a missing target field produces an error.
-    pub optional: bool,
-}
-
-/// A transformation that efficiently represents sparse modifications to struct schemas.
-///
-/// `Transform` achieves `O(changes)` space complexity instead of `O(schema_width)` by only
-/// specifying those fields that actually change (inserted, replaced, or deleted). Any input field
-/// not specifically mentioned by the transform is passed through, unmodified and with the same
-/// relative field ordering. This is particularly useful for wide schemas where only a few columns
-/// need to be modified and/or dropped, or where a small number of columns need to be injected.
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
-pub struct Transform {
-    /// The path to the nested input struct this transform operates on (if any). If no path is
-    /// given, the transform operates directly on top-level columns.
-    pub input_path: Option<ColumnName>,
-    /// A mapping from named input fields to the transform to be performed on each field.
-    pub field_transforms: HashMap<String, FieldTransform>,
-    /// A list of new fields to emit before processing the first input field.
-    pub prepended_fields: Vec<ExpressionRef>,
-}
-
-impl Transform {
-    /// Creates a new top-level identity transform. The various `with_xxx` helper methods can be
-    /// used to add specific field transforms.
-    pub fn new_top_level() -> Self {
-        Self::default()
-    }
-
-    /// Creates a new identity transform that operates on fields of a nested struct identified by
-    /// `path`. The various `with_xxx` helper methods can be used to add specific field transforms.
-    pub fn new_nested<A>(path: impl IntoIterator<Item = A>) -> Self
-    where
-        ColumnName: FromIterator<A>,
-    {
-        Self {
-            input_path: Some(ColumnName::new(path)),
-            ..Default::default()
-        }
-    }
-
-    /// Specifies a field to drop.
-    pub fn with_dropped_field(mut self, name: impl Into<String>) -> Self {
-        let field_transform = self.field_transform(name);
-        field_transform.is_replace = true;
-        self
-    }
-
-    /// Like [`Self::with_dropped_field`], but silently ignored if the field does not exist.
-    pub fn with_dropped_field_if_exists(mut self, name: impl Into<String>) -> Self {
-        let field_transform = self.field_transform(name);
-        field_transform.is_replace = true;
-        field_transform.optional = true;
-        self
-    }
-
-    /// Specifies an expression to replace a field with.
-    pub fn with_replaced_field(mut self, name: impl Into<String>, expr: ExpressionRef) -> Self {
-        let field_transform = self.field_transform(name);
-        field_transform.exprs.push(expr);
-        field_transform.is_replace = true;
-        self
-    }
-
-    /// Specifies an expression to insert after an optional predecessor (None = prepend, emit the
-    /// expression before the first input field). Multiple fields can be inserted after the same
-    /// predecessor, and they will be emitted in the same order they were registered.
-    pub fn with_inserted_field(
-        mut self,
-        after: Option<impl Into<String>>,
-        expr: ExpressionRef,
-    ) -> Self {
-        match after {
-            Some(field_name) => self.field_transform(field_name).exprs.push(expr),
-            None => self.prepended_fields.push(expr),
-        }
-        self
-    }
-
-    /// True if this is the identity transform (all input fields pass through unchanged, with no new
-    /// fields inserted).
-    pub fn is_identity(&self) -> bool {
-        self.prepended_fields.is_empty() && self.field_transforms.is_empty()
-    }
-
-    /// None, if this is a top-level transform. Otherwise, the path of this nested transform.
-    pub fn input_path(&self) -> Option<&ColumnName> {
-        self.input_path.as_ref()
-    }
-
-    // Gets or creates the field transform for a named input field
-    fn field_transform(&mut self, field_name: impl Into<String>) -> &mut FieldTransform {
-        self.field_transforms.entry(field_name.into()).or_default()
-    }
-}
-
 /// A SQL expression.
 ///
-/// These expressions do not track or validate data types, other than the type
-/// of literals. It is up to the expression evaluator to validate the
-/// expression against a schema and add appropriate casts as required.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// Expression construction does not validate argument types or infer result types. The
+/// expression evaluator validates the expression against a schema and the expected result type,
+/// and applies supported implicit conversions. Conversion support depends on the engine.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, From)]
 pub enum Expression {
     /// A literal value.
+    #[from]
     Literal(Scalar),
-    /// A column reference by name.
+    /// A column reference by name. A [`ColumnName`] is a path, so a multi-segment name like
+    /// `add.stats.numRecords` descends one nested struct field per segment, matching by name.
+    #[from]
     Column(ColumnName),
     /// A predicate treated as a boolean expression
     Predicate(Box<Predicate>), // should this be Arc?
-    /// A struct computed from a Vec of expressions.
-    /// The optional nullability predicate, if provided and evaluates to false/null, makes the
-    /// entire struct null.
+    /// A struct computed from one expression per output field, in field order.
+    ///
+    /// Field names and nullability come from the surrounding output schema (the evaluator's
+    /// `result_type`, such as a [`Project`]'s target field), and each field expression's type is
+    /// validated against the schema, so building a struct takes both. The expression count must
+    /// equal the output field count.
+    ///
+    /// The optional nullability predicate keeps the struct where it is true and makes the
+    /// entire struct null where it is false or null. See
+    /// [`ExpressionEvaluator::evaluate`](crate::ExpressionEvaluator::evaluate) for how a null
+    /// struct expands into output columns.
+    ///
+    /// ```sql
+    /// CASE WHEN keep_pred THEN struct(expr1, expr2, ...) END
+    /// ```
+    ///
+    /// [`Project`]: crate::plans::ir::nodes::Project
     Struct(Vec<ExpressionRef>, Option<ExpressionRef>),
-    /// A sparse transformation of a struct schema. More efficient than `Struct` for wide schemas
+    /// A sparse patch of a struct. More efficient than `Struct` for wide schemas
     /// where only a few fields change, achieving O(changes) instead of O(schema_width) complexity.
-    Transform(Transform),
+    #[serde(alias = "Transform")]
+    StructPatch(ExpressionStructPatch),
     /// An expression that takes one expression as input.
     Unary(UnaryExpression),
     /// An expression that takes two expressions as input.
     Binary(BinaryExpression),
     /// An expression that takes a variable number of expressions as input.
     Variadic(VariadicExpression),
+    /// A conditional expression with ordered WHEN branches and a required ELSE.
+    CaseWhen(CaseWhenExpression),
     /// An expression that the engine defines and implements. Kernel interacts with the expression
     /// only through methods provided by the [`OpaqueExpressionOp`] trait.
     #[serde(serialize_with = "fail_serialize_opaque_expression")]
@@ -479,11 +701,17 @@ pub enum Expression {
     /// all rows -- almost certainly NOT what the query author intended. Use `Expression::Opaque`
     /// for expressions kernel doesn't understand but which engine can still evaluate.
     Unknown(String),
-    /// Parse a JSON string expression into a struct with the given schema.
+    /// Parse a JSON string expression into a struct with the given schema. Unparseable input,
+    /// which includes an empty string, must yield NULL rather than error; see
+    /// [`ParseJsonExpression`].
     ParseJson(ParseJsonExpression),
-    /// Extract keys from a `Map<String, String>` and parse values into a typed struct using
-    /// Delta's partition value serialization rules.
+    /// Parse an Add action's `partitionValues` map into a typed struct. A null map produces a null
+    /// struct, and the behavior for duplicate keys is undefined. See [`MapToStructExpression`] for
+    /// the complete Delta partition-value contract.
+    // TODO: Rename MapToStruct to ParsePartitionValues.
     MapToStruct(MapToStructExpression),
+    /// Cast a child expression to a target type. See [`CastExpression`].
+    Cast(CastExpression),
 }
 
 /// A SQL predicate.
@@ -508,6 +736,9 @@ pub enum Predicate {
     Binary(BinaryPredicate),
     /// A junction operation (AND/OR).
     Junction(JunctionPredicate),
+    /// Whether a serialized Mumbling bitmap contains a value. See
+    /// [`MumblingBitmapContainsPredicate`].
+    MumblingBitmapContains(MumblingBitmapContainsPredicate),
     /// A predicate that the engine defines and implements. Kernel interacts with the predicate
     /// only through methods provided by the [`OpaquePredicateOp`] trait.
     #[serde(serialize_with = "fail_serialize_opaque_predicate")]
@@ -529,11 +760,11 @@ pub enum Predicate {
 ////////////////////////////////////////////////////////////////////////
 
 impl BinaryPredicateOp {
-    /// True if this is a comparison for which NULL input always produces NULL output
+    /// True if this operator always produces NULL output for NULL input.
     pub(crate) fn is_null_intolerant(&self) -> bool {
         use BinaryPredicateOp::*;
         match self {
-            LessThan | GreaterThan | Equal => true,
+            LessThan | GreaterThan | Equal | MapHasKey => true,
             Distinct | In => false, // tolerates NULL input
         }
     }
@@ -597,6 +828,18 @@ impl VariadicExpression {
     }
 }
 
+impl CaseWhenExpression {
+    pub(crate) fn new(
+        branches: impl IntoIterator<Item = (Predicate, Expression)>,
+        else_expr: Expression,
+    ) -> Self {
+        Self {
+            branches: branches.into_iter().collect(),
+            else_expr: Box::new(else_expr),
+        }
+    }
+}
+
 impl ParseJsonExpression {
     pub(crate) fn new(json_expr: impl Into<Expression>, output_schema: SchemaRef) -> Self {
         Self {
@@ -606,30 +849,254 @@ impl ParseJsonExpression {
     }
 }
 
-/// Transforms a `Map<String, String>` column into a struct whose schema is provided by the
-/// evaluator's output type (via `result_type`). Each row in the map column becomes one row in
-/// the output struct column: a `key` -> `value` mapping in the map means the struct field named
-/// `key` receives `value`, parsed into the field's target type using Delta's partition value
-/// serialization rules ([`PrimitiveType::parse_scalar`]).
+/// Connector-supplied options controlling how a [`MapToStructExpression`] parses map values.
 ///
-/// - Missing keys produce null values
-/// - Parse errors are propagated (indicating a broken table)
-/// - Duplicate map keys are resolved by taking the rightmost entry
+/// Kernel does not infer these settings from the host environment or table metadata.
+/// Expression producers must use the same `timestamp_timezone` for all partition-value expressions
+/// in a scan so materialization and pruning cannot interpret the same value differently.
+#[derive(Clone, Debug, Default, Eq, Hash, PartialEq, Serialize, Deserialize)]
+pub struct MapToStructOptions {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    timestamp_timezone: Option<String>,
+}
+
+impl MapToStructOptions {
+    /// Interpret offset-less `TIMESTAMP` values in `timestamp_timezone`.
+    ///
+    /// Accepts an IANA timezone identifier, a fixed offset in `+HH:MM[:SS]` or `-HH:MM[:SS]` form,
+    /// or `Z` for UTC. The exact uppercase IDs `EST`, `MST`, and `HST` use fixed offsets `-05:00`,
+    /// `-07:00`, and `-10:00`, respectively. Full IANA region names preserve historical clock
+    /// transitions. Use [`MapToStructOptions::default`] for UTC.
+    pub fn with_timestamp_timezone(mut self, timestamp_timezone: impl Into<String>) -> Self {
+        self.timestamp_timezone = Some(timestamp_timezone.into());
+        self
+    }
+
+    /// Returns the timezone string as configured, or `None` when UTC applies.
+    ///
+    /// See [`Self::with_timestamp_timezone`] for accepted IDs and offsets.
+    pub fn timestamp_timezone(&self) -> Option<&str> {
+        self.timestamp_timezone.as_deref()
+    }
+
+    /// Returns whether no parsing options are configured.
+    pub fn is_default(&self) -> bool {
+        self == &Self::default()
+    }
+}
+
+/// A Delta-specific expression that parses an Add action's `partitionValues` map into a typed
+/// `partitionValues_parsed` struct.
 ///
+/// This is not a generic map-to-struct conversion. The input expression must evaluate to
+/// `Map<String, String>`, and the evaluator supplies a target [`StructType`] as this expression's
+/// result type. The expression does not carry this type itself and cannot be evaluated from
+/// `map_expr` alone. Its evaluation context must provide and propagate the target output type. The
+/// target struct is semantic input: field names select partition values, field types determine how
+/// they are parsed, and field order and nullability define the result struct. Names are matched
+/// exactly and case-sensitively against the map keys. With column mapping, both the map keys and
+/// target-schema field names are physical names.
+///
+/// # Null and Missing Key behavior
+///
+/// For each input row:
+///
+/// - A null map produces a null struct, not a non-null struct whose fields are all null.
+/// - A non-null map, including an empty map, produces a non-null struct.
+/// - A key that is in the target output schema, but missing from the map, produces a null field.
+/// - A key that is in the input map, but not in the target output schema, is ignored.
+/// - A key with a null value in the input map produces a null field in the output struct.
+/// - Fields appear in target-schema order and must have primitive types.
+/// - Duplicate keys are not valid `partitionValues` input and their result is undefined. Engines
+///   may ignore, reject, or arbitrarily select one; callers must not depend on the behavior.
+///
+/// # Value parsing
+///
+/// A literal empty string has special read compatibility behavior: it stays empty for STRING,
+/// becomes empty bytes for BINARY, and becomes null for every other primitive type. Delta writers
+/// normally encode an empty partition value as JSON null, but readers must preserve this behavior
+/// for existing tables that contain a literal empty string.
+///
+/// Non-empty strings must follow the Delta [protocol] partition value serialization rules. Kernel's
+/// reference evaluator implements these rules with [`PrimitiveType::parse_scalar`] and equivalent
+/// Arrow parsers for dates and timestamps, establishing this engine-facing behavior:
+///
+/// - STRING: return the input string unchanged.
+/// - BINARY: return the input string's UTF-8 bytes after JSON string unescaping, not hex or base64.
+/// - BYTE, SHORT, INTEGER, and LONG: parse a signed base-10 integer in the target type's range.
+/// - FLOAT and DOUBLE: parse a floating-point number, including `NaN`, `Infinity`, and `-Infinity`.
+/// - DECIMAL(p, s): require an effective scale of exactly `s` and precision that fits `p`; never
+///   round or rescale.
+/// - BOOLEAN: accept case-insensitive `true` or `false`, with no numeric or yes/no aliases.
+/// - DATE: parse `{year}-{month}-{day}`.
+/// - TIMESTAMP: accept date-only values and timestamps with a space, `T`, or `t` separator,
+///   optional fractional seconds, an optional numeric offset, or a trailing IANA timezone. Parse
+///   values with an offset or timezone as absolute instants; parse offset-less values in the reader
+///   timezone from [`MapToStructOptions`], or UTC by default.
+/// - TIMESTAMP_NTZ: parse a space-separated timestamp without an offset and preserve the local
+///   wall-clock value.
+/// - Interval types: parse an ANSI interval literal accepted by [`PrimitiveType::parse_scalar`].
+/// - VOID: reject every non-empty value.
+///
+/// The reader timezone does not affect a timestamp carrying its own time zone or offset. Modern
+/// writers use the protocol's UTC-adjusted ISO 8601 form, which therefore reads independently of
+/// the configured reader timezone.
+///
+/// Non-empty geometry and geography values are unsupported. Struct, array, map, and variant target
+/// fields are not primitive partition types and are rejected. Any other unparseable non-empty value
+/// returns [`KernelError::ParseError`] and fails evaluation; it does not silently become null.
+///
+/// # Implementing this expression
+///
+/// A connector generally cannot implement this contract as `CAST(map[key] AS target_type)`.
+/// Generic casts may accept additional boolean spellings, round or rescale decimals, use a session
+/// time zone, or turn malformed values into null. Implement a dedicated parser (or validate before
+/// casting), handle the empty-string cases before parsing, and preserve the input map's row-level
+/// nulls on the output struct.
+///
+/// [protocol]: https://github.com/delta-io/delta/blob/master/PROTOCOL.md#partition-value-serialization
 /// [`PrimitiveType::parse_scalar`]: crate::schema::PrimitiveType::parse_scalar
+/// [`StructType`]: crate::schema::StructType
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MapToStructExpression {
     /// The expression that evaluates to a `Map<String, String>` column.
     pub map_expr: Box<Expression>,
+    /// Options controlling value parsing.
+    #[serde(default, skip_serializing_if = "MapToStructOptions::is_default")]
+    pub options: MapToStructOptions,
 }
 
 impl MapToStructExpression {
-    pub(crate) fn new(map_expr: impl Into<Expression>) -> Self {
+    pub(crate) fn new(map_expr: impl Into<Expression>, options: MapToStructOptions) -> Self {
         Self {
             map_expr: Box::new(map_expr.into()),
+            options,
         }
     }
 }
+
+impl CastExpression {
+    pub(crate) fn new(expr: impl Into<Expression>, target: DataType, mode: CastMode) -> Self {
+        Self {
+            expr: Box::new(expr.into()),
+            target,
+            options: CastOptions::default().with_mode(mode),
+        }
+    }
+
+    /// The name a cast is lowered to where a boundary has no cast node and must pass it as
+    /// [`Expression::Unknown`].
+    #[internal_api]
+    #[cfg_attr(not(feature = "internal-api"), allow(dead_code))]
+    pub(crate) fn unknown_name(&self) -> String {
+        let prefix = match self.options.mode() {
+            CastMode::Safe => "cast_to",
+            CastMode::Strict => "strict_cast_to",
+        };
+        format!("{prefix}_{}", self.target)
+    }
+}
+
+impl CastOptions {
+    /// Sets how the cast handles a value it cannot represent.
+    pub fn with_mode(mut self, mode: CastMode) -> Self {
+        self.mode = mode;
+        self
+    }
+
+    /// Returns how the cast handles a value it cannot represent.
+    pub fn mode(&self) -> CastMode {
+        self.mode
+    }
+
+    /// Returns whether no cast options are configured.
+    pub fn is_default(&self) -> bool {
+        self == &Self::default()
+    }
+}
+
+impl CastMode {
+    fn is_safe(&self) -> bool {
+        *self == CastMode::Safe
+    }
+}
+
+impl MumblingBitmapContainsPredicate {
+    pub(crate) fn try_new(
+        bitmap: impl Into<Bytes>,
+        value: impl Into<Expression>,
+    ) -> KernelResult<Self> {
+        Ok(Self {
+            bitmap: ParsedMumblingBitmap::try_new(bitmap.into())?,
+            value: Box::new(value.into()),
+        })
+    }
+
+    /// The parsed bitmap.
+    #[cfg_attr(not(feature = "default-engine-base"), allow(dead_code))]
+    pub(crate) fn bitmap(&self) -> &MumblingBitmap {
+        &self.bitmap.parsed
+    }
+
+    /// The value to look up.
+    pub(crate) fn value(&self) -> &Expression {
+        &self.value
+    }
+
+    /// This lookup with `value` replaced, keeping the parsed bitmap.
+    pub(crate) fn with_value(&self, value: impl Into<Expression>) -> Self {
+        Self {
+            bitmap: self.bitmap.clone(),
+            value: Box::new(value.into()),
+        }
+    }
+}
+
+impl ParsedMumblingBitmap {
+    fn try_new(bytes: Bytes) -> KernelResult<Self> {
+        let parsed = MumblingBitmap::deserialize(bytes.clone()).map_err(|e| {
+            KernelError::invalid_expression(format!(
+                "MUMBLING_BITMAP_CONTAINS bitmap does not parse: {e}"
+            ))
+        })?;
+        Ok(Self {
+            bytes,
+            parsed: Arc::new(parsed),
+        })
+    }
+}
+
+impl TryFrom<Vec<u8>> for ParsedMumblingBitmap {
+    type Error = KernelError;
+
+    fn try_from(bytes: Vec<u8>) -> KernelResult<Self> {
+        Self::try_new(bytes.into())
+    }
+}
+
+impl From<ParsedMumblingBitmap> for Vec<u8> {
+    fn from(bitmap: ParsedMumblingBitmap) -> Self {
+        bitmap.bytes.to_vec()
+    }
+}
+
+impl PartialEq for ParsedMumblingBitmap {
+    fn eq(&self, other: &Self) -> bool {
+        self.bytes == other.bytes
+    }
+}
+
+impl Debug for ParsedMumblingBitmap {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        write!(f, "MumblingBitmap({} bytes)", self.bytes.len())
+    }
+}
+
+/// The name a [`Predicate::MumblingBitmapContains`] is lowered to where a boundary has no node for
+/// it and must pass it as [`Predicate::Unknown`].
+#[internal_api]
+#[cfg_attr(not(feature = "internal-api"), allow(dead_code))]
+pub(crate) const MUMBLING_BITMAP_CONTAINS_NAME: &str = "mumbling_bitmap_contains";
 
 impl JunctionPredicate {
     pub(crate) fn new(op: JunctionPredicateOp, preds: Vec<Predicate>) -> Self {
@@ -646,21 +1113,13 @@ impl Expression {
     }
 
     /// Create a new column name expression from input satisfying `FromIterator for ColumnName`.
-    pub fn column<A>(field_names: impl IntoIterator<Item = A>) -> Expression
-    where
-        ColumnName: FromIterator<A>,
-    {
+    pub fn column(field_names: impl CollectInto<ColumnName>) -> Expression {
         ColumnName::new(field_names).into()
     }
 
     /// Create a new expression for a literal value
     pub fn literal(value: impl Into<Scalar>) -> Self {
         Self::Literal(value.into())
-    }
-
-    /// Creates a NULL literal expression
-    pub const fn null_literal(data_type: DataType) -> Self {
-        Self::Literal(Scalar::Null(data_type))
     }
 
     /// Wraps a predicate as a boolean-valued expression
@@ -695,9 +1154,21 @@ impl Expression {
         )
     }
 
-    /// Create a new transform expression
-    pub fn transform(transform: Transform) -> Self {
-        Self::Transform(transform)
+    /// Creates a new struct patch expression from a raw patch or patch builder.
+    ///
+    /// Returns an expression that applies the supplied sparse patch to an input struct. Passing a
+    /// raw [`ExpressionStructPatch`] is infallible; passing an [`ExpressionStructPatchBuilder`]
+    /// validates and lowers the recorded operations before constructing the expression.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the supplied patch builder contains conflicting operations.
+    pub fn struct_patch<P>(patch: P) -> KernelResult<Self>
+    where
+        P: TryInto<ExpressionStructPatch>,
+        KernelError: From<P::Error>,
+    {
+        Ok(Self::StructPatch(patch.try_into()?))
     }
 
     /// Create a new predicate `self IS NULL`
@@ -745,6 +1216,12 @@ impl Expression {
         Predicate::distinct(self, other)
     }
 
+    /// Create a new expression `MAP_LEN(self)`, the number of entries in a map.
+    /// See [`UnaryExpressionOp::MapLen`].
+    pub fn map_len(self) -> Self {
+        Self::unary(UnaryExpressionOp::MapLen, self)
+    }
+
     /// Creates a new unary expression
     pub fn unary(op: UnaryExpressionOp, expr: impl Into<Expression>) -> Self {
         Self::Unary(UnaryExpression::new(op, expr))
@@ -767,12 +1244,33 @@ impl Expression {
         Self::Variadic(VariadicExpression::new(op, exprs))
     }
 
-    /// Creates a new COALESCE expression that returns the first non-null value.
+    /// Creates a COALESCE expression from `exprs` that returns the first non-null value.
     ///
-    /// COALESCE evaluates expressions in order and returns the first non-null result.
     /// If all expressions evaluate to null, the result is null.
+    /// See [`VariadicExpressionOp::Coalesce`] for the type contract and engine-specific support.
     pub fn coalesce(exprs: impl IntoIterator<Item = impl Into<Expression>>) -> Self {
         Self::variadic(VariadicExpressionOp::Coalesce, exprs)
+    }
+
+    /// Creates a new Array constructor expression. See [`VariadicExpressionOp::Array`].
+    pub fn array(exprs: impl IntoIterator<Item = impl Into<Expression>>) -> Self {
+        Self::variadic(VariadicExpressionOp::Array, exprs)
+    }
+
+    /// Creates a searched CASE expression from ordered condition/result `branches` and an
+    /// `else_expr` fallback. Empty `branches` return `else_expr` directly.
+    /// All branch results and `else_expr` must have the same logical type, including typed NULLs;
+    /// no implicit type coercion is performed.
+    /// See [`CaseWhenExpression`] for evaluation semantics.
+    pub fn case_when(
+        branches: impl IntoIterator<Item = (Predicate, Expression)>,
+        else_expr: Expression,
+    ) -> Self {
+        let branches = branches.into_iter().collect::<Vec<_>>();
+        match branches.is_empty() {
+            true => else_expr,
+            false => Self::CaseWhen(CaseWhenExpression::new(branches, else_expr)),
+        }
     }
 
     /// Creates a new opaque expression
@@ -789,20 +1287,44 @@ impl Expression {
     }
 
     /// Creates a new ParseJson expression that parses a JSON string column into a struct.
-    /// This is the inverse of `ToJson` - it converts a JSON-encoded string into a struct.
+    /// This is the inverse of [`UnaryExpressionOp::ToJson`] - it converts a JSON-encoded string
+    /// into a struct. Sub-millisecond timestamp precision does not survive the round trip, since
+    /// `ToJson` truncates it unless `full_precision_timestamps` is set.
     pub fn parse_json(json_expr: impl Into<Expression>, output_schema: SchemaRef) -> Self {
         Self::ParseJson(ParseJsonExpression::new(json_expr, output_schema))
     }
 
-    /// Extracts keys from a `Map<String, String>` and parses values into a typed struct using
-    /// Delta's partition value serialization rules. The output struct schema is determined by the
-    /// evaluator's `result_type`.
-    pub fn map_to_struct(map_expr: impl Into<Expression>) -> Self {
-        Self::MapToStruct(MapToStructExpression::new(map_expr))
+    /// Parses an Add action's `partitionValues` map into a typed struct whose schema comes from the
+    /// evaluator's result type. A null map produces a null struct; missing and null values produce
+    /// null fields; literal empty strings stay empty only for STRING and BINARY. Duplicate-key
+    /// behavior is undefined. `options` controls timestamp parsing. See [`MapToStructExpression`]
+    /// for the complete contract.
+    pub fn map_to_struct(map_expr: impl Into<Expression>, options: MapToStructOptions) -> Self {
+        Self::MapToStruct(MapToStructExpression::new(map_expr, options))
+    }
+
+    /// Creates a new cast of `expr` to `target` in which unrepresentable values become NULL. See
+    /// [`CastMode::Safe`].
+    pub fn cast(expr: impl Into<Expression>, target: DataType) -> Self {
+        Self::Cast(CastExpression::new(expr, target, CastMode::Safe))
+    }
+
+    /// Creates a new cast of `expr` to `target` that fails evaluation on an unrepresentable value.
+    /// See [`CastMode::Strict`].
+    pub fn cast_strict(expr: impl Into<Expression>, target: DataType) -> Self {
+        Self::Cast(CastExpression::new(expr, target, CastMode::Strict))
     }
 }
 
 impl Predicate {
+    /// Literal boolean true.
+    pub const TRUE: Self = Self::literal(true);
+    /// Literal boolean false.
+    pub const FALSE: Self = Self::literal(false);
+    /// NULL boolean literal.
+    pub const NULL: Self =
+        Self::BooleanExpression(Expression::Literal(Scalar::Null(DataType::BOOLEAN)));
+
     /// Returns a set of columns referenced by this predicate.
     pub fn references(&self) -> HashSet<&ColumnName> {
         let mut references = GetColumnReferences::default();
@@ -811,21 +1333,15 @@ impl Predicate {
     }
 
     /// Creates a new boolean column reference. See also [`Expression::column`].
-    pub fn column<A>(field_names: impl IntoIterator<Item = A>) -> Predicate
-    where
-        ColumnName: FromIterator<A>,
-    {
+    pub fn column(field_names: impl CollectInto<ColumnName>) -> Self {
         Self::from_expr(ColumnName::new(field_names))
     }
 
-    /// Create a new literal boolean value
+    /// Create a boolean literal predicate from a runtime `bool`.
+    ///
+    /// Prefer [`Self::TRUE`] / [`Self::FALSE`] when the value is statically known.
     pub const fn literal(value: bool) -> Self {
         Self::BooleanExpression(Expression::Literal(Scalar::Boolean(value)))
-    }
-
-    /// Creates a NULL literal boolean value
-    pub const fn null_literal() -> Self {
-        Self::BooleanExpression(Expression::Literal(Scalar::Null(DataType::BOOLEAN)))
     }
 
     /// Converts a boolean-valued expression into a predicate
@@ -842,13 +1358,18 @@ impl Predicate {
     }
 
     /// Create a new predicate `self IS NULL`
-    pub fn is_null(expr: impl Into<Expression>) -> Predicate {
+    pub fn is_null(expr: impl Into<Expression>) -> Self {
         Self::unary(UnaryPredicateOp::IsNull, expr)
     }
 
     /// Create a new predicate `self IS NOT NULL`
-    pub fn is_not_null(expr: impl Into<Expression>) -> Predicate {
+    pub fn is_not_null(expr: impl Into<Expression>) -> Self {
         Self::not(Self::is_null(expr))
+    }
+
+    /// Create a new predicate `HAS_URI_SCHEME(expr)`; see [`UnaryPredicateOp::HasUriScheme`].
+    pub fn has_uri_scheme(expr: impl Into<Expression>) -> Self {
+        Self::unary(UnaryPredicateOp::HasUriScheme, expr)
     }
 
     /// Create a new predicate `self == other`
@@ -884,6 +1405,24 @@ impl Predicate {
     /// Create a new predicate `DISTINCT(self, other)`
     pub fn distinct(a: impl Into<Expression>, b: impl Into<Expression>) -> Self {
         Self::binary(BinaryPredicateOp::Distinct, a, b)
+    }
+
+    /// Create a new predicate `MAP_HAS_KEY(map, key)`, true when `map` contains `key`.
+    /// See [`BinaryPredicateOp::MapHasKey`].
+    pub fn map_has_key(map: impl Into<Expression>, key: impl Into<Expression>) -> Self {
+        Self::binary(BinaryPredicateOp::MapHasKey, map, key)
+    }
+
+    /// Creates a predicate that is TRUE when the serialized Mumbling bitmap `bitmap` contains
+    /// `value`, failing if `bitmap` does not parse. See [`MumblingBitmapContainsPredicate`].
+    #[internal_api]
+    #[cfg_attr(not(feature = "internal-api"), allow(dead_code))]
+    pub(crate) fn try_mumbling_bitmap_contains(
+        bitmap: impl Into<Bytes>,
+        value: impl Into<Expression>,
+    ) -> KernelResult<Self> {
+        let lookup = MumblingBitmapContainsPredicate::try_new(bitmap, value)?;
+        Ok(Self::MumblingBitmapContains(lookup))
     }
 
     /// Create a new predicate `self AND other`
@@ -938,8 +1477,8 @@ impl Predicate {
         let mut preds: Vec<_> = preds.into_iter().collect();
         match preds.len() {
             0 => match op {
-                JunctionPredicateOp::And => Self::literal(true),
-                JunctionPredicateOp::Or => Self::literal(false),
+                JunctionPredicateOp::And => Self::TRUE,
+                JunctionPredicateOp::Or => Self::FALSE,
             },
             // A junction of one predicate is just that predicate.
             1 => preds.remove(0),
@@ -978,7 +1517,9 @@ impl Display for UnaryExpressionOp {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         use UnaryExpressionOp::*;
         match self {
-            ToJson => write!(f, "TO_JSON"),
+            ToJson { .. } => write!(f, "TO_JSON"),
+            UriEncodeFileLocation => write!(f, "URI_ENCODE_FILE_LOCATION"),
+            MapLen => write!(f, "MAP_LEN"),
         }
     }
 }
@@ -1000,6 +1541,7 @@ impl Display for VariadicExpressionOp {
         use VariadicExpressionOp::*;
         match self {
             Coalesce => write!(f, "COALESCE"),
+            Array => write!(f, "ARRAY"),
         }
     }
 }
@@ -1016,6 +1558,7 @@ impl Display for BinaryPredicateOp {
             // in our code we take care of this, but theirs might not ...
             Distinct => write!(f, "DISTINCT"),
             In => write!(f, "IN"),
+            MapHasKey => write!(f, "MAP_HAS_KEY"),
         }
     }
 }
@@ -1033,38 +1576,57 @@ impl Display for Expression {
             Column(name) => write!(f, "Column({name})"),
             Predicate(p) => write!(f, "{p}"),
             Struct(exprs, _) => write!(f, "Struct({})", format_child_list(exprs)),
-            Transform(transform) => {
-                write!(f, "Transform(")?;
+            StructPatch(patch) => {
+                write!(f, "StructPatch(")?;
                 let mut sep = "";
-                if !transform.prepended_fields.is_empty() {
-                    let prepended_fields = format_child_list(&transform.prepended_fields);
+                if !patch.prepended_fields.is_empty() {
+                    let prepended_fields = format_child_list(&patch.prepended_fields);
                     write!(f, "prepend [{prepended_fields}]")?;
                     sep = ", ";
                 }
-                for (field_name, field_transform) in &transform.field_transforms {
-                    let insertions = &field_transform.exprs;
-                    if insertions.is_empty() {
-                        if field_transform.is_replace {
-                            write!(f, "{sep}drop {field_name}")?;
-                        } else {
-                            continue; // no-op; ignore it and don't change `sep` below
-                        }
-                    } else {
-                        let insertions = format_child_list(insertions);
-                        if field_transform.is_replace {
-                            write!(f, "{sep}replace {field_name} with [{insertions}]")?;
-                        } else {
-                            write!(f, "{sep}after {field_name} insert [{insertions}]")?;
-                        }
+                for (field_name, field_patch) in &patch.field_patches {
+                    if !field_patch.keep_input && field_patch.insertions.is_empty() {
+                        write!(f, "{sep}drop {field_name}")?;
+                        sep = ", ";
                     }
-                    sep = ", ";
+                    if !field_patch.insertions.is_empty() {
+                        let insertions = format_child_list(&field_patch.insertions);
+                        let action = if field_patch.keep_input {
+                            "after"
+                        } else {
+                            "replace/after"
+                        };
+                        write!(f, "{sep}{action} {field_name} insert [{insertions}]")?;
+                        sep = ", ";
+                    }
+                }
+                if !patch.appended_fields.is_empty() {
+                    let appended_fields = format_child_list(&patch.appended_fields);
+                    write!(f, "{sep}append [{appended_fields}]")?;
                 }
                 write!(f, ")")
             }
+            Unary(UnaryExpression {
+                op:
+                    op @ UnaryExpressionOp::ToJson {
+                        full_precision_timestamps: true,
+                    },
+                expr,
+            }) => write!(f, "{op}({expr}, full_precision_timestamps)"),
             Unary(UnaryExpression { op, expr }) => write!(f, "{op}({expr})"),
             Binary(BinaryExpression { op, left, right }) => write!(f, "{left} {op} {right}"),
             Variadic(VariadicExpression { op, exprs }) => {
                 write!(f, "{op}({})", format_child_list(exprs))
+            }
+            CaseWhen(CaseWhenExpression {
+                branches,
+                else_expr,
+            }) => {
+                write!(f, "CASE")?;
+                for (condition, result) in branches {
+                    write!(f, " WHEN {condition} THEN {result}")?;
+                }
+                write!(f, " ELSE {else_expr} END")
             }
             Opaque(OpaqueExpression { op, exprs }) => {
                 write!(f, "{op:?}({})", format_child_list(exprs))
@@ -1078,7 +1640,20 @@ impl Display for Expression {
                     p.output_schema.fields().len()
                 )
             }
-            MapToStruct(m) => write!(f, "MAP_TO_STRUCT({})", m.map_expr),
+            MapToStruct(m) => match m.options.timestamp_timezone() {
+                Some(timezone) => {
+                    write!(
+                        f,
+                        "MAP_TO_STRUCT({}, timestamp_timezone={timezone:?})",
+                        m.map_expr
+                    )
+                }
+                None => write!(f, "MAP_TO_STRUCT({})", m.map_expr),
+            },
+            Cast(c) => match c.options.mode() {
+                CastMode::Safe => write!(f, "CAST({} AS {})", c.expr, c.target),
+                CastMode::Strict => write!(f, "STRICT_CAST({} AS {})", c.expr, c.target),
+            },
         }
     }
 }
@@ -1090,13 +1665,14 @@ impl Display for Predicate {
             BooleanExpression(expr) => write!(f, "{expr}"),
             Not(pred) => write!(f, "NOT({pred})"),
             Binary(BinaryPredicate {
-                op: BinaryPredicateOp::Distinct,
+                op: op @ (BinaryPredicateOp::Distinct | BinaryPredicateOp::MapHasKey),
                 left,
                 right,
-            }) => write!(f, "DISTINCT({left}, {right})"),
+            }) => write!(f, "{op}({left}, {right})"),
             Binary(BinaryPredicate { op, left, right }) => write!(f, "{left} {op} {right}"),
             Unary(UnaryPredicate { op, expr }) => match op {
                 UnaryPredicateOp::IsNull => write!(f, "{expr} IS NULL"),
+                UnaryPredicateOp::HasUriScheme => write!(f, "HAS_URI_SCHEME({expr})"),
             },
             Junction(JunctionPredicate { op, preds }) => {
                 let op = match op {
@@ -1105,23 +1681,15 @@ impl Display for Predicate {
                 };
                 write!(f, "{op}({})", format_child_list(preds))
             }
+            MumblingBitmapContains(MumblingBitmapContainsPredicate { bitmap, value }) => {
+                let len = bitmap.bytes.len();
+                write!(f, "MUMBLING_BITMAP_CONTAINS(<{len} bytes>, {value})")
+            }
             Opaque(OpaquePredicate { op, exprs }) => {
                 write!(f, "{op:?}({})", format_child_list(exprs))
             }
             Unknown(name) => write!(f, "<unknown: {name}>"),
         }
-    }
-}
-
-impl From<Scalar> for Expression {
-    fn from(value: Scalar) -> Self {
-        Self::literal(value)
-    }
-}
-
-impl From<ColumnName> for Expression {
-    fn from(value: ColumnName) -> Self {
-        Self::Column(value)
     }
 }
 
@@ -1185,10 +1753,13 @@ impl<'a> ExpressionTransform<'a> for GetColumnReferences<'a> {
 mod tests {
     use std::fmt::Debug;
 
-    use serde::de::DeserializeOwned;
     use serde::Serialize;
+    use serde::de::DeserializeOwned;
 
-    use super::{column_expr, column_pred, Expression as Expr, Predicate as Pred};
+    use super::{
+        DataType, Expression as Expr, MapToStructOptions, Predicate as Pred, UnaryExpressionOp,
+        col, column_pred, expr, lit,
+    };
 
     /// Helper function to verify roundtrip serialization/deserialization
     fn assert_roundtrip<T: Serialize + DeserializeOwned + PartialEq + Debug>(value: &T) {
@@ -1200,14 +1771,58 @@ mod tests {
     #[test]
     fn test_expression_format() {
         let cases = [
-            (column_expr!("x"), "Column(x)"),
+            (col!("x"), "Column(x)"),
             (
-                (column_expr!("x") + Expr::literal(4)) / Expr::literal(10) * Expr::literal(42),
+                (col!("x") + lit(4)) / lit(10) * lit(42),
                 "Column(x) + 4 / 10 * 42",
             ),
             (
-                Expr::struct_from([column_expr!("x"), Expr::literal(2), Expr::literal(10)]),
+                Expr::struct_from([col!("x"), lit(2), lit(10)]),
                 "Struct(Column(x), 2, 10)",
+            ),
+            (
+                Expr::array([col!("x"), col!("y"), lit(0)]),
+                "ARRAY(Column(x), Column(y), 0)",
+            ),
+            (
+                Expr::cast(col!("x"), DataType::DATE),
+                "CAST(Column(x) AS date)",
+            ),
+            (
+                Expr::unary(UnaryExpressionOp::TO_JSON, col!("x")),
+                "TO_JSON(Column(x))",
+            ),
+            (
+                Expr::unary(
+                    UnaryExpressionOp::ToJson {
+                        full_precision_timestamps: true,
+                    },
+                    col!("x"),
+                ),
+                "TO_JSON(Column(x), full_precision_timestamps)",
+            ),
+            (Expr::map_len(col!("m")), "MAP_LEN(Column(m))"),
+            (
+                Expr::unary(UnaryExpressionOp::UriEncodeFileLocation, col!("x")),
+                "URI_ENCODE_FILE_LOCATION(Column(x))",
+            ),
+            (
+                Expr::cast_strict(col!("x"), DataType::INTEGER),
+                "STRICT_CAST(Column(x) AS integer)",
+            ),
+            (
+                Expr::case_when([(col!("x").is_null(), lit(0))], col!("x")),
+                "CASE WHEN Column(x) IS NULL THEN 0 ELSE Column(x) END",
+            ),
+            (
+                Expr::case_when(
+                    [
+                        (col!("x").is_null(), lit(0)),
+                        (col!("x").gt(lit(100)), lit(100)),
+                    ],
+                    col!("x"),
+                ),
+                "CASE WHEN Column(x) IS NULL THEN 0 WHEN Column(x) > 100 THEN 100 ELSE Column(x) END",
             ),
         ];
 
@@ -1218,39 +1833,73 @@ mod tests {
     }
 
     #[test]
+    fn test_map_to_struct_options_state_and_format() {
+        let default = Expr::map_to_struct(col!("m"), MapToStructOptions::default());
+        let Expr::MapToStruct(default_state) = &default else {
+            panic!("expected map-to-struct expression");
+        };
+        assert_eq!(default_state.options.timestamp_timezone(), None);
+        assert_eq!(format!("{default}"), "MAP_TO_STRUCT(Column(m))");
+
+        let configured = Expr::map_to_struct(
+            col!("m"),
+            MapToStructOptions::default().with_timestamp_timezone("America/Los_Angeles"),
+        );
+        let Expr::MapToStruct(configured_state) = &configured else {
+            panic!("expected map-to-struct expression");
+        };
+        assert_eq!(
+            configured_state.options.timestamp_timezone(),
+            Some("America/Los_Angeles")
+        );
+        assert_eq!(
+            format!("{configured}"),
+            "MAP_TO_STRUCT(Column(m), timestamp_timezone=\"America/Los_Angeles\")"
+        );
+
+        let escaped = Expr::map_to_struct(
+            col!("m"),
+            MapToStructOptions::default().with_timestamp_timezone("bad\"\nzone"),
+        );
+        assert_eq!(
+            format!("{escaped}"),
+            "MAP_TO_STRUCT(Column(m), timestamp_timezone=\"bad\\\"\\nzone\")"
+        );
+    }
+
+    #[test]
     fn test_predicate_format() {
         let cases = [
             (column_pred!("x"), "Column(x)"),
-            (column_expr!("x").eq(Expr::literal(2)), "Column(x) = 2"),
+            (Pred::from_expr(expr!(col("x") == 2)), "Column(x) = 2"),
+            ((col!("x") - lit(4)).lt(lit(10)), "Column(x) - 4 < 10"),
             (
-                (column_expr!("x") - Expr::literal(4)).lt(Expr::literal(10)),
-                "Column(x) - 4 < 10",
-            ),
-            (
-                Pred::and(
-                    column_expr!("x").ge(Expr::literal(2)),
-                    column_expr!("x").le(Expr::literal(10)),
-                ),
+                Pred::from_expr(expr!(and(col("x") >= 2, col("x") <= 10))),
                 "AND(NOT(Column(x) < 2), NOT(Column(x) > 10))",
             ),
             (
-                Pred::and_from([
-                    column_expr!("x").ge(Expr::literal(2)),
-                    column_expr!("x").le(Expr::literal(10)),
-                    column_expr!("x").le(Expr::literal(100)),
-                ]),
+                Pred::from_expr(expr!(and(col("x") >= 2, col("x") <= 10, col("x") <= 100))),
                 "AND(NOT(Column(x) < 2), NOT(Column(x) > 10), NOT(Column(x) > 100))",
             ),
             (
-                Pred::or(
-                    column_expr!("x").gt(Expr::literal(2)),
-                    column_expr!("x").lt(Expr::literal(10)),
-                ),
+                Pred::from_expr(expr!(or(col("x") > 2, col("x") < 10))),
                 "OR(Column(x) > 2, Column(x) < 10)",
             ),
             (
-                column_expr!("x").eq(Expr::literal("foo")),
+                Pred::from_expr(expr!(col("x") == "foo")),
                 "Column(x) = 'foo'",
+            ),
+            (
+                Pred::not(Pred::has_uri_scheme(col!("x"))),
+                "NOT(HAS_URI_SCHEME(Column(x)))",
+            ),
+            (
+                Pred::map_has_key(col!("m"), lit("a")),
+                "MAP_HAS_KEY(Column(m), 'a')",
+            ),
+            (
+                Pred::not(Pred::map_has_key(col!("m"), lit("a"))),
+                "NOT(MAP_HAS_KEY(Column(m), 'a'))",
             ),
         ];
 
@@ -1268,11 +1917,13 @@ mod tests {
         use super::assert_roundtrip;
         use crate::expressions::scalars::{ArrayData, DecimalData, MapData, StructData};
         use crate::expressions::{
-            column_expr, column_name, BinaryExpressionOp, BinaryPredicateOp, ColumnName,
-            Expression, Predicate, Scalar, Transform, UnaryExpressionOp,
+            BinaryExpressionOp, BinaryPredicateOp, ColumnName, Expression,
+            ExpressionStructPatchBuilder, MapToStructOptions, Predicate, Scalar, UnaryExpressionOp,
+            col, column_name, expr, lit, null_lit,
         };
-        use crate::schema::{ArrayType, DataType, DecimalType, MapType, StructField};
-        use crate::utils::test_utils::assert_result_error_with_message;
+        use crate::mumbling::tests::encode_positions;
+        use crate::schema::{ArrayType, DataType, DecimalType, MapType, schema_ref};
+        use crate::unit_test_utils::assert_result_error_with_message;
 
         // ==================== Expression::Literal Tests ====================
 
@@ -1281,22 +1932,22 @@ mod tests {
             // Test all primitive scalar types that have proper PartialEq
             let cases: Vec<Expression> = vec![
                 // Numeric types
-                Expression::literal(42i32),         // Integer
-                Expression::literal(9999999999i64), // Long
-                Expression::literal(123i16),        // Short
-                Expression::literal(42i8),          // Byte
-                Expression::literal(1.12345677_32), // Float
-                Expression::literal(1.12345667_64), // Double
+                lit(42i32),         // Integer
+                lit(9999999999i64), // Long
+                lit(123i16),        // Short
+                lit(42i8),          // Byte
+                lit(1.12345677_32), // Float
+                lit(1.12345667_64), // Double
                 // String and Boolean
-                Expression::literal("hello world"),
-                Expression::literal(true),
-                Expression::literal(false),
+                lit("hello world"),
+                lit(true),
+                lit(false),
                 // Temporal types
                 Expression::Literal(Scalar::Timestamp(1234567890000000)),
                 Expression::Literal(Scalar::TimestampNtz(1234567890000000)),
                 Expression::Literal(Scalar::Date(19000)),
                 // Binary
-                Expression::Literal(Scalar::Binary(vec![1, 2, 3, 4, 5])),
+                lit(vec![1u8, 2, 3, 4, 5]),
                 // Decimal
                 Expression::Literal(Scalar::Decimal(
                     DecimalData::try_new(12345i128, DecimalType::try_new(10, 2).unwrap()).unwrap(),
@@ -1313,9 +1964,9 @@ mod tests {
             // Test complex scalar types that need JSON comparison (partial_cmp returns None)
             let cases: Vec<Expression> = vec![
                 // Null with different types
-                Expression::null_literal(DataType::INTEGER),
-                Expression::null_literal(DataType::STRING),
-                Expression::null_literal(DataType::BOOLEAN),
+                null_lit(DataType::INTEGER),
+                null_lit(DataType::STRING),
+                null_lit(DataType::BOOLEAN),
                 // Array
                 Expression::Literal(Scalar::Array(
                     ArrayData::try_new(
@@ -1338,10 +1989,7 @@ mod tests {
                 // Struct
                 Expression::Literal(Scalar::Struct(
                     StructData::try_new(
-                        vec![
-                            StructField::nullable("x", DataType::INTEGER),
-                            StructField::nullable("y", DataType::STRING),
-                        ],
+                        schema_ref! { nullable "x": INTEGER, nullable "y": STRING },
                         vec![Scalar::Integer(42), Scalar::String("hello".to_string())],
                     )
                     .unwrap(),
@@ -1357,11 +2005,8 @@ mod tests {
 
         #[test]
         fn test_column_expressions_roundtrip() {
-            let cases: Vec<Expression> = vec![
-                column_expr!("my_column"),
-                Expression::column(["parent", "child"]),
-                Expression::column(["a", "b", "c", "d"]),
-            ];
+            let cases: Vec<Expression> =
+                vec![col!("my_column"), col!("parent.child"), col!("a.b.c.d")];
 
             for expr in &cases {
                 assert_roundtrip(expr);
@@ -1372,8 +2017,8 @@ mod tests {
         fn test_column_names_roundtrip() {
             let cases: Vec<ColumnName> = vec![
                 column_name!("simple"),
-                ColumnName::new(["a", "b", "c"]),
-                ColumnName::new::<&str>([]),
+                column_name!("a.b.c"),
+                ColumnName::default(),
             ];
 
             for col in &cases {
@@ -1383,10 +2028,16 @@ mod tests {
 
         // ==================== Expression Operations Tests ====================
 
-        #[test]
-        fn test_unary_expression_roundtrip() {
-            let expr = Expression::unary(UnaryExpressionOp::ToJson, column_expr!("data"));
-            assert_roundtrip(&expr);
+        #[rstest::rstest]
+        fn test_unary_expression_roundtrip(
+            #[values(
+                UnaryExpressionOp::TO_JSON,
+                UnaryExpressionOp::ToJson { full_precision_timestamps: true },
+                UnaryExpressionOp::UriEncodeFileLocation
+            )]
+            op: UnaryExpressionOp,
+        ) {
+            assert_roundtrip(&Expression::unary(op, col!("data")));
         }
 
         #[test]
@@ -1399,47 +2050,114 @@ mod tests {
             ];
 
             for op in ops {
-                let expr = Expression::binary(op, column_expr!("a"), Expression::literal(10));
+                let expr = Expression::binary(op, col!("a"), lit(10));
                 assert_roundtrip(&expr);
             }
         }
 
         #[test]
+        fn test_mumbling_bitmap_contains_roundtrip_and_display() {
+            let bitmap = encode_positions(&[1]);
+            let pred =
+                Predicate::try_mumbling_bitmap_contains(bitmap.clone(), col!("value")).unwrap();
+            assert_roundtrip(&pred);
+            assert_eq!(
+                pred.to_string(),
+                format!(
+                    "MUMBLING_BITMAP_CONTAINS(<{} bytes>, Column(value))",
+                    bitmap.len()
+                )
+            );
+        }
+
+        #[test]
+        fn test_mumbling_bitmap_contains_rejects_unparseable_bitmap() {
+            assert_result_error_with_message(
+                Predicate::try_mumbling_bitmap_contains(vec![1, 2, 3], col!("value")),
+                "Invalid expression evaluation: MUMBLING_BITMAP_CONTAINS bitmap does not parse",
+            );
+            let pred = Predicate::try_mumbling_bitmap_contains(encode_positions(&[1]), col!("v"));
+            let mut json = serde_json::to_value(pred.unwrap()).unwrap();
+            json["MumblingBitmapContains"]["bitmap"] = serde_json::json!([1, 2, 3]);
+            let err = serde_json::from_value::<Predicate>(json).unwrap_err();
+            assert!(err.to_string().contains("bitmap does not parse"), "{err}");
+        }
+
+        #[test]
         fn test_variadic_expression_roundtrip() {
-            let expr = Expression::coalesce([
-                column_expr!("a"),
-                column_expr!("b"),
-                Expression::literal("default"),
-            ]);
+            let expr = expr!(coalesce(col("a"), col("b"), "default"));
+            assert_roundtrip(&expr);
+        }
+
+        #[rstest::rstest]
+        #[case::column(Expression::cast(col!("part"), DataType::DATE))]
+        #[case::literal(Expression::cast(lit("2025-01-01"), DataType::DATE))]
+        #[case::nested(Expression::cast(
+            Expression::cast(col!("part"), DataType::STRING),
+            DataType::INTEGER,
+        ))]
+        #[case::strict(Expression::cast_strict(col!("n"), DataType::INTEGER))]
+        fn test_cast_expression_roundtrip(#[case] expr: Expression) {
+            assert_roundtrip(&expr);
+        }
+
+        #[test]
+        fn test_safe_cast_serializes_without_options() {
+            let json =
+                serde_json::to_value(Expression::cast(col!("n"), DataType::INTEGER)).unwrap();
+            assert_eq!(json["Cast"].get("options"), None);
+        }
+
+        #[rstest::rstest]
+        #[case::array_single(Expression::array([lit(7i32)]))]
+        #[case::array_mixed(Expression::array([
+            col!("a"),
+            col!("b"),
+            lit(42i64),
+        ]))]
+        fn test_array_expression_roundtrip(#[case] expr: Expression) {
+            assert_roundtrip(&expr);
+        }
+
+        #[rstest::rstest]
+        fn test_case_when_expression_roundtrip(
+            #[values(0, 1, 2)] num_branches: i32,
+            #[values(Expression::literal(0), null_lit(DataType::INTEGER))] else_expr: Expression,
+        ) {
+            let branches = (0..num_branches).map(|i| {
+                (
+                    col!("a").gt(Expression::literal(i)),
+                    Expression::case_when(
+                        [(col!("flag").is_null(), Expression::literal(i))],
+                        col!("value"),
+                    ),
+                )
+            });
+            let expr = Expression::case_when(branches, else_expr.clone());
+            if num_branches == 0 {
+                assert_eq!(expr, else_expr);
+            }
             assert_roundtrip(&expr);
         }
 
         #[test]
         fn test_nested_arithmetic_expression_roundtrip() {
             // (a + b) * (c - d) / 2
-            let left = Expression::binary(
-                BinaryExpressionOp::Plus,
-                column_expr!("a"),
-                column_expr!("b"),
-            );
-            let right = Expression::binary(
-                BinaryExpressionOp::Minus,
-                column_expr!("c"),
-                column_expr!("d"),
-            );
+            let left = Expression::binary(BinaryExpressionOp::Plus, col!("a"), col!("b"));
+            let right = Expression::binary(BinaryExpressionOp::Minus, col!("c"), col!("d"));
             let mul = Expression::binary(BinaryExpressionOp::Multiply, left, right);
-            let expr = Expression::binary(BinaryExpressionOp::Divide, mul, Expression::literal(2));
+            let expr = Expression::binary(BinaryExpressionOp::Divide, mul, lit(2));
             assert_roundtrip(&expr);
         }
 
-        // ==================== Expression::Struct/Transform/Other Tests ====================
+        // ==================== Expression::Struct/StructPatch/Other Tests ====================
 
         #[test]
         fn test_struct_expression_roundtrip() {
             let expr = Expression::struct_from([
-                Arc::new(column_expr!("x")),
-                Arc::new(Expression::literal(42)),
-                Arc::new(Expression::literal("hello")),
+                Arc::new(col!("x")),
+                Arc::new(lit(42)),
+                Arc::new(lit("hello")),
             ]);
             assert_roundtrip(&expr);
         }
@@ -1448,27 +2166,28 @@ mod tests {
         fn test_transform_expressions_roundtrip() {
             let cases: Vec<Expression> = vec![
                 // Identity transform
-                Expression::transform(Transform::new_top_level()),
+                Expression::struct_patch(ExpressionStructPatchBuilder::new()).unwrap(),
                 // Drop field
-                Expression::transform(Transform::new_top_level().with_dropped_field("old_column")),
+                Expression::struct_patch(ExpressionStructPatchBuilder::new().drop("old_column"))
+                    .unwrap(),
                 // Replace field
-                Expression::transform(
-                    Transform::new_top_level()
-                        .with_replaced_field("original", Arc::new(Expression::literal(0))),
-                ),
+                Expression::struct_patch(
+                    ExpressionStructPatchBuilder::new().replace("original", lit(0)),
+                )
+                .unwrap(),
                 // Insert fields
-                Expression::transform(
-                    Transform::new_top_level()
-                        .with_inserted_field(Some("after_col"), Arc::new(column_expr!("new_col")))
-                        .with_inserted_field(
-                            None::<String>,
-                            Arc::new(Expression::literal("prepended")),
-                        ),
-                ),
+                Expression::struct_patch(
+                    ExpressionStructPatchBuilder::new()
+                        .insert_after("after_col", col!("new_col"))
+                        .prepend(lit("prepended"))
+                        .append(lit("appended")),
+                )
+                .unwrap(),
                 // Nested transform
-                Expression::transform(
-                    Transform::new_nested(["parent", "child"]).with_dropped_field("to_drop"),
-                ),
+                Expression::struct_patch(
+                    ExpressionStructPatchBuilder::new_nested(["parent", "child"]).drop("to_drop"),
+                )
+                .unwrap(),
             ];
 
             for expr in &cases {
@@ -1478,7 +2197,7 @@ mod tests {
 
         #[test]
         fn test_expression_wrapping_predicate_roundtrip() {
-            let pred = Predicate::eq(column_expr!("x"), Expression::literal(10));
+            let pred = Predicate::from_expr(expr!(col("x") == 10));
             let expr = Expression::from_pred(pred);
             assert_roundtrip(&expr);
         }
@@ -1492,13 +2211,40 @@ mod tests {
         #[test]
         fn test_map_to_struct_expression_roundtrip() {
             let cases: Vec<Expression> = vec![
-                Expression::map_to_struct(column_expr!("pv")),
-                Expression::map_to_struct(Expression::literal("ignored")),
+                Expression::map_to_struct(col!("pv"), MapToStructOptions::default()),
+                Expression::map_to_struct(lit("ignored"), MapToStructOptions::default()),
+                Expression::map_to_struct(
+                    col!("pv"),
+                    MapToStructOptions::default().with_timestamp_timezone("America/Los_Angeles"),
+                ),
             ];
 
             for expr in &cases {
                 assert_roundtrip(expr);
             }
+        }
+
+        #[test]
+        fn test_map_to_struct_options_wire_defaults() {
+            // Default options stay absent from the serialized shape.
+            let default = Expression::map_to_struct(col!("pv"), MapToStructOptions::default());
+            let default_json = serde_json::to_value(&default).unwrap();
+            assert!(default_json.pointer("/MapToStruct/options").is_none());
+            assert_eq!(
+                serde_json::from_value::<Expression>(default_json).unwrap(),
+                default
+            );
+
+            // Explicit UTC is configured input and remains on the wire.
+            let explicit_utc = Expression::map_to_struct(
+                col!("pv"),
+                MapToStructOptions::default().with_timestamp_timezone("UTC"),
+            );
+            let explicit_utc_json = serde_json::to_value(&explicit_utc).unwrap();
+            assert_eq!(
+                explicit_utc_json.pointer("/MapToStruct/options/timestamp_timezone"),
+                Some(&serde_json::json!("UTC"))
+            );
         }
 
         // ==================== Predicate Tests ====================
@@ -1507,22 +2253,20 @@ mod tests {
         fn test_predicate_basics_roundtrip() {
             let cases: Vec<Predicate> = vec![
                 // Boolean expression
-                Predicate::from_expr(column_expr!("is_active")),
+                Predicate::from_expr(col!("is_active")),
                 // Literals
-                Predicate::literal(true),
-                Predicate::literal(false),
+                Predicate::TRUE,
+                Predicate::FALSE,
                 // NOT
-                Predicate::not(Predicate::from_expr(column_expr!("x"))),
+                Predicate::from_expr(expr!(not(col("x")))),
                 // Nested NOT
-                Predicate::not(Predicate::not(Predicate::gt(
-                    column_expr!("x"),
-                    Expression::literal(5),
-                ))),
+                Predicate::from_expr(expr!(not(not(col("x") > 5)))),
                 // Unknown
                 Predicate::unknown("some_unknown_predicate()"),
                 // Unary predicates
-                Predicate::is_null(column_expr!("nullable_col")),
-                Predicate::is_not_null(column_expr!("nullable_col")),
+                Predicate::from_expr(expr!(is_null(col("nullable_col")))),
+                Predicate::from_expr(expr!(is_not_null(col("nullable_col")))),
+                Predicate::has_uri_scheme(col!("location")),
             ];
 
             for pred in &cases {
@@ -1532,20 +2276,19 @@ mod tests {
 
         #[test]
         fn test_predicate_null_literal_roundtrip() {
-            let pred = Predicate::null_literal();
-            assert_roundtrip(&pred);
+            assert_roundtrip(&Predicate::NULL);
         }
 
         #[test]
         fn test_predicate_comparisons_roundtrip() {
             let cases: Vec<Predicate> = vec![
-                Predicate::eq(column_expr!("x"), Expression::literal(42)),
-                Predicate::ne(column_expr!("status"), Expression::literal("active")),
-                Predicate::lt(column_expr!("age"), Expression::literal(18)),
-                Predicate::le(column_expr!("price"), Expression::literal(100)),
-                Predicate::gt(column_expr!("score"), Expression::literal(90)),
-                Predicate::ge(column_expr!("quantity"), Expression::literal(1)),
-                Predicate::distinct(column_expr!("a"), column_expr!("b")),
+                Predicate::from_expr(expr!(col("x") == 42)),
+                Predicate::from_expr(expr!(col("status") != "active")),
+                Predicate::from_expr(expr!(col("age") < 18)),
+                Predicate::from_expr(expr!(col("price") <= 100)),
+                Predicate::from_expr(expr!(col("score") > 90)),
+                Predicate::from_expr(expr!(col("quantity") >= 1)),
+                Predicate::from_expr(expr!(distinct(col("a"), col("b")))),
             ];
 
             for pred in &cases {
@@ -1562,7 +2305,7 @@ mod tests {
             .unwrap();
             let pred = Predicate::binary(
                 BinaryPredicateOp::In,
-                column_expr!("x"),
+                col!("x"),
                 Expression::Literal(Scalar::Array(array_data)),
             );
             assert_roundtrip(&pred);
@@ -1572,35 +2315,29 @@ mod tests {
         fn test_predicate_junctions_roundtrip() {
             let cases: Vec<Predicate> = vec![
                 // Simple AND
-                Predicate::and(
-                    Predicate::gt(column_expr!("x"), Expression::literal(0)),
-                    Predicate::lt(column_expr!("x"), Expression::literal(100)),
-                ),
+                Predicate::from_expr(expr!(and(col("x") > 0, col("x") < 100))),
                 // Simple OR
-                Predicate::or(
-                    Predicate::eq(column_expr!("status"), Expression::literal("active")),
-                    Predicate::eq(column_expr!("status"), Expression::literal("pending")),
-                ),
+                Predicate::from_expr(expr!(or(
+                    col("status") == "active",
+                    col("status") == "pending"
+                ))),
                 // Multiple AND
-                Predicate::and_from([
-                    Predicate::gt(column_expr!("x"), Expression::literal(0)),
-                    Predicate::lt(column_expr!("x"), Expression::literal(100)),
-                    Predicate::is_not_null(column_expr!("x")),
-                ]),
+                Predicate::from_expr(expr!(and(
+                    col("x") > 0,
+                    col("x") < 100,
+                    is_not_null(col("x"))
+                ))),
                 // Multiple OR
-                Predicate::or_from([
-                    Predicate::eq(column_expr!("type"), Expression::literal("A")),
-                    Predicate::eq(column_expr!("type"), Expression::literal("B")),
-                    Predicate::eq(column_expr!("type"), Expression::literal("C")),
-                ]),
+                Predicate::from_expr(expr!(or(
+                    col("type") == "A",
+                    col("type") == "B",
+                    col("type") == "C"
+                ))),
                 // Nested: (a > 0 AND b < 100) OR (c = 'special')
-                Predicate::or(
-                    Predicate::and(
-                        Predicate::gt(column_expr!("a"), Expression::literal(0)),
-                        Predicate::lt(column_expr!("b"), Expression::literal(100)),
-                    ),
-                    Predicate::eq(column_expr!("c"), Expression::literal("special")),
-                ),
+                Predicate::from_expr(expr!(or(
+                    and(col("a") > 0, col("b") < 100),
+                    col("c") == "special"
+                ))),
             ];
 
             for pred in &cases {
@@ -1613,30 +2350,18 @@ mod tests {
         #[test]
         fn test_deeply_nested_structures_roundtrip() {
             // COALESCE(a + b, c * d, 0) > 100
-            let add = Expression::binary(
-                BinaryExpressionOp::Plus,
-                column_expr!("a"),
-                column_expr!("b"),
-            );
-            let mul = Expression::binary(
-                BinaryExpressionOp::Multiply,
-                column_expr!("c"),
-                column_expr!("d"),
-            );
-            let coalesce = Expression::coalesce([add, mul, Expression::literal(0)]);
-            let pred = Predicate::gt(coalesce, Expression::literal(100));
+            let add = Expression::binary(BinaryExpressionOp::Plus, col!("a"), col!("b"));
+            let mul = Expression::binary(BinaryExpressionOp::Multiply, col!("c"), col!("d"));
+            let coalesce = Expression::coalesce([add, mul, lit(0)]);
+            let pred = Predicate::gt(coalesce, lit(100));
             assert_roundtrip(&pred);
 
             // Expression wrapping a predicate that references expressions
             let inner_pred = Predicate::and(
-                Predicate::eq(column_expr!("x"), Expression::literal(1)),
+                Predicate::from_expr(expr!(col("x") == 1)),
                 Predicate::gt(
-                    Expression::binary(
-                        BinaryExpressionOp::Plus,
-                        column_expr!("y"),
-                        column_expr!("z"),
-                    ),
-                    Expression::literal(10),
+                    Expression::binary(BinaryExpressionOp::Plus, col!("y"), col!("z")),
+                    lit(10),
                 ),
             );
             let expr = Expression::from_pred(inner_pred);
@@ -1647,8 +2372,8 @@ mod tests {
 
         #[test]
         fn test_opaque_expression_serialize_fails() {
+            use crate::KernelResult;
             use crate::expressions::{OpaqueExpressionOp, ScalarExpressionEvaluator};
-            use crate::DeltaResult;
 
             #[derive(Debug, PartialEq)]
             struct TestOpaqueExprOp;
@@ -1661,24 +2386,24 @@ mod tests {
                     &self,
                     _eval_expr: &ScalarExpressionEvaluator<'_>,
                     _exprs: &[Expression],
-                ) -> DeltaResult<Scalar> {
+                ) -> KernelResult<Scalar> {
                     Ok(Scalar::Integer(0))
                 }
             }
 
-            let expr = Expression::opaque(TestOpaqueExprOp, [Expression::literal(1)]);
+            let expr = Expression::opaque(TestOpaqueExprOp, [lit(1)]);
             let result = serde_json::to_string(&expr);
             assert_result_error_with_message(result, "Cannot serialize an Opaque Expression");
         }
 
         #[test]
         fn test_opaque_predicate_serialize_fails() {
+            use crate::KernelResult;
             use crate::expressions::{OpaquePredicateOp, ScalarExpressionEvaluator};
             use crate::kernel_predicates::{
                 DirectDataSkippingPredicateEvaluator, DirectPredicateEvaluator,
                 IndirectDataSkippingPredicateEvaluator,
             };
-            use crate::DeltaResult;
 
             #[derive(Debug, PartialEq)]
             struct TestOpaquePredOp;
@@ -1693,7 +2418,7 @@ mod tests {
                     _eval_pred: &DirectPredicateEvaluator<'_>,
                     _exprs: &[Expression],
                     _inverted: bool,
-                ) -> DeltaResult<Option<bool>> {
+                ) -> KernelResult<Option<bool>> {
                     Ok(Some(true))
                 }
                 fn eval_as_data_skipping_predicate(
@@ -1714,7 +2439,7 @@ mod tests {
                 }
             }
 
-            let pred = Predicate::opaque(TestOpaquePredOp, [Expression::literal(1)]);
+            let pred = Predicate::opaque(TestOpaquePredOp, [lit(1)]);
             let result = serde_json::to_string(&pred);
             assert_result_error_with_message(result, "Cannot serialize an Opaque Predicate");
         }
@@ -1722,22 +2447,22 @@ mod tests {
 
     #[test]
     fn single_element_and_from_returns_unwrapped_predicate() {
-        let inner = Pred::gt(column_expr!("x"), Expr::literal(0));
+        let inner = Pred::gt(col!("x"), lit(0));
         let result = Pred::and_from([inner.clone()]);
         assert_eq!(result, inner);
     }
 
     #[test]
     fn single_element_or_from_returns_unwrapped_predicate() {
-        let inner = Pred::gt(column_expr!("x"), Expr::literal(0));
+        let inner = Pred::gt(col!("x"), lit(0));
         let result = Pred::or_from([inner.clone()]);
         assert_eq!(result, inner);
     }
 
     #[test]
     fn multi_element_and_from_returns_junction() {
-        let p1 = Pred::gt(column_expr!("x"), Expr::literal(0));
-        let p2 = Pred::lt(column_expr!("x"), Expr::literal(100));
+        let p1 = Pred::gt(col!("x"), lit(0));
+        let p2 = Pred::lt(col!("x"), lit(100));
         let result = Pred::and_from([p1.clone(), p2.clone()]);
         assert!(matches!(result, Pred::Junction(ref j) if j.preds.len() == 2));
         assert_eq!(result, Pred::and(p1, p2));
@@ -1746,12 +2471,12 @@ mod tests {
     #[test]
     fn empty_and_from_returns_identity_literal() {
         let result = Pred::and_from(std::iter::empty());
-        assert_eq!(result, Pred::literal(true));
+        assert_eq!(result, Pred::TRUE);
     }
 
     #[test]
     fn empty_or_from_returns_identity_literal() {
         let result = Pred::or_from(std::iter::empty());
-        assert_eq!(result, Pred::literal(false));
+        assert_eq!(result, Pred::FALSE);
     }
 }

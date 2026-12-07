@@ -1,25 +1,29 @@
-//! Metrics reporter trait and implementations.
+//! Metrics reporter trait and tracing-layer integration.
 
-use std::str::FromStr as _;
 use std::sync::Arc;
 use std::time::Instant;
 
 use tracing::field::{Field, Visit};
 use tracing::span::{Attributes, Id, Record};
-use tracing::{event, warn, Level, Span, Subscriber};
-use tracing_subscriber::layer::Context;
+use tracing::{Level, Span, Subscriber, event, warn};
 use tracing_subscriber::Layer;
-use uuid::Uuid;
+use tracing_subscriber::layer::Context;
 
-use super::MetricEvent;
-use crate::metrics::MetricId;
+use super::ScanPlanReport;
+use super::events::{
+    CheckpointWriteSuccess, ChecksumWriteSuccess, CrcReadSuccess, DomainMetadataLoadSuccess,
+    JsonReadCompleted, LastCheckpointReadCompleted, LogSegmentLoadSuccess, MetricEvent,
+    ParquetReadCompleted, ProtocolMetadataLoadSuccess, STORAGE_SPAN, ScanMetadataCompleted,
+    SetTransactionLoadSuccess, SnapshotBuildSuccess, TransactionCommitSuccess,
+    storage_metric_from_attrs,
+};
 
-/// Trait for reporting metrics events from Delta operations.
-///
-/// Implementations of this trait receive metric events as they occur during operations
-/// and can forward them to monitoring systems like Prometheus, DataDog, etc.
-///
-/// Events are emitted throughout an operation's lifecycle, allowing real-time monitoring.
+// ====================================================================
+// MetricsReporter trait + LoggingMetricsReporter
+// ====================================================================
+
+/// Receives [`MetricEvent`]s as they occur during Delta operations and forwards them to a
+/// monitoring system. Reporter implementations must be cheap to call on any thread.
 pub trait MetricsReporter: Send + Sync + std::fmt::Debug {
     /// Report a metric event.
     fn report(&self, event: MetricEvent);
@@ -34,31 +38,47 @@ pub struct LoggingMetricsReporter {
 impl LoggingMetricsReporter {
     /// Create a new reporter that logs each [`MetricEvent`] at the given tracing level.
     pub fn new(level: Level) -> Self {
-        LoggingMetricsReporter { level }
+        Self { level }
     }
 }
 
 impl MetricsReporter for LoggingMetricsReporter {
-    fn report(&self, event: MetricEvent) {
-        // event! wants a constant, so we have to do this silliness we also set the parent span to
-        // none so this just logs the report and not a bunch of context from the span that generated
-        // the report
+    fn report(&self, metric: MetricEvent) {
+        let ctx = metric.context();
+        // event! needs a constant level. Detach from the parent span so the log line carries the
+        // event payload alone, not the span context that produced it.
+        macro_rules! log_metric {
+            ($level:expr) => {
+                event!(
+                    parent: Span::none(),
+                    $level,
+                    operation_id = %ctx.operation_id,
+                    correlation_id = ctx.correlation_id.as_deref(),
+                    table_id = ctx.table_id.as_deref(),
+                    table_path = ctx.table_path.as_deref(),
+                    "{metric}"
+                )
+            };
+        }
         match self.level {
-            Level::ERROR => event!(parent: Span::none(), Level::ERROR, "{}", event),
-            Level::WARN => event!(parent: Span::none(), Level::WARN, "{}", event),
-            Level::INFO => event!(parent: Span::none(), Level::INFO, "{}", event),
-            Level::DEBUG => event!(parent: Span::none(), Level::DEBUG, "{}", event),
-            Level::TRACE => event!(parent: Span::none(), Level::TRACE, "{}", event),
+            Level::ERROR => log_metric!(Level::ERROR),
+            Level::WARN => log_metric!(Level::WARN),
+            Level::INFO => log_metric!(Level::INFO),
+            Level::DEBUG => log_metric!(Level::DEBUG),
+            Level::TRACE => log_metric!(Level::TRACE),
         }
     }
 }
 
-/// A [`tracing_subscriber::Layer`] that converts tracing spans into [`MetricEvent`]s and
+// ====================================================================
+// ReportGeneratorLayer
+// ====================================================================
+
+/// A [`tracing_subscriber::Layer`] that converts kernel tracing spans into [`MetricEvent`]s and
 /// forwards them to a registered [`MetricsReporter`].
 ///
 /// Typically added to a subscriber via
-/// [`super::WithMetricsReporterLayer::with_metrics_reporter_layer`] rather than constructed
-/// directly.
+/// [`super::WithMetricsReporterLayer::with_metrics_reporter_layer`].
 #[derive(Debug)]
 pub struct ReportGeneratorLayer {
     reporter: Arc<dyn MetricsReporter>,
@@ -67,313 +87,26 @@ pub struct ReportGeneratorLayer {
 impl ReportGeneratorLayer {
     /// Create a new layer that forwards metric events to the given reporter.
     pub fn new(reporter: Arc<dyn MetricsReporter>) -> Self {
-        ReportGeneratorLayer { reporter }
-    }
-}
-
-struct EventVisitor {
-    event: Option<MetricEvent>,
-}
-
-impl EventVisitor {
-    fn new(event: Option<MetricEvent>) -> Self {
-        Self { event }
+        Self { reporter }
     }
 
-    fn set_duration(&mut self, target_duration: std::time::Duration) {
-        match &mut self.event {
-            Some(MetricEvent::LogSegmentLoaded { duration, .. }) => *duration = target_duration,
-            Some(MetricEvent::ProtocolMetadataLoaded { duration, .. }) => {
-                *duration = target_duration
-            }
-            Some(MetricEvent::SnapshotCompleted { total_duration, .. }) => {
-                *total_duration = target_duration
-            }
-            Some(MetricEvent::SnapshotFailed { duration, .. }) => *duration = target_duration,
-            _ => {}
-        }
-    }
-}
-
-impl Visit for EventVisitor {
-    fn record_u64(&mut self, field: &Field, value: u64) {
-        if let Some(MetricEvent::LogSegmentLoaded {
-            ref mut num_commit_files,
-            ref mut num_checkpoint_files,
-            ref mut num_compaction_files,
-            ..
-        }) = self.event
-        {
-            match field.name() {
-                "num_commit_files" => *num_commit_files = value,
-                "num_checkpoint_files" => *num_checkpoint_files = value,
-                "num_compaction_files" => *num_compaction_files = value,
-                _ => warn!("Invalid field recorded on {SEGMENT_FOR_SNAPSHOT_SPAN} span"),
-            }
-        }
-
-        if let Some(MetricEvent::SnapshotCompleted {
-            ref mut version, ..
-        }) = self.event
-        {
-            match field.name() {
-                "version" => *version = value,
-                _ => warn!("Invalid field recorded on {SNAP_BUILD_SPAN} span"),
-            }
-        }
-    }
-
-    fn record_debug(&mut self, field: &Field, _value: &dyn std::fmt::Debug) {
-        match field.name() {
-            "return" => {} // we default to the success case
-            "error" => {
-                if let Some(MetricEvent::SnapshotCompleted { operation_id, .. }) = self.event {
-                    self.event = Some(MetricEvent::SnapshotFailed {
-                        operation_id,
-                        duration: std::time::Duration::default(),
-                    });
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
-enum StorageEventType {
-    None,
-    Copy,
-    List,
-    Read,
-}
-
-struct StorageEventTypeVisitor {
-    typ: StorageEventType,
-    num_files: u64,
-    bytes_read: u64,
-    duration: u64,
-}
-
-pub(crate) const COPY_COMPLETED_NAME: &str = "copy_completed";
-pub(crate) const LIST_COMPLETED_NAME: &str = "list_completed";
-pub(crate) const READ_COMPLETED_NAME: &str = "read_completed";
-
-// Span names for metric-bearing spans. Each constant is used both at the span creation site
-// and in the `on_new_span` match below. `#[instrument(name = "...")]` requires a string literal,
-// so those sites carry a comment referencing the constant instead; `tracing::span!()` sites use
-// the constant directly.
-pub(crate) const SEGMENT_FOR_SNAPSHOT_SPAN: &str = "segment.for_snapshot";
-pub(crate) const SEGMENT_READ_METADATA_SPAN: &str = "segment.read_metadata";
-pub(crate) const SNAP_BUILD_SPAN: &str = "snap.build";
-pub(crate) const STORAGE_SPAN: &str = "storage";
-const JSON_READ_COMPLETED_SPAN: &str = "json_read_completed";
-const PARQUET_READ_COMPLETED_SPAN: &str = "parquet_read_completed";
-const SCAN_METADATA_COMPLETED_SPAN: &str = "scan.metadata_completed";
-
-/// Emit a `JsonReadCompleted` metric event via a tracing span.
-///
-/// Creates and immediately drops a span whose `on_close` hook will fire
-/// [`MetricEvent::JsonReadCompleted`] to any registered [`MetricsReporter`].
-///
-/// Call this once per [`crate::JsonHandler::read_json_files`] invocation, after the file list
-/// is known but before the iterator is consumed (i.e. at iterator exhaustion or drop).
-pub fn emit_json_read_completed(num_files: u64, bytes_read: u64) {
-    // Span name must match JSON_READ_COMPLETED_SPAN used in ReportGeneratorLayer::on_new_span.
-    let _span = tracing::span!(
-        tracing::Level::INFO,
-        "json_read_completed",
-        report = tracing::field::Empty,
-        num_files,
-        bytes_read,
-    );
-}
-
-/// Emit a `ParquetReadCompleted` metric event via a tracing span.
-///
-/// Creates and immediately drops a span whose `on_close` hook will fire
-/// [`MetricEvent::ParquetReadCompleted`] to any registered [`MetricsReporter`].
-///
-/// Call this once per [`crate::ParquetHandler::read_parquet_files`] invocation, after the file
-/// list is known but before the iterator is consumed (i.e. at iterator exhaustion or drop).
-pub fn emit_parquet_read_completed(num_files: u64, bytes_read: u64) {
-    // Span name must match PARQUET_READ_COMPLETED_SPAN used in ReportGeneratorLayer::on_new_span.
-    let _span = tracing::span!(
-        tracing::Level::INFO,
-        "parquet_read_completed",
-        report = tracing::field::Empty,
-        num_files,
-        bytes_read,
-    );
-}
-
-/// Emit a `ScanMetadataCompleted` metric event via a tracing span.
-///
-/// Creates and immediately drops a span whose `on_close` hook will fire
-/// [`MetricEvent::ScanMetadataCompleted`] to any registered [`MetricsReporter`].
-///
-/// The `event` must be a [`MetricEvent::ScanMetadataCompleted`] variant; other variants are
-/// ignored. Call this when the scan metadata iterator is exhausted or dropped.
-pub(crate) fn emit_scan_metadata_completed(event: &MetricEvent) {
-    // Span name must match SCAN_METADATA_COMPLETED_SPAN used in ReportGeneratorLayer::on_new_span.
-    let MetricEvent::ScanMetadataCompleted {
-        operation_id,
-        scan_type,
-        total_duration,
-        num_add_files_seen,
-        num_active_add_files,
-        num_remove_files_seen,
-        num_non_file_actions,
-        num_predicate_filtered,
-        peak_hash_set_size,
-        dedup_visitor_time_ms,
-        predicate_eval_time_ms,
-    } = event
-    else {
-        return;
-    };
-    let _span = tracing::span!(
-        tracing::Level::INFO,
-        "scan.metadata_completed",
-        report = tracing::field::Empty,
-        operation_id = %operation_id,
-        scan_type = %scan_type,
-        total_duration_ns = total_duration.as_nanos() as u64,
-        num_add_files_seen = *num_add_files_seen,
-        num_active_add_files = *num_active_add_files,
-        num_remove_files_seen = *num_remove_files_seen,
-        num_non_file_actions = *num_non_file_actions,
-        num_predicate_filtered = *num_predicate_filtered,
-        peak_hash_set_size = *peak_hash_set_size as u64,
-        dedup_visitor_time_ms = *dedup_visitor_time_ms,
-        predicate_eval_time_ms = *predicate_eval_time_ms,
-    );
-}
-
-#[derive(Default)]
-struct ScanMetadataVisitor {
-    operation_id: Uuid,
-    scan_type_str: String,
-    total_duration_ns: u64,
-    num_add_files_seen: u64,
-    num_active_add_files: u64,
-    num_remove_files_seen: u64,
-    num_non_file_actions: u64,
-    num_predicate_filtered: u64,
-    peak_hash_set_size: u64,
-    dedup_visitor_time_ms: u64,
-    predicate_eval_time_ms: u64,
-}
-
-impl ScanMetadataVisitor {
-    fn into_event(self) -> MetricEvent {
-        use crate::metrics::ScanType;
-        let scan_type = match self.scan_type_str.as_str() {
-            "sequential" => ScanType::SequentialPhase,
-            "parallel" => ScanType::ParallelPhase,
-            _ => ScanType::Full,
-        };
-        MetricEvent::ScanMetadataCompleted {
-            operation_id: MetricId(self.operation_id),
-            scan_type,
-            total_duration: std::time::Duration::from_nanos(self.total_duration_ns),
-            num_add_files_seen: self.num_add_files_seen,
-            num_active_add_files: self.num_active_add_files,
-            num_remove_files_seen: self.num_remove_files_seen,
-            num_non_file_actions: self.num_non_file_actions,
-            num_predicate_filtered: self.num_predicate_filtered,
-            peak_hash_set_size: self.peak_hash_set_size as usize,
-            dedup_visitor_time_ms: self.dedup_visitor_time_ms,
-            predicate_eval_time_ms: self.predicate_eval_time_ms,
-        }
-    }
-}
-
-impl Visit for ScanMetadataVisitor {
-    fn record_u64(&mut self, field: &Field, value: u64) {
-        match field.name() {
-            "total_duration_ns" => self.total_duration_ns = value,
-            "num_add_files_seen" => self.num_add_files_seen = value,
-            "num_active_add_files" => self.num_active_add_files = value,
-            "num_remove_files_seen" => self.num_remove_files_seen = value,
-            "num_non_file_actions" => self.num_non_file_actions = value,
-            "num_predicate_filtered" => self.num_predicate_filtered = value,
-            "peak_hash_set_size" => self.peak_hash_set_size = value,
-            "dedup_visitor_time_ms" => self.dedup_visitor_time_ms = value,
-            "predicate_eval_time_ms" => self.predicate_eval_time_ms = value,
-            _ => {}
-        }
-    }
-
-    fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
-        let s = format!("{:?}", value);
-        match field.name() {
-            "operation_id" => match Uuid::from_str(&s) {
-                Ok(u) => self.operation_id = u,
-                Err(e) => warn!("Invalid uuid recorded to scan.metadata_completed span: {s}. {e}"),
-            },
-            "scan_type" => self.scan_type_str = s,
-            _ => {}
-        }
-    }
-}
-
-impl Visit for StorageEventTypeVisitor {
-    fn record_str(&mut self, field: &Field, value: &str) {
-        if field.name() == "name" {
-            match value {
-                COPY_COMPLETED_NAME => self.typ = StorageEventType::Copy,
-                LIST_COMPLETED_NAME => self.typ = StorageEventType::List,
-                READ_COMPLETED_NAME => self.typ = StorageEventType::Read,
-                _ => warn!("Storage with unknown type: {value}"),
-            }
-        }
-    }
-
-    fn record_u64(&mut self, field: &Field, value: u64) {
-        match field.name() {
-            "num_files" => self.num_files = value,
-            "bytes_read" => self.bytes_read = value,
-            "duration" => self.duration = value,
-            _ => {}
-        }
-    }
-
-    fn record_debug(&mut self, _field: &Field, _value: &dyn std::fmt::Debug) {}
-}
-
-/// Visitor for extracting `num_files` and `bytes_read` from file-read spans.
-#[derive(Default)]
-struct FileReadVisitor {
-    num_files: u64,
-    bytes_read: u64,
-}
-
-impl Visit for FileReadVisitor {
-    fn record_u64(&mut self, field: &Field, value: u64) {
-        match field.name() {
-            "num_files" => self.num_files = value,
-            "bytes_read" => self.bytes_read = value,
-            _ => {}
-        }
-    }
-
-    fn record_debug(&mut self, _field: &Field, _value: &dyn std::fmt::Debug) {}
-}
-
-#[derive(Default)]
-struct NewSpanVisitor {
-    uuid: Uuid,
-}
-
-impl Visit for NewSpanVisitor {
-    fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
-        if field.name() == "operation_id" {
-            let s = format!("{:?}", value);
-            match Uuid::from_str(&s) {
-                Ok(u) => self.uuid = u,
-                Err(e) => {
-                    warn!("Invalid uuid recorded to span: {value:?}. {e}. Using a default")
-                }
-            }
+    /// Apply `record` to the visitor stashed on `span`, then drain its pending warnings. Warnings
+    /// must be emitted *after* the `extensions_mut` lock is released; calling `warn!()` while
+    /// holding it would re-enter the layer and deadlock.
+    fn drain_into_visitor<S>(
+        span: Option<tracing_subscriber::registry::SpanRef<'_, S>>,
+        record: impl FnOnce(&mut EventVisitor),
+    ) where
+        S: Subscriber + for<'l> tracing_subscriber::registry::LookupSpan<'l>,
+    {
+        let warnings = span.and_then(|span| {
+            let mut extensions = span.extensions_mut();
+            let visitor = extensions.get_mut::<EventVisitor>()?;
+            record(visitor);
+            Some(std::mem::take(&mut visitor.pending_warnings))
+        });
+        for w in warnings.unwrap_or_default() {
+            warn!("{w}");
         }
     }
 }
@@ -382,108 +115,91 @@ impl<S> Layer<S> for ReportGeneratorLayer
 where
     S: Subscriber + for<'lookup> tracing_subscriber::registry::LookupSpan<'lookup>,
 {
+    // CONSTRUCTION-TIME CHANNEL. Each Type::from_attrs(attrs) extracts fields bound at span
+    // creation.
     fn on_new_span(&self, attrs: &Attributes<'_>, id: &Id, ctx: Context<'_, S>) {
         let Some(metadata) = ctx.metadata(id) else {
             return;
         };
-        let mut new_span_visitor = NewSpanVisitor::default();
-        attrs.record(&mut new_span_visitor);
-        let name = metadata.name();
-        let event = match name {
-            SEGMENT_FOR_SNAPSHOT_SPAN => Some(MetricEvent::LogSegmentLoaded {
-                operation_id: MetricId(new_span_visitor.uuid),
-                duration: std::time::Duration::default(),
-                num_commit_files: 0,
-                num_checkpoint_files: 0,
-                num_compaction_files: 0,
-            }),
-            SEGMENT_READ_METADATA_SPAN => Some(MetricEvent::ProtocolMetadataLoaded {
-                operation_id: MetricId(new_span_visitor.uuid),
-                duration: std::time::Duration::default(),
-            }),
-            SNAP_BUILD_SPAN => Some(MetricEvent::SnapshotCompleted {
-                operation_id: MetricId(new_span_visitor.uuid),
-                version: 0,
-                total_duration: std::time::Duration::default(),
-            }),
-            STORAGE_SPAN => {
-                let mut storage_visitor = StorageEventTypeVisitor {
-                    typ: StorageEventType::None,
-                    num_files: 0,
-                    bytes_read: 0,
-                    duration: 0,
-                };
-                attrs.record(&mut storage_visitor);
-                match storage_visitor.typ {
-                    StorageEventType::None => None,
-                    StorageEventType::Copy => Some(MetricEvent::StorageCopyCompleted {
-                        duration: std::time::Duration::from_nanos(storage_visitor.duration),
-                    }),
-                    StorageEventType::List => Some(MetricEvent::StorageListCompleted {
-                        duration: std::time::Duration::from_nanos(storage_visitor.duration),
-                        num_files: storage_visitor.num_files,
-                    }),
-                    StorageEventType::Read => Some(MetricEvent::StorageReadCompleted {
-                        duration: std::time::Duration::from_nanos(storage_visitor.duration),
-                        num_files: storage_visitor.num_files,
-                        bytes_read: storage_visitor.bytes_read,
-                    }),
-                }
+        let event = match metadata.name() {
+            ScanPlanReport::SPAN_NAME => Some(MetricEvent::ScanPlanGenerationCompleted(
+                ScanPlanReport::from_attrs(attrs),
+            )),
+            CheckpointWriteSuccess::SPAN_NAME => Some(MetricEvent::CheckpointWriteSuccess(
+                CheckpointWriteSuccess::from_attrs(attrs),
+            )),
+            LogSegmentLoadSuccess::SPAN_NAME => Some(MetricEvent::LogSegmentLoadSuccess(
+                LogSegmentLoadSuccess::from_attrs(attrs),
+            )),
+            ProtocolMetadataLoadSuccess::SPAN_NAME => {
+                Some(MetricEvent::ProtocolMetadataLoadSuccess(
+                    ProtocolMetadataLoadSuccess::from_attrs(attrs),
+                ))
             }
-            JSON_READ_COMPLETED_SPAN => {
-                let mut v = FileReadVisitor::default();
-                attrs.record(&mut v);
-                Some(MetricEvent::JsonReadCompleted {
-                    num_files: v.num_files,
-                    bytes_read: v.bytes_read,
-                })
+            SnapshotBuildSuccess::SPAN_NAME => Some(MetricEvent::SnapshotBuildSuccess(
+                SnapshotBuildSuccess::from_attrs(attrs),
+            )),
+            TransactionCommitSuccess::SPAN_NAME => Some(MetricEvent::TransactionCommitSuccess(
+                TransactionCommitSuccess::from_attrs(attrs),
+            )),
+            DomainMetadataLoadSuccess::SPAN_NAME => Some(MetricEvent::DomainMetadataLoadSuccess(
+                DomainMetadataLoadSuccess::from_attrs(attrs),
+            )),
+            SetTransactionLoadSuccess::SPAN_NAME => Some(MetricEvent::SetTransactionLoadSuccess(
+                SetTransactionLoadSuccess::from_attrs(attrs),
+            )),
+            CrcReadSuccess::SPAN_NAME => Some(MetricEvent::CrcReadSuccess(
+                CrcReadSuccess::from_attrs(attrs),
+            )),
+            LastCheckpointReadCompleted::SPAN_NAME => {
+                Some(MetricEvent::LastCheckpointReadCompleted(
+                    LastCheckpointReadCompleted::from_attrs(attrs),
+                ))
             }
-            PARQUET_READ_COMPLETED_SPAN => {
-                let mut v = FileReadVisitor::default();
-                attrs.record(&mut v);
-                Some(MetricEvent::ParquetReadCompleted {
-                    num_files: v.num_files,
-                    bytes_read: v.bytes_read,
-                })
-            }
-            SCAN_METADATA_COMPLETED_SPAN => {
-                let mut v = ScanMetadataVisitor::default();
-                attrs.record(&mut v);
-                Some(v.into_event())
-            }
+            ChecksumWriteSuccess::SPAN_NAME => Some(MetricEvent::ChecksumWriteSuccess(
+                ChecksumWriteSuccess::from_attrs(attrs),
+            )),
+            JsonReadCompleted::SPAN_NAME => Some(MetricEvent::JsonReadCompleted(
+                JsonReadCompleted::from_attrs(attrs),
+            )),
+            ParquetReadCompleted::SPAN_NAME => Some(MetricEvent::ParquetReadCompleted(
+                ParquetReadCompleted::from_attrs(attrs),
+            )),
+            ScanMetadataCompleted::SPAN_NAME => Some(MetricEvent::ScanMetadataCompleted(
+                ScanMetadataCompleted::from_attrs(attrs),
+            )),
+            STORAGE_SPAN => storage_metric_from_attrs(attrs),
             _ => None,
         };
 
-        let mut visitor = EventVisitor::new(event);
-        attrs.record(&mut visitor);
         if let Some(span) = ctx.span(id) {
             let mut extensions = span.extensions_mut();
-            extensions.insert(visitor);
+            extensions.insert(EventVisitor::new(event));
         }
     }
 
+    // RUNTIME CHANNEL. on_event carries log lines, not metric writes; its only metric effect is the
+    // `#[instrument(err)]` failure signal, handled by FailureFlipVisitor.
     fn on_event(&self, event: &tracing::Event<'_>, ctx: Context<'_, S>) {
-        if let Some(span) = ctx.event_span(event) {
-            let mut extensions = span.extensions_mut();
-            if let Some(visitor) = extensions.get_mut::<EventVisitor>() {
-                event.record(visitor);
-            }
+        let Some(span) = ctx.event_span(event) else {
+            return;
+        };
+        let mut extensions = span.extensions_mut();
+        if let Some(visitor) = extensions.get_mut::<EventVisitor>() {
+            event.record(&mut FailureFlipVisitor {
+                event: &mut visitor.event,
+            });
         }
     }
 
     fn on_record(&self, id: &Id, values: &Record<'_>, ctx: Context<'_, S>) {
-        if let Some(span) = ctx.span(id) {
-            let mut extensions = span.extensions_mut();
-            if let Some(visitor) = extensions.get_mut::<EventVisitor>() {
-                values.record(visitor);
-            }
-        }
+        Self::drain_into_visitor(ctx.span(id), |v| values.record(v));
     }
 
     fn on_enter(&self, id: &Id, ctx: Context<'_, S>) {
-        // Record the start time on first entry only. Spans that are entered and exited
-        // multiple times (e.g. iterator adapters) keep the timestamp from the first entry
-        // so that on_close measures elapsed wall time from the span's beginning.
+        // Stash the start time on first entry. Spans entered and exited multiple times (e.g.
+        // iterator adapters) keep the original timestamp so on_close measures wall time from the
+        // span's first entry.
         if let Some(span) = ctx.span(id) {
             let mut extensions = span.extensions_mut();
             if extensions.get_mut::<Instant>().is_none() {
@@ -496,18 +212,792 @@ where
         let Some(metadata) = ctx.metadata(&id) else {
             return;
         };
-        if metadata.fields().field("report").is_some() {
-            let Some(span) = ctx.span(&id) else { return };
+        if metadata.fields().field("report").is_none() {
+            return;
+        }
+        let Some(span) = ctx.span(&id) else { return };
+        let event = {
             let mut extensions = span.extensions_mut();
-            let duration = extensions.get_mut::<Instant>().map(|start| start.elapsed());
-            if let Some(event_visitor) = extensions.get_mut::<EventVisitor>() {
-                if let Some(duration) = duration {
-                    event_visitor.set_duration(duration);
-                }
-                if let Some(event) = event_visitor.event.take() {
-                    self.reporter.report(event);
-                }
+            let duration = extensions.get_mut::<Instant>().map(|s| s.elapsed());
+            let Some(visitor) = extensions.get_mut::<EventVisitor>() else {
+                return;
+            };
+            if !visitor.duration_recorded
+                && let (Some(d), Some(event)) = (duration, visitor.event.as_mut())
+            {
+                event.set_duration_if_applicable(d);
+            }
+            visitor.event.take()
+        }; // unlock the extensions before reporting; the reporter is free to warn!() etc.
+        if let Some(event) = event {
+            self.reporter.report(event);
+        }
+    }
+}
+
+// ====================================================================
+// EventVisitor: dispatches field updates to the inner MetricEvent struct
+// ====================================================================
+
+/// Per-span visitor stashed in the span's extensions. Responsible for:
+///
+/// 1. Holding the partially-constructed `MetricEvent` while the span runs.
+/// 2. Implementing [`Visit`] so the layer can route `record_*` callbacks to the underlying
+///    `MetricEvent` state.
+/// 3. Accumulating any deferred warnings to emit after locks are released.
+struct EventVisitor {
+    event: Option<MetricEvent>,
+    pending_warnings: Vec<String>,
+    // Checkpoint data can finish before the reporting span closes. Preserve its recorded duration.
+    duration_recorded: bool,
+}
+
+impl EventVisitor {
+    fn new(event: Option<MetricEvent>) -> Self {
+        Self {
+            event,
+            pending_warnings: vec![],
+            duration_recorded: false,
+        }
+    }
+
+    fn warn_invalid(&mut self, field: &Field, span_name: &str) {
+        self.pending_warnings.push(format!(
+            "Invalid field '{}' recorded on {span_name} span",
+            field.name()
+        ));
+    }
+}
+
+impl Visit for EventVisitor {
+    fn record_u64(&mut self, field: &Field, value: u64) {
+        let Some(event) = self.event.as_mut() else {
+            return;
+        };
+        match event.record_u64(field.name(), value) {
+            Ok(()) if field.name() == "duration_ns" => {
+                self.duration_recorded = true;
+            }
+            Ok(()) => {}
+            Err(span_name) => self.warn_invalid(field, span_name),
+        }
+    }
+
+    fn record_bool(&mut self, field: &Field, value: bool) {
+        let Some(event) = self.event.as_mut() else {
+            return;
+        };
+        if let Err(span_name) = event.record_bool(field.name(), value) {
+            self.warn_invalid(field, span_name);
+        }
+    }
+
+    fn record_str(&mut self, field: &Field, value: &str) {
+        let Some(event) = self.event.as_mut() else {
+            return;
+        };
+        if let Err(span_name) = event.record_str(field.name(), value) {
+            self.warn_invalid(field, span_name);
+        }
+    }
+
+    fn record_debug(&mut self, _field: &Field, _value: &dyn std::fmt::Debug) {
+        // Kernel records every metric field as u64/bool/str (handled above). Anything arriving here
+        // is a debug-formatted log field (or a numeric type tracing forwards to record_debug), not
+        // a metric write.
+    }
+}
+
+// ====================================================================
+// FailureFlipVisitor: the event channel's only metric effect
+// ====================================================================
+
+/// Event-path visitor for the synthetic event `#[instrument(err)]` emits on `Err` return.
+///
+/// Marks the span's in-flight metric as failed and ignores every other field, so arbitrary
+/// log-line fields never reach the metric allowlist.
+struct FailureFlipVisitor<'a> {
+    event: &'a mut Option<MetricEvent>,
+}
+
+impl Visit for FailureFlipVisitor<'_> {
+    fn record_debug(&mut self, field: &Field, _value: &dyn std::fmt::Debug) {
+        // `#[instrument(err)]` emits a synthetic event with an `error` field (via Display, hence
+        // record_debug) when the wrapped fn returns Err. That field name is a tracing convention,
+        // not kernel's.
+        if field.name() == "error" {
+            *self.event = self.event.take().map(MetricEvent::into_failure);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Error;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use test_utils::{LogWriter, ensure_metrics_compatible_global_subscriber};
+    use tracing::field::Empty;
+    use tracing::span::{Attributes, Id, Record};
+    use tracing::subscriber::with_default;
+    use tracing::{Subscriber, info, info_span, instrument};
+    use tracing_subscriber::filter::LevelFilter;
+    use tracing_subscriber::fmt::layer;
+    use tracing_subscriber::layer::{Identity, SubscriberExt as _};
+    use tracing_subscriber::registry::LookupSpan;
+    use tracing_subscriber::{Layer, Registry, registry, reload};
+    use uuid::Uuid;
+
+    use super::{LoggingMetricsReporter, MetricsReporter as _, ReportGeneratorLayer};
+    use crate::checkpoint::{CheckpointInfo, SelectedCheckpointType};
+    use crate::metrics::events::{
+        SNAPSHOT_COMPLETED_SPAN, SnapshotLoadMetricContext, emit_log_segment_load_failure,
+        emit_protocol_metadata_load_failure,
+    };
+    use crate::metrics::{
+        CheckpointOutputStats, CheckpointProcessingStats, CheckpointWriteMode,
+        CheckpointWriteOutcome, CheckpointWriteStats, CrcReadFailureReason,
+        LastCheckpointReadOutcome, MetricContext, MetricEvent, MetricId, ScanPlanOutcome,
+        ScanPlanReport, WithMetricsReporterLayer as _, emit_scan_plan_completed,
+    };
+    use crate::scan::{PartitionValuesOptions, StatsOptions};
+    use crate::schema::schema_ref;
+    use crate::unit_test_utils::{CapturingReporter, install_thread_local_metrics_reporter};
+
+    /// Run `f` under a subscriber that layers the metrics layer over an fmt layer capturing to a
+    /// buffer, and return the captured log text -- so a test can assert on the warnings the metrics
+    /// layer emits.
+    fn capture_logs(f: impl FnOnce()) -> String {
+        ensure_metrics_compatible_global_subscriber();
+        let logs = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let logs_writer = Arc::clone(&logs);
+        let subscriber = registry()
+            .with(
+                layer()
+                    .with_writer(move || LogWriter(Arc::clone(&logs_writer)))
+                    .with_ansi(false),
+            )
+            .with_metrics_reporter_layer(Arc::new(CapturingReporter::default()));
+        with_default(subscriber, f);
+        let bytes = logs.lock().unwrap().clone();
+        String::from_utf8(bytes).unwrap()
+    }
+
+    #[rstest::rstest]
+    #[case(None, CrcReadFailureReason::Error)]
+    #[case(Some("not_found"), CrcReadFailureReason::NotFound)]
+    #[case(Some("empty"), CrcReadFailureReason::Empty)]
+    #[case(Some("parsing"), CrcReadFailureReason::Parsing)]
+    #[case(Some("error"), CrcReadFailureReason::Error)]
+    #[case(Some("cancelled"), CrcReadFailureReason::Cancelled)]
+    #[case(Some("unknown"), CrcReadFailureReason::Error)]
+    #[case(Some("future_reason"), CrcReadFailureReason::Error)]
+    fn crc_failure_preserves_recorded_reason(
+        #[case] label: Option<&str>,
+        #[case] expected: CrcReadFailureReason,
+    ) {
+        let reporter = Arc::new(CapturingReporter::default());
+        let _guard = install_thread_local_metrics_reporter(reporter.clone());
+        {
+            let span = info_span!(
+                "crc_read_completed",
+                report = Empty,
+                bytes_read = Empty,
+                failure_reason = Empty
+            );
+            let _entered = span.enter();
+            if let Some(label) = label {
+                span.record("failure_reason", label);
+            }
+            info!(
+                failure_reason = "wrong",
+                "log fields must not overwrite metric fields"
+            );
+            info!(error = %"injected error");
+            span.record("bytes_read", 100_u64);
+            span.record("failure_reason", false);
+        }
+        let events = reporter.events();
+        let [MetricEvent::CrcReadFailure(event)] = events.as_slice() else {
+            panic!("expected one CRC failure metric: {events:?}");
+        };
+        assert_eq!(event.reason, expected);
+        assert_eq!(
+            events[0].to_string(),
+            format!(
+                "CrcReadFailure(operation_id={}, correlation_id=None, reason={expected})",
+                MetricId::nil()
+            )
+        );
+    }
+
+    #[test]
+    fn crc_invalid_reason_warns_after_releasing_extension_lock() {
+        let logs = capture_logs(|| {
+            let span = info_span!("crc_read_completed", report = Empty, failure_reason = Empty);
+            let _entered = span.enter();
+            span.record("failure_reason", "not_a_reason");
+        });
+        assert!(
+            logs.contains("Invalid field 'failure_reason' recorded on crc_read_completed span")
+        );
+    }
+
+    #[rstest::rstest]
+    fn scan_plan_completion_respects_filter_and_reload(
+        #[values(false, true)] accepted: bool,
+        #[values(false, true)] reload_wrapped: bool,
+        #[values(false, true)] with_checkpoint: bool,
+        #[values(0, 64)] schema_depth: usize,
+        #[values(
+            StatsOptions::none(),
+            StatsOptions::all_struct_with_extra_indexed(vec![crate::expressions::column_name!("nested", "a.b")]),
+            StatsOptions::struct_columns(vec![crate::expressions::column_name!("nested", "a.b")]),
+        )]
+        stats: StatsOptions,
+    ) {
+        ensure_metrics_compatible_global_subscriber();
+        let reporter = Arc::new(CapturingReporter::default());
+        let reporting = ReportGeneratorLayer::new(reporter.clone());
+        let reporting: Box<dyn Layer<Registry> + Send + Sync> = if reload_wrapped {
+            Box::new(reload::Layer::new(reporting).0)
+        } else {
+            Box::new(reporting)
+        };
+        let level = if accepted {
+            LevelFilter::INFO
+        } else {
+            LevelFilter::OFF
+        };
+        let subscriber = registry()
+            .with(reporting.with_filter(level))
+            .with(Identity::new().with_filter(LevelFilter::INFO));
+        assert!(
+            tracing::Dispatch::new(LookupOnlySubscriber(registry()))
+                .downcast_ref::<Registry>()
+                .is_none()
+        );
+        let stats = stats.with_variant_min_max_stats(true);
+        #[cfg(feature = "geo-type-in-dev")]
+        let stats = stats.with_geometry_min_max_stats(true);
+        let leaf_schema = (0..schema_depth).fold(schema_ref! {}, |schema, _| {
+            Arc::new(
+                crate::schema::StructType::try_new([crate::schema::StructField::nullable(
+                    "nested",
+                    schema.as_ref().clone(),
+                )])
+                .unwrap(),
+            )
+        });
+        let report = ScanPlanReport {
+            ctx: MetricContext {
+                table_id: Some("table-test".into()),
+                table_path: Some("s3://bucket/table%20path/".into()),
+                correlation_id: with_checkpoint.then(|| Arc::from("")),
+                ..MetricContext::new(MetricId::new())
+            },
+            outcome: ScanPlanOutcome::Plan,
+            duration_ns: 17,
+            num_plan_nodes: 3,
+            checkpoint: with_checkpoint.then(|| crate::metrics::CheckpointMetrics {
+                version: 0,
+                info: Some(Arc::new(CheckpointInfo {
+                    checkpoint_type: SelectedCheckpointType::V2,
+                    leaf_checkpoint_schema: leaf_schema,
+                    sidecars: vec![crate::FileMeta {
+                        location: url::Url::parse("memory:///sidecar.parquet").unwrap(),
+                        last_modified: 23,
+                        size: 13,
+                    }]
+                    .into(),
+                    size_in_bytes: 30,
+                    last_checkpoint: Box::new(
+                        serde_json::from_value(serde_json::json!({
+                            "version": 0, "size": 2,
+                        }))
+                        .unwrap(),
+                    ),
+                })),
+                source: Some(crate::metrics::CheckpointSource::Resolved),
+                root_footer_calls: 2,
+                sidecar_footer_calls: 3,
+                metadata_query_calls: 4,
+                duration_ns: 5,
+            }),
+            metadata_planning: crate::metrics::MetadataPlanningReport {
+                stats,
+                partition_values: PartitionValuesOptions::with_struct()
+                    .with_timestamp_timezone("UTC"),
+                read_collations: true,
+                has_filter: true,
+                replay_base: Some(crate::metrics::ReplayBase::Checkpoint),
+                base_version: Some(0),
+                commit_start_version: Some(1),
+                commit_end_version: Some(2),
+                commit_total_size_bytes: 11,
+                compaction_file_count: 1,
+                total_json_bytes: 19,
+                total_parquet_bytes: 30,
+            },
+        };
+        with_default(LookupOnlySubscriber(subscriber), || {
+            emit_scan_plan_completed(&report)
+        });
+        let events = reporter.events();
+        match (accepted, events.as_slice()) {
+            (false, []) => {}
+            (true, [MetricEvent::ScanPlanGenerationCompleted(actual)]) => {
+                assert_eq!(events[0].context(), &report.ctx);
+                assert_eq!(format!("{actual:?}"), format!("{report:?}"));
+            }
+            _ => panic!("unexpected scan-plan completions: {events:?}"),
+        }
+    }
+
+    // LookupSpan support does not require exposing Registry through Subscriber::downcast_raw.
+    struct LookupOnlySubscriber<S>(S);
+
+    impl<S: Subscriber> Subscriber for LookupOnlySubscriber<S> {
+        fn on_register_dispatch(&self, dispatch: &tracing::Dispatch) {
+            self.0.on_register_dispatch(dispatch);
+        }
+        fn register_callsite(
+            &self,
+            metadata: &'static tracing::Metadata<'static>,
+        ) -> tracing::subscriber::Interest {
+            self.0.register_callsite(metadata)
+        }
+        fn max_level_hint(&self) -> Option<LevelFilter> {
+            self.0.max_level_hint()
+        }
+        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+            self.0.enabled(metadata)
+        }
+        fn new_span(&self, attrs: &Attributes<'_>) -> Id {
+            self.0.new_span(attrs)
+        }
+        fn record(&self, span: &Id, values: &Record<'_>) {
+            self.0.record(span, values);
+        }
+        fn record_follows_from(&self, span: &Id, follows: &Id) {
+            self.0.record_follows_from(span, follows);
+        }
+        fn event(&self, event: &tracing::Event<'_>) {
+            self.0.event(event);
+        }
+        fn enter(&self, span: &Id) {
+            self.0.enter(span);
+        }
+        fn exit(&self, span: &Id) {
+            self.0.exit(span);
+        }
+        fn clone_span(&self, id: &Id) -> Id {
+            self.0.clone_span(id)
+        }
+        fn try_close(&self, id: Id) -> bool {
+            self.0.try_close(id)
+        }
+    }
+
+    impl<'a, S: Subscriber + LookupSpan<'a>> LookupSpan<'a> for LookupOnlySubscriber<S> {
+        type Data = <S as LookupSpan<'a>>::Data;
+        fn span_data(&'a self, id: &Id) -> Option<Self::Data> {
+            self.0.span_data(id)
+        }
+        fn register_filter(&mut self) -> tracing_subscriber::filter::FilterId {
+            self.0.register_filter()
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::json(crate::metrics::emit_json_read_completed, false)]
+    #[case::parquet(crate::metrics::emit_parquet_read_completed, false)]
+    #[case::list(|id, n, b| crate::metrics::emit_storage_span(id, "list_completed", Duration::ZERO, n, b), false)]
+    #[case::read(|id, n, b| crate::metrics::emit_storage_span(id, "read_completed", Duration::ZERO, n, b), false)]
+    #[case::copy(|id, n, b| crate::metrics::emit_storage_span(id, "copy_completed", Duration::ZERO, n, b), false)]
+    #[case::copy_with_context(|id, n, b| crate::metrics::emit_storage_span(id, "copy_completed", Duration::ZERO, n, b), true)]
+    fn handler_events_and_logging_preserve_context(
+        #[case] emit: fn(MetricId, u64, u64),
+        #[case] with_context: bool,
+        #[values(
+            tracing::Level::ERROR,
+            tracing::Level::WARN,
+            tracing::Level::INFO,
+            tracing::Level::DEBUG,
+            tracing::Level::TRACE
+        )]
+        level: tracing::Level,
+    ) {
+        // GIVEN: a handler emits a completion carrying the ID created when its call began.
+        let reporter = Arc::new(CapturingReporter::default());
+        let _guard = install_thread_local_metrics_reporter(reporter.clone());
+        let operation_id = MetricId::new();
+        emit(operation_id, 2, 37);
+        let mut events = reporter.events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].context().operation_id, operation_id);
+        if with_context {
+            // Copy events omit context from Display, so only structured fields can expose it.
+            let MetricEvent::StorageCopyCompleted(event) = &mut events[0] else {
+                panic!("expected StorageCopyCompleted");
+            };
+            event.ctx.correlation_id = Some("copy-request".into());
+            event.ctx.table_id = Some("copy-table-id".into());
+            event.ctx.table_path = Some("memory:///copy-table/".into());
+        }
+
+        // WHEN: the reporter writes the metric at the configured level.
+        let logs = capture_logs(|| LoggingMetricsReporter::new(level).report(events[0].clone()));
+
+        // THEN: structured fields retain the operation ID and each optional context value.
+        assert!(
+            logs.contains(&format!("operation_id={operation_id}")),
+            "{logs}"
+        );
+        for (field, expected) in [
+            ("correlation_id", "copy-request"),
+            ("table_id", "copy-table-id"),
+            ("table_path", "memory:///copy-table/"),
+        ] {
+            if with_context {
+                assert!(logs.contains(&format!("{field}=\"{expected}\"")), "{logs}");
+            } else {
+                assert!(!logs.contains(&format!("{field}=")), "{logs}");
             }
         }
+    }
+
+    #[rstest::rstest]
+    #[case::missing(None, LastCheckpointReadOutcome::Unknown)]
+    #[case::empty(Some(""), LastCheckpointReadOutcome::Unknown)]
+    #[case::invalid(Some("not_an_outcome"), LastCheckpointReadOutcome::Unknown)]
+    #[case::success(Some("success"), LastCheckpointReadOutcome::Success)]
+    #[case::not_found(Some("not_found"), LastCheckpointReadOutcome::NotFound)]
+    #[case::invalid_hint(Some("invalid"), LastCheckpointReadOutcome::Invalid)]
+    #[case::error(Some("error"), LastCheckpointReadOutcome::Error)]
+    #[case::unknown(Some("unknown"), LastCheckpointReadOutcome::Unknown)]
+    fn last_checkpoint_read_decodes_outcome_and_records_duration(
+        #[case] value: Option<&str>,
+        #[case] expected: LastCheckpointReadOutcome,
+        #[values(false, true)] error_event: bool,
+    ) {
+        let reporter = Arc::new(CapturingReporter::default());
+        let _guard = install_thread_local_metrics_reporter(reporter.clone());
+        {
+            let span = info_span!("last_checkpoint.read", report = Empty, outcome = Empty);
+            let _entered = span.enter();
+            if let Some(value) = value {
+                span.record("outcome", value);
+            }
+            info!(
+                outcome = "invalid",
+                "log fields must not overwrite metric fields"
+            );
+            if error_event {
+                info!(error = %"injected error");
+            }
+        }
+        let events = reporter.events();
+        let [MetricEvent::LastCheckpointReadCompleted(event)] = events.as_slice() else {
+            panic!("expected one last checkpoint metric: {events:?}");
+        };
+        let expected = if error_event && expected == LastCheckpointReadOutcome::Unknown {
+            LastCheckpointReadOutcome::Error
+        } else {
+            expected
+        };
+        assert_eq!(event.outcome, expected);
+        assert!(event.duration > Duration::ZERO);
+    }
+
+    #[test]
+    fn last_checkpoint_invalid_outcome_warns_after_releasing_extension_lock() {
+        let logs = capture_logs(|| {
+            let span = info_span!("last_checkpoint.read", report = Empty, outcome = Empty);
+            let _entered = span.enter();
+            span.record("outcome", "not_an_outcome");
+        });
+        assert!(logs.contains("Invalid field 'outcome' recorded on last_checkpoint.read span"));
+    }
+
+    #[test]
+    fn log_event_field_inside_reporting_span_does_not_warn() {
+        // info_span! requires a string-literal name; assert it still matches the span const.
+        assert_eq!(SNAPSHOT_COMPLETED_SPAN, "snap.build");
+        let logs = capture_logs(|| {
+            let span = info_span!(
+                "snap.build",
+                report = Empty,
+                operation_id = %Uuid::new_v4(),
+            );
+            let _enter = span.enter();
+            info!(log_tail_len = 5u64, "building snapshot");
+        });
+        assert!(
+            !logs.contains("Invalid field"),
+            "a log line's fields must not be judged as metric writes; got: {logs}"
+        );
+    }
+
+    #[test]
+    fn recorded_unknown_field_still_warns() {
+        assert_eq!(SNAPSHOT_COMPLETED_SPAN, "snap.build");
+        let logs = capture_logs(|| {
+            let span = info_span!(
+                "snap.build",
+                report = Empty,
+                operation_id = %Uuid::new_v4(),
+                bogus = Empty,
+            );
+            span.record("bogus", 7u64);
+        });
+        assert!(
+            logs.contains("Invalid field 'bogus' recorded on snap.build span"),
+            "an unrecognized .record() field is a declared-field typo and must still warn; got: {logs}"
+        );
+    }
+
+    #[rstest::rstest]
+    fn checkpoint_recorded_duration_survives_span_close_and_errors(
+        #[values(0u64, 17)] duration_ns: u64,
+        #[values(false, true)] fail: bool,
+    ) {
+        let operation_id = MetricId::new();
+        let reporter = Arc::new(CapturingReporter::default());
+        let _guard = install_thread_local_metrics_reporter(reporter.clone());
+        {
+            let span = info_span!(
+                "snap.checkpoint",
+                report = Empty,
+                operation_id = %operation_id,
+                version = 42u64,
+                outcome = Empty,
+                mode = Empty,
+                duration_ns = Empty,
+                bytes_written = Empty,
+                size_in_bytes = Empty,
+                num_add_files = Empty,
+                num_remove_files = Empty,
+                num_actions = Empty,
+                num_sidecars = Empty,
+                log_tail_input_duration_ns = Empty,
+                checkpoint_input_duration_ns = Empty,
+                reconciliation_duration_ns = Empty,
+                stats_transform_duration_ns = Empty,
+                output_preparation_duration_ns = Empty,
+                num_actions_from_log_tail = Empty,
+                num_actions_from_checkpoint = Empty,
+                parquet_write_duration_ns = Empty,
+                verification_duration_ns = Empty,
+                num_sidecars_written = Empty,
+            );
+            let _entered = span.enter();
+            span.record("mode", "v2_with_sidecars");
+            span.record("duration_ns", duration_ns);
+            span.record("size_in_bytes", 50u64);
+            span.record("num_add_files", 1u64);
+            span.record("num_remove_files", 0u64);
+            span.record("num_actions", 5u64);
+            span.record("num_sidecars", 1u64);
+            for (name, value) in [
+                ("log_tail_input_duration_ns", 1u64),
+                ("reconciliation_duration_ns", 2),
+                ("stats_transform_duration_ns", 3),
+                ("output_preparation_duration_ns", 4),
+                ("num_actions_from_log_tail", 5),
+                ("num_actions_from_checkpoint", 6),
+                ("checkpoint_input_duration_ns", 7),
+                ("parquet_write_duration_ns", 8),
+                ("verification_duration_ns", 9),
+                ("bytes_written", 10),
+                ("num_sidecars_written", 11),
+            ] {
+                span.record(name, value);
+            }
+            if fail {
+                info!(error = %"injected error");
+            }
+        }
+        let events = reporter.events();
+        assert_eq!(events.len(), 1);
+        let (mode, duration, id, version, processing, output) = match (&events[0], fail) {
+            (MetricEvent::CheckpointWriteFailure(event), true) => (
+                event.mode,
+                event.duration,
+                event.ctx.operation_id,
+                event.version,
+                event.processing_stats,
+                event.output_stats,
+            ),
+            (MetricEvent::CheckpointWriteSuccess(event), false) => {
+                assert_eq!(
+                    event.outcome,
+                    CheckpointWriteOutcome::Written {
+                        stats: CheckpointWriteStats {
+                            size_in_bytes: 50,
+                            num_add_files: 1,
+                            num_remove_files: 0,
+                            num_actions: 5,
+                            num_sidecars: 1,
+                        }
+                    }
+                );
+                (
+                    event.mode,
+                    event.duration,
+                    event.ctx.operation_id,
+                    event.version,
+                    event.processing_stats,
+                    event.output_stats,
+                )
+            }
+            (event, _) => panic!("unexpected checkpoint metric: {event:?}"),
+        };
+        assert_eq!(duration, Duration::from_nanos(duration_ns));
+        assert_eq!(mode, CheckpointWriteMode::V2WithSidecars);
+        assert_eq!(id, operation_id);
+        assert_eq!(version, 42);
+        assert_eq!(
+            processing,
+            CheckpointProcessingStats {
+                log_tail_input_duration: Duration::from_nanos(1),
+                checkpoint_input_duration: Duration::from_nanos(7),
+                reconciliation_duration: Duration::from_nanos(2),
+                stats_transform_duration: Duration::from_nanos(3),
+                output_preparation_duration: Duration::from_nanos(4),
+                num_actions_from_log_tail: 5,
+                num_actions_from_checkpoint: 6,
+            }
+        );
+        assert_eq!(
+            output,
+            CheckpointOutputStats {
+                parquet_write_duration: Duration::from_nanos(8),
+                verification_duration: Duration::from_nanos(9),
+                bytes_written: 10,
+                num_sidecars_written: 11,
+            }
+        );
+    }
+
+    #[test]
+    fn checkpoint_invalid_enum_fields_warn_without_reentering_the_extension_lock() {
+        let logs = capture_logs(|| {
+            let span = info_span!(
+                "snap.checkpoint",
+                report = Empty,
+                outcome = Empty,
+                mode = Empty
+            );
+            span.record("outcome", "invalid");
+            span.record("mode", "invalid");
+        });
+        assert!(logs.contains("Invalid field 'outcome' recorded on snap.checkpoint span"));
+        assert!(logs.contains("Invalid field 'mode' recorded on snap.checkpoint span"));
+    }
+
+    // A log line whose field name collides with a real metric field must NOT overwrite the value a
+    // genuine `span.record` wrote -- the core guarantee of narrowing on_event to
+    // FailureFlipVisitor. capture_logs discards the reporter, so this test installs a
+    // CapturingReporter to inspect the reported event.
+    #[test]
+    fn log_event_reusing_a_metric_field_name_does_not_overwrite_recorded_metric() {
+        assert_eq!(SNAPSHOT_COMPLETED_SPAN, "snap.build");
+        let reporter = Arc::new(CapturingReporter::default());
+        let _guard = install_thread_local_metrics_reporter(reporter.clone());
+        {
+            let span = info_span!(
+                "snap.build",
+                report = Empty,
+                operation_id = %Uuid::new_v4(),
+                version = Empty,
+            );
+            let _enter = span.enter();
+            span.record("version", 7u64); // real metric write via the on_record channel
+            info!(version = 999u64, "noise"); // log line reusing the metric field name (on_event)
+        } // span close -> report
+        let events = reporter.events();
+        let Some(MetricEvent::SnapshotBuildSuccess(success)) = events
+            .iter()
+            .find(|e| matches!(e, MetricEvent::SnapshotBuildSuccess(_)))
+        else {
+            panic!("expected a snapshot build success event; got: {events:?}");
+        };
+        assert_eq!(
+            success.version, 7,
+            "an on_event log field must not overwrite a span.record metric"
+        );
+    }
+
+    #[instrument(
+        name = SNAPSHOT_COMPLETED_SPAN,
+        skip_all,
+        fields(report, operation_id = %Uuid::new_v4()),
+        err
+    )]
+    fn failing_build(delay: Duration) -> Result<(), Error> {
+        std::thread::sleep(delay);
+        Err(Error::other("boom"))
+    }
+
+    #[test]
+    fn instrument_err_event_reports_elapsed_failure_duration() {
+        let reporter = Arc::new(CapturingReporter::default());
+        let _guard = install_thread_local_metrics_reporter(reporter.clone());
+        let delay = Duration::from_millis(1);
+        let _ = failing_build(delay);
+        let events = reporter.events();
+        assert!(
+            matches!(events.as_slice(), [MetricEvent::SnapshotBuildFailure(event)] if event.duration >= delay),
+            "expected one snapshot build failure with duration >= {delay:?}; got: {events:?}"
+        );
+    }
+
+    #[rstest::rstest]
+    fn failure_emitters_preserve_operation_duration(#[values(0u64, 73)] duration_ns: u64) {
+        let reporter = Arc::new(CapturingReporter::default());
+        let _guard = install_thread_local_metrics_reporter(reporter.clone());
+        let context = SnapshotLoadMetricContext::for_test();
+        let duration = Duration::from_nanos(duration_ns);
+
+        emit_log_segment_load_failure(&context, duration);
+        emit_protocol_metadata_load_failure(&context, duration);
+
+        let events = reporter.events();
+        let [
+            MetricEvent::LogSegmentLoadFailure(segment),
+            MetricEvent::ProtocolMetadataLoadFailure(pm),
+        ] = events.as_slice()
+        else {
+            panic!("expected log-segment and protocol/metadata failures; got: {events:?}");
+        };
+        assert_eq!(segment.duration, duration);
+        assert_eq!(pm.duration, duration);
+    }
+
+    #[instrument(name = SNAPSHOT_COMPLETED_SPAN, fields(report, operation_id = %Uuid::new_v4()), ret)]
+    fn succeeding_build() -> Result<(), Error> {
+        Ok(())
+    }
+
+    #[test]
+    fn instrument_ret_event_does_not_flip_to_failure() {
+        let reporter = Arc::new(CapturingReporter::default());
+        let _guard = install_thread_local_metrics_reporter(reporter.clone());
+        let _ = succeeding_build();
+        let events = reporter.events();
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, MetricEvent::SnapshotBuildSuccess(_))),
+            "#[instrument(ret)]'s `return` field must NOT flip success to failure; got: {events:?}"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, MetricEvent::SnapshotBuildFailure(_))),
+            "a successful #[instrument(ret)] must not emit a failure event; got: {events:?}"
+        );
     }
 }

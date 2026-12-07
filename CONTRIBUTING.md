@@ -44,6 +44,10 @@ We also encourage contributors to optimize their PRs for review:
 - Code structure and doc comments optimized for understandability (e.g. avoid bloat, redundancy, and
 convoluted control flow).
 
+See [documentation ownership](AGENTS.md#documentation-ownership) for where an explanation belongs
+and the [comment and documentation style](AGENTS.md#comment--doc-style) for Rustdoc and code
+comments.
+
 PRs that do not follow these principles are much more time consuming to review, and less likely to
 get prompt reviews.
 
@@ -119,7 +123,7 @@ Our trunk branch is named `main`. Here's the typical workflow:
 2. Run `cargo t --all-features --all-targets` to get started testing, and run `cargo +nightly fmt`.
 3. Ensure you have added or run the appropriate tests for your PR.
 4. If the PR is unfinished, add '[WIP]' in your PR title, e.g., '[WIP] Your PR title ...'.
-5. Be sure to keep the PR description updated to reflect all changes.
+5. Use the [PR template](.github/PULL_REQUEST_TEMPLATE.md) and keep the description current.
 
 #### PR Title Formatting
 
@@ -140,5 +144,6 @@ If it was tested in a way different from regular unit tests, please clarify how 
 
 ## Resources
 
+- [Release process](RELEASING.md) - Maintainer runbook for changelogs, publishing, and tags
 - [Delta Protocol](https://github.com/delta-io/delta/blob/master/PROTOCOL.md)
 - [Delta Lake Slack](https://go.delta.io/slack) - Join us in the `#delta-kernel` channel

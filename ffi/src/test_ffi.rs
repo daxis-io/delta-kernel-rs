@@ -4,17 +4,20 @@
 
 use std::sync::Arc;
 
+use delta_kernel::KernelResult;
 use delta_kernel::expressions::{
-    column_expr, column_name, column_pred, ArrayData, BinaryExpressionOp, BinaryPredicateOp,
-    Expression as Expr, MapData, OpaqueExpressionOp, OpaquePredicateOp, Predicate as Pred, Scalar,
-    ScalarExpressionEvaluator, StructData, Transform,
+    ArrayData, BinaryExpressionOp, BinaryPredicateOp, Expression as Expr,
+    ExpressionStructPatchBuilder, MapData, MapToStructOptions, OpaqueExpressionOp,
+    OpaquePredicateOp, Predicate as Pred, Scalar, ScalarExpressionEvaluator, StructData,
+    UnaryExpressionOp, col, column_name, column_pred, expr, lit, null_lit,
 };
 use delta_kernel::kernel_predicates::{
     DirectDataSkippingPredicateEvaluator, DirectPredicateEvaluator,
     IndirectDataSkippingPredicateEvaluator,
 };
-use delta_kernel::schema::{ArrayType, DataType, MapType, StructField, StructType};
-use delta_kernel::DeltaResult;
+use delta_kernel::schema::{
+    ArrayType, DataType, IntervalDayToSecondType, IntervalYearToMonthType, MapType, schema_ref,
+};
 
 use crate::expressions::{SharedExpression, SharedPredicate};
 use crate::handle::Handle;
@@ -30,7 +33,7 @@ impl OpaqueExpressionOp for OpaqueTestOp {
         &self,
         _eval_expr: &ScalarExpressionEvaluator<'_>,
         _exprs: &[Expr],
-    ) -> DeltaResult<Scalar> {
+    ) -> KernelResult<Scalar> {
         unimplemented!()
     }
 }
@@ -46,7 +49,7 @@ impl OpaquePredicateOp for OpaqueTestOp {
         _evaluator: &DirectPredicateEvaluator<'_>,
         _exprs: &[Expr],
         _inverted: bool,
-    ) -> DeltaResult<Option<bool>> {
+    ) -> KernelResult<Option<bool>> {
         unimplemented!()
     }
 
@@ -75,7 +78,7 @@ impl OpaquePredicateOp for OpaqueTestOp {
 /// # Safety
 /// The caller is responsible for freeing the returned memory, either by calling
 /// [`crate::expressions::free_kernel_expression`], or [`crate::handle::Handle::drop_handle`].
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn get_testing_kernel_expression() -> Handle<SharedExpression> {
     let array_type = ArrayType::new(
         DataType::Primitive(delta_kernel::schema::PrimitiveType::Short),
@@ -94,72 +97,92 @@ pub unsafe extern "C" fn get_testing_kernel_expression() -> Handle<SharedExpress
     )
     .unwrap();
 
-    let nested_fields = vec![
-        StructField::not_null("a", DataType::INTEGER),
-        StructField::not_null("b", array_type),
-    ];
+    let nested_schema = schema_ref! {
+        not_null "a": INTEGER,
+        not_null "b": (array_type),
+    };
     let nested_values = vec![Scalar::Integer(500), Scalar::Array(array_data.clone())];
-    let nested_struct = StructData::try_new(nested_fields.clone(), nested_values).unwrap();
-    let nested_struct_type = StructType::try_new(nested_fields).unwrap();
+    let nested_struct = StructData::try_new(Arc::clone(&nested_schema), nested_values).unwrap();
 
     let top_level_struct = StructData::try_new(
-        vec![StructField::nullable(
-            "top",
-            DataType::Struct(Box::new(nested_struct_type)),
-        )],
+        schema_ref! { nullable "top": (nested_schema) },
         vec![Scalar::Struct(nested_struct)],
     )
     .unwrap();
 
-    let nested_transform = Transform::new_top_level()
-        .with_dropped_field("gone")
-        .with_replaced_field("stub", Expr::literal("replaced").into())
-        .with_inserted_field(Some("x".to_string()), Expr::literal(true).into())
-        .with_inserted_field(Some("y".to_string()), Expr::literal(false).into());
-    let top_level_transform = Transform::new_nested(column_name!("foo.bar.baz"))
-        .with_dropped_field("dropme")
-        .with_replaced_field("replaceme", Expr::literal(42).into())
-        .with_inserted_field(None::<&str>, Expr::literal("prepended").into())
-        .with_inserted_field(Some("a".to_string()), Expr::literal("first").into())
-        .with_inserted_field(
-            Some("a".to_string()),
-            Expr::transform(nested_transform).into(),
-        )
-        .with_inserted_field(Some("a".to_string()), Expr::literal("third").into());
+    // NOTE: This convoluted example cannot directly use nested builder helpers, because the fields
+    // of `foo.bar.baz` are hoisted up as the new top-level columns while the original top-level
+    // struct becomes a child of `foo.bar.baz`, inserted after `a`. Which means a hypothetical child
+    // `t` of `foo.bar.baz` will appear twice in the output (as `foo.bar.baz.t` and also as `t`).
+    let nested_patch = ExpressionStructPatchBuilder::new()
+        .drop("gone")
+        .replace("stub", lit("replaced"))
+        .insert_after("x", lit(true))
+        .insert_after("y", lit(false));
+    let top_level_patch = ExpressionStructPatchBuilder::new_nested(column_name!("foo.bar.baz"))
+        .drop("dropme")
+        .replace("replaceme", lit(42))
+        .prepend(lit("prepended"))
+        .insert_after("a", lit("first"))
+        .insert_after("a", Expr::struct_patch(nested_patch).unwrap())
+        .insert_after("a", lit("third"))
+        .append(lit("appended"));
+    let empty_nested_patch = ExpressionStructPatchBuilder::new_nested(column_name!("empty.nested"));
 
     let mut sub_exprs = vec![
-        column_expr!("col"),
-        Expr::literal(i8::MAX),
-        Expr::literal(i8::MIN),
-        Expr::literal(f32::MAX),
-        Expr::literal(f32::MIN),
-        Expr::literal(f64::MAX),
-        Expr::literal(f64::MIN),
-        Expr::literal(i32::MAX),
-        Expr::literal(i32::MIN),
-        Expr::literal(i64::MAX),
-        Expr::literal(i64::MIN),
-        Expr::literal("hello expressions"),
-        Expr::literal(true),
-        Expr::literal(false),
-        Scalar::Timestamp(50).into(),
-        Scalar::TimestampNtz(100).into(),
-        Scalar::Date(32).into(),
-        Scalar::Binary(0x0000deadbeefcafeu64.to_be_bytes().to_vec()).into(),
+        col!("col"),
+        lit(i8::MAX),
+        lit(i8::MIN),
+        lit(f32::MAX),
+        lit(f32::MIN),
+        lit(f64::MAX),
+        lit(f64::MIN),
+        lit(i32::MAX),
+        lit(i32::MIN),
+        lit(i64::MAX),
+        lit(i64::MIN),
+        lit("hello expressions"),
+        lit(true),
+        lit(false),
+        lit(Scalar::Timestamp(50)),
+        lit(Scalar::TimestampNtz(100)),
+        lit(Scalar::Date(32)),
+        lit(0x0000deadbeefcafeu64.to_be_bytes().to_vec()),
         // Both the most and least significant u64 of the Decimal value will be 1
-        Scalar::decimal((1i128 << 64) + 1, 20, 3).unwrap().into(),
-        Expr::null_literal(DataType::SHORT),
-        Scalar::Struct(top_level_struct).into(),
-        Expr::Transform(top_level_transform),
-        Scalar::Array(array_data).into(),
-        Scalar::Map(map_data).into(),
-        Expr::struct_from([Expr::literal(5_i32), Expr::literal(20_i64)]),
-        Expr::opaque(
-            OpaqueTestOp("foo".to_string()),
-            vec![Expr::literal(42), Expr::literal(1.111)],
-        ),
+        lit(Scalar::decimal((1i128 << 64) + 1, 20, 3).unwrap()),
+        null_lit(DataType::SHORT),
+        lit(top_level_struct),
+        Expr::struct_patch(top_level_patch).unwrap(),
+        Expr::struct_patch(ExpressionStructPatchBuilder::new()).unwrap(),
+        Expr::struct_patch(empty_nested_patch).unwrap(),
+        lit(array_data),
+        lit(map_data),
+        Expr::struct_from([lit(5_i32), lit(20_i64)]),
+        Expr::opaque(OpaqueTestOp("foo".to_string()), vec![lit(42), lit(1.111)]),
         Expr::unknown("mystery"),
-        Expr::map_to_struct(column_expr!("pv")),
+        Expr::unary(UnaryExpressionOp::UriEncodeFileLocation, col!("location")),
+        Expr::cast(col!("c"), DataType::INTEGER),
+        Expr::cast_strict(col!("c"), DataType::INTEGER),
+        col!("m").map_len(),
+        Expr::map_to_struct(col!("pv"), MapToStructOptions::default()),
+        Expr::map_to_struct(
+            col!("pv"),
+            MapToStructOptions::default().with_timestamp_timezone("America/Los_Angeles"),
+        ),
+        expr!(coalesce(col("col"), 0_i32)),
+        Expr::array([lit(1_i32), lit(2_i32)]),
+        Expr::case_when(
+            [
+                (column_pred!("flag"), lit(10_i32)),
+                (column_pred!("other_flag"), lit(20_i32)),
+            ],
+            lit(30_i32),
+        ),
+        Expr::case_when(
+            [(column_pred!("flag"), lit(10_i32))],
+            null_lit(DataType::INTEGER),
+        ),
+        Expr::case_when([], lit(40_i32)),
     ];
     sub_exprs.extend(
         [
@@ -169,7 +192,7 @@ pub unsafe extern "C" fn get_testing_kernel_expression() -> Handle<SharedExpress
             BinaryExpressionOp::Minus,
         ]
         .into_iter()
-        .map(|op| Expr::binary(op, Expr::literal(0), Expr::literal(0))),
+        .map(|op| Expr::binary(op, lit(0), lit(0))),
     );
 
     Arc::new(Expr::struct_from(sub_exprs)).into()
@@ -181,7 +204,7 @@ pub unsafe extern "C" fn get_testing_kernel_expression() -> Handle<SharedExpress
 /// # Safety
 /// The caller is responsible for freeing the returned memory, either by calling
 /// [`crate::expressions::free_kernel_predicate`], or [`crate::handle::Handle::drop_handle`].
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn get_testing_kernel_predicate() -> Handle<SharedPredicate> {
     let array_type = ArrayType::new(
         DataType::Primitive(delta_kernel::schema::PrimitiveType::Short),
@@ -192,28 +215,28 @@ pub unsafe extern "C" fn get_testing_kernel_predicate() -> Handle<SharedPredicat
 
     let mut sub_exprs = vec![
         column_pred!("col"),
-        Pred::literal(true),
-        Pred::literal(false),
+        Pred::TRUE,
+        Pred::FALSE,
         Pred::binary(
             BinaryPredicateOp::In,
-            Expr::literal(10),
+            lit(10),
             Scalar::Array(array_data.clone()),
         ),
         Pred::not(Pred::binary(
             BinaryPredicateOp::In,
-            Expr::literal(10),
+            lit(10),
             Scalar::Array(array_data),
         )),
-        Pred::or_from(vec![
-            Pred::eq(Expr::literal(5), Expr::literal(10)),
-            Pred::ne(Expr::literal(20), Expr::literal(10)),
-        ]),
-        Pred::is_not_null(column_expr!("col")),
-        Pred::opaque(
-            OpaqueTestOp("bar".to_string()),
-            vec![Expr::literal(42), Expr::literal(1.111)],
-        ),
+        Pred::from_expr(expr!(or(5 == 10, 20 != 10))),
+        Pred::from_expr(expr!(is_not_null(col("col")))),
+        Pred::has_uri_scheme(col!("location")),
+        Pred::map_has_key(col!("m"), lit("k")),
+        Pred::opaque(OpaqueTestOp("bar".to_string()), vec![lit(42), lit(1.111)]),
         Pred::unknown("intrigue"),
+        Pred::from_expr(Expr::case_when(
+            [(column_pred!("flag"), lit(true))],
+            lit(false),
+        )),
     ];
     sub_exprs.extend(
         [
@@ -226,7 +249,7 @@ pub unsafe extern "C" fn get_testing_kernel_predicate() -> Handle<SharedPredicat
             Pred::distinct,
         ]
         .into_iter()
-        .map(|op_fn| op_fn(Expr::literal(0), Expr::literal(0))),
+        .map(|op_fn| op_fn(lit(0), lit(0))),
     );
 
     Arc::new(Pred::and_from(sub_exprs)).into()
@@ -237,49 +260,52 @@ pub unsafe extern "C" fn get_testing_kernel_predicate() -> Handle<SharedPredicat
 ///
 /// # Safety
 /// The caller is responsible for freeing the returned memory.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn get_simple_testing_kernel_expression() -> Handle<SharedExpression> {
     let sub_exprs = vec![
-        column_expr!("simple_col"),
-        Expr::literal(42i32),
-        Expr::literal(100i64),
-        Expr::literal(2.5f64), // Using 2.5 to avoid clippy::approx_constant warning
-        Expr::literal(true),
-        Expr::literal(false),
-        Expr::literal("test string"),
-        Scalar::Date(19000).into(),
-        Scalar::Timestamp(1234567890).into(),
-        Scalar::TimestampNtz(9876543210).into(),
-        Expr::null_literal(DataType::INTEGER),
-        Expr::null_literal(DataType::decimal(10, 5).unwrap()),
-        Expr::binary(
-            BinaryExpressionOp::Plus,
-            Expr::literal(10),
-            Expr::literal(20),
+        col!("simple_col"),
+        lit(42i32),
+        lit(100i64),
+        lit(2.5f64), // Using 2.5 to avoid clippy::approx_constant warning
+        lit(true),
+        lit(false),
+        lit("test string"),
+        lit(Scalar::Date(19000)),
+        lit(Scalar::Timestamp(1234567890)),
+        lit(Scalar::TimestampNtz(9876543210)),
+        lit(
+            Scalar::interval_year_month(-13, IntervalYearToMonthType::IntervalYearToMonth).unwrap(),
         ),
-        Expr::binary(
-            BinaryExpressionOp::Minus,
-            Expr::literal(50),
-            Expr::literal(30),
+        lit(
+            Scalar::interval_day_time(9_876_543_210, IntervalDayToSecondType::IntervalDayToSecond)
+                .unwrap(),
         ),
-        Expr::binary(
-            BinaryExpressionOp::Multiply,
-            Expr::literal(5),
-            Expr::literal(6),
+        null_lit(DataType::INTEGER),
+        null_lit(DataType::decimal(10, 5).unwrap()),
+        Expr::binary(BinaryExpressionOp::Plus, lit(10), lit(20)),
+        Expr::binary(BinaryExpressionOp::Minus, lit(50), lit(30)),
+        Expr::binary(BinaryExpressionOp::Multiply, lit(5), lit(6)),
+        Expr::binary(BinaryExpressionOp::Divide, lit(100), lit(4)),
+        Expr::struct_from([lit(1_i32), lit(2_i64), lit(3.0_f64)]),
+        Expr::map_to_struct(col!("partitionValues"), MapToStructOptions::default()),
+        Expr::map_to_struct(
+            col!("partitionValues"),
+            MapToStructOptions::default().with_timestamp_timezone("America/Los_Angeles"),
         ),
-        Expr::binary(
-            BinaryExpressionOp::Divide,
-            Expr::literal(100),
-            Expr::literal(4),
-        ),
-        Expr::struct_from([
-            Expr::literal(1_i32),
-            Expr::literal(2_i64),
-            Expr::literal(3.0_f64),
-        ]),
-        Expr::map_to_struct(column_expr!("partitionValues")),
     ];
     Arc::new(Expr::struct_from(sub_exprs)).into()
+}
+
+/// Constructs a reference column expression whose middle field name contains a literal period
+/// (`a`, `b.c`, `d`). The C example builds the same column from a structured parts array and
+/// checks it round-trips to this reference.
+///
+/// # Safety
+/// The caller must free the returned handle with
+/// [`crate::expressions::free_kernel_expression`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn get_testing_dotted_field_column() -> Handle<SharedExpression> {
+    Arc::new(Expr::column(["a", "b.c", "d"])).into()
 }
 
 /// Constructs a simple kernel predicate using only primitive types for round-trip testing.
@@ -287,26 +313,23 @@ pub unsafe extern "C" fn get_simple_testing_kernel_expression() -> Handle<Shared
 ///
 /// # Safety
 /// The caller is responsible for freeing the returned memory.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn get_simple_testing_kernel_predicate() -> Handle<SharedPredicate> {
     let sub_preds = vec![
         column_pred!("pred_col"),
-        Pred::literal(true),
-        Pred::literal(false),
-        Pred::eq(Expr::literal(10), Expr::literal(10)),
-        Pred::ne(Expr::literal(5), Expr::literal(10)),
-        Pred::lt(Expr::literal(5), Expr::literal(10)),
-        Pred::le(Expr::literal(10), Expr::literal(10)),
-        Pred::gt(Expr::literal(20), Expr::literal(10)),
-        Pred::ge(Expr::literal(10), Expr::literal(10)),
-        Pred::distinct(Expr::literal(1), Expr::literal(2)),
-        Pred::is_null(column_expr!("nullable_col")),
-        Pred::is_not_null(column_expr!("nonnull_col")),
-        Pred::not(Pred::literal(false)),
-        Pred::or_from(vec![
-            Pred::eq(Expr::literal(1), Expr::literal(1)),
-            Pred::eq(Expr::literal(2), Expr::literal(2)),
-        ]),
+        Pred::TRUE,
+        Pred::FALSE,
+        Pred::from_expr(expr!(10 == 10)),
+        Pred::from_expr(expr!(5 != 10)),
+        Pred::from_expr(expr!(5 < 10)),
+        Pred::from_expr(expr!(10 <= 10)),
+        Pred::from_expr(expr!(20 > 10)),
+        Pred::from_expr(expr!(10 >= 10)),
+        Pred::from_expr(expr!(distinct(1, 2))),
+        Pred::from_expr(expr!(is_null(col("nullable_col")))),
+        Pred::from_expr(expr!(is_not_null(col("nonnull_col")))),
+        Pred::from_expr(expr!(not(false))),
+        Pred::from_expr(expr!(or(1 == 1, 2 == 2))),
     ];
     Arc::new(Pred::and_from(sub_preds)).into()
 }
@@ -316,13 +339,13 @@ pub unsafe extern "C" fn get_simple_testing_kernel_predicate() -> Handle<SharedP
 ///
 /// # Safety
 /// Both expr1 and expr2 must be valid SharedExpression handles.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn expressions_are_equal(
     expr1: &Handle<SharedExpression>,
     expr2: &Handle<SharedExpression>,
 ) -> bool {
-    let expr1: &Expr = expr1.as_ref();
-    let expr2: &Expr = expr2.as_ref();
+    let expr1: &Expr = unsafe { expr1.as_ref() };
+    let expr2: &Expr = unsafe { expr2.as_ref() };
     expr1 == expr2
 }
 
@@ -331,12 +354,12 @@ pub unsafe extern "C" fn expressions_are_equal(
 ///
 /// # Safety
 /// Both pred1 and pred2 must be valid SharedPredicate handles.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn predicates_are_equal(
     pred1: &Handle<SharedPredicate>,
     pred2: &Handle<SharedPredicate>,
 ) -> bool {
-    let pred1: &Pred = pred1.as_ref();
-    let pred2: &Pred = pred2.as_ref();
+    let pred1: &Pred = unsafe { pred1.as_ref() };
+    let pred2: &Pred = unsafe { pred2.as_ref() };
     pred1 == pred2
 }

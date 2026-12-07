@@ -1,24 +1,41 @@
-use std::error;
+use std::sync::Arc;
 
 use delta_kernel::arrow::array::RecordBatch;
 use delta_kernel::arrow::datatypes::Schema as ArrowSchema;
+use delta_kernel::arrow::util::pretty::pretty_format_batches;
 use delta_kernel::engine::arrow_conversion::TryFromKernel as _;
 use delta_kernel::engine::arrow_data::EngineDataArrowExt as _;
+use delta_kernel::expressions::{Predicate as Pred, expr};
+use delta_kernel::schema::schema_ref;
 use delta_kernel::table_changes::TableChanges;
-use delta_kernel::{DeltaResult, Error, PredicateRef, Version};
+use delta_kernel::{KernelError, PredicateRef, Version};
 use itertools::Itertools;
-use test_utils::load_test_data;
+use test_utils::{
+    add_commit, create_default_engine, create_default_engine_with_batch, create_table,
+    engine_store_setup, load_test_data,
+};
+use url::Url;
 
 fn read_cdf_for_table(
     test_name: impl AsRef<str>,
     start_version: Version,
     end_version: impl Into<Option<Version>>,
     predicate: impl Into<Option<PredicateRef>>,
-) -> DeltaResult<Vec<RecordBatch>> {
+) -> delta_kernel::Result<Vec<RecordBatch>> {
+    read_cdf_for_table_with_batch_size(test_name, start_version, end_version, predicate, None)
+}
+
+fn read_cdf_for_table_with_batch_size(
+    test_name: impl AsRef<str>,
+    start_version: Version,
+    end_version: impl Into<Option<Version>>,
+    predicate: impl Into<Option<PredicateRef>>,
+    batch_size: Option<usize>,
+) -> delta_kernel::Result<Vec<RecordBatch>> {
     let test_dir = load_test_data("tests/data", test_name.as_ref()).unwrap();
     let test_path = test_dir.path().join(test_name.as_ref());
     let test_path = delta_kernel::try_parse_uri(test_path.to_str().expect("table path to string"))?;
-    let engine = test_utils::create_default_engine(&test_path)?;
+    let engine = create_default_engine_with_batch(&test_path, batch_size)?;
     let table_changes = TableChanges::try_new(
         test_path,
         engine.as_ref(),
@@ -44,10 +61,10 @@ fn read_cdf_for_table(
         ArrowSchema::try_from_kernel(scan.logical_schema().as_ref()).unwrap();
     let batches: Vec<RecordBatch> = scan
         .execute(engine)?
-        .map(|data| -> DeltaResult<_> {
+        .map(|data| -> delta_kernel::Result<_> {
             let record_batch = data?.try_into_record_batch()?;
             // Verify that the arrow record batches match the expected schema
-            assert!(record_batch.schema().as_ref() == &scan_schema_as_arrow);
+            assert_eq!(record_batch.schema().as_ref(), &scan_schema_as_arrow);
             Ok(record_batch)
         })
         .try_collect()?;
@@ -55,7 +72,7 @@ fn read_cdf_for_table(
 }
 
 #[test]
-fn cdf_with_deletion_vector() -> Result<(), Box<dyn error::Error>> {
+fn cdf_with_deletion_vector() -> delta_kernel::Result<()> {
     let batches = read_cdf_for_table("cdf-table-with-dv", 0, None, None)?;
     // Each commit performs the following:
     // 0. Insert  0..=9
@@ -101,7 +118,34 @@ fn cdf_with_deletion_vector() -> Result<(), Box<dyn error::Error>> {
 }
 
 #[test]
-fn basic_cdf() -> Result<(), Box<dyn error::Error>> {
+fn cdf_with_deletion_vector_is_batch_size_invariant() -> delta_kernel::Result<()> {
+    let expected = read_cdf_for_table("cdf-table-with-dv", 0, None, None)?;
+    for batch_size in [1usize, 2, 3, 4, 7] {
+        let actual = read_cdf_for_table_with_batch_size(
+            "cdf-table-with-dv",
+            0,
+            None,
+            None,
+            Some(batch_size),
+        )?;
+        let expected_rows: usize = expected.iter().map(RecordBatch::num_rows).sum();
+        let actual_rows: usize = actual.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(
+            actual_rows, expected_rows,
+            "row count changed at batch_size={batch_size}: got {actual_rows}, want {expected_rows}"
+        );
+        let formatted = pretty_format_batches(&expected)
+            .map_err(KernelError::from)?
+            .to_string();
+        let mut expected_lines: Vec<&str> = formatted.trim().lines().collect();
+        sort_lines!(expected_lines);
+        assert_batches_sorted_eq!(expected_lines, &actual);
+    }
+    Ok(())
+}
+
+#[test]
+fn basic_cdf() -> delta_kernel::Result<()> {
     let batches = read_cdf_for_table("cdf-table", 0, None, None)?;
     let mut expected = vec![
         "+----+--------+------------+------------------+-----------------+",
@@ -138,38 +182,38 @@ fn basic_cdf() -> Result<(), Box<dyn error::Error>> {
 }
 
 #[test]
-fn cdf_non_partitioned() -> Result<(), Box<dyn error::Error>> {
+fn cdf_non_partitioned() -> delta_kernel::Result<()> {
     let batches = read_cdf_for_table("cdf-table-non-partitioned", 0, None, None)?;
     let mut expected = vec![
-             "+----+--------+------------+-------------------+---------------+--------------+----------------+------------------+-----------------+",
-             "| id | name   | birthday   | long_field        | boolean_field | double_field | smallint_field | _change_type     | _commit_version |",
-             "+----+--------+------------+-------------------+---------------+--------------+----------------+------------------+-----------------+",
-             "| 1  | Steve  | 2024-04-14 | 1                 | true          | 3.14         | 1              | insert           | 0               |",
-             "| 2  | Bob    | 2024-04-15 | 1                 | true          | 3.14         | 1              | insert           | 0               |",
-             "| 3  | Dave   | 2024-04-15 | 2                 | true          | 3.14         | 1              | insert           | 0               |",
-             "| 4  | Kate   | 2024-04-15 | 3                 | true          | 3.14         | 1              | insert           | 0               |",
-             "| 5  | Emily  | 2024-04-16 | 4                 | true          | 3.14         | 1              | insert           | 0               |",
-             "| 6  | Carl   | 2024-04-16 | 5                 | true          | 3.14         | 1              | insert           | 0               |",
-             "| 7  | Dennis | 2024-04-16 | 6                 | true          | 3.14         | 1              | insert           | 0               |",
-             "| 8  | Claire | 2024-04-17 | 7                 | true          | 3.14         | 1              | insert           | 0               |",
-             "| 9  | Ada    | 2024-04-17 | 8                 | true          | 3.14         | 1              | insert           | 0               |",
-             "| 10 | Borb   | 2024-04-17 | 99999999999999999 | true          | 3.14         | 1              | insert           | 0               |",
-             "| 3  | Dave   | 2024-04-15 | 2                 | true          | 3.14         | 1              | update_preimage  | 1               |",
-             "| 3  | Dave   | 2024-04-14 | 2                 | true          | 3.14         | 1              | update_postimage | 1               |",
-             "| 4  | Kate   | 2024-04-15 | 3                 | true          | 3.14         | 1              | update_preimage  | 1               |",
-             "| 4  | Kate   | 2024-04-14 | 3                 | true          | 3.14         | 1              | update_postimage | 1               |",
-             "| 2  | Bob    | 2024-04-15 | 1                 | true          | 3.14         | 1              | update_preimage  | 1               |",
-             "| 2  | Bob    | 2024-04-14 | 1                 | true          | 3.14         | 1              | update_postimage | 1               |",
-             "| 7  | Dennis | 2024-04-16 | 6                 | true          | 3.14         | 1              | update_preimage  | 2               |",
-             "| 7  | Dennis | 2024-04-14 | 6                 | true          | 3.14         | 1              | update_postimage | 2               |",
-             "| 5  | Emily  | 2024-04-16 | 4                 | true          | 3.14         | 1              | update_preimage  | 2               |",
-             "| 5  | Emily  | 2024-04-14 | 4                 | true          | 3.14         | 1              | update_postimage | 2               |",
-             "| 6  | Carl   | 2024-04-16 | 5                 | true          | 3.14         | 1              | update_preimage  | 2               |",
-             "| 6  | Carl   | 2024-04-14 | 5                 | true          | 3.14         | 1              | update_postimage | 2               |",
-             "| 7  | Dennis | 2024-04-14 | 6                 | true          | 3.14         | 1              | delete           | 3               |",
-             "| 1  | Alex   | 2024-04-14 | 1                 | true          | 3.14         | 1              | insert           | 4               |",
-             "| 2  | Alan   | 2024-04-15 | 1                 | true          | 3.14         | 1              | insert           | 4               |",
-             "+----+--------+------------+-------------------+---------------+--------------+----------------+------------------+-----------------+"
+        "+----+--------+------------+-------------------+---------------+--------------+----------------+------------------+-----------------+",
+        "| id | name   | birthday   | long_field        | boolean_field | double_field | smallint_field | _change_type     | _commit_version |",
+        "+----+--------+------------+-------------------+---------------+--------------+----------------+------------------+-----------------+",
+        "| 1  | Steve  | 2024-04-14 | 1                 | true          | 3.14         | 1              | insert           | 0               |",
+        "| 2  | Bob    | 2024-04-15 | 1                 | true          | 3.14         | 1              | insert           | 0               |",
+        "| 3  | Dave   | 2024-04-15 | 2                 | true          | 3.14         | 1              | insert           | 0               |",
+        "| 4  | Kate   | 2024-04-15 | 3                 | true          | 3.14         | 1              | insert           | 0               |",
+        "| 5  | Emily  | 2024-04-16 | 4                 | true          | 3.14         | 1              | insert           | 0               |",
+        "| 6  | Carl   | 2024-04-16 | 5                 | true          | 3.14         | 1              | insert           | 0               |",
+        "| 7  | Dennis | 2024-04-16 | 6                 | true          | 3.14         | 1              | insert           | 0               |",
+        "| 8  | Claire | 2024-04-17 | 7                 | true          | 3.14         | 1              | insert           | 0               |",
+        "| 9  | Ada    | 2024-04-17 | 8                 | true          | 3.14         | 1              | insert           | 0               |",
+        "| 10 | Borb   | 2024-04-17 | 99999999999999999 | true          | 3.14         | 1              | insert           | 0               |",
+        "| 3  | Dave   | 2024-04-15 | 2                 | true          | 3.14         | 1              | update_preimage  | 1               |",
+        "| 3  | Dave   | 2024-04-14 | 2                 | true          | 3.14         | 1              | update_postimage | 1               |",
+        "| 4  | Kate   | 2024-04-15 | 3                 | true          | 3.14         | 1              | update_preimage  | 1               |",
+        "| 4  | Kate   | 2024-04-14 | 3                 | true          | 3.14         | 1              | update_postimage | 1               |",
+        "| 2  | Bob    | 2024-04-15 | 1                 | true          | 3.14         | 1              | update_preimage  | 1               |",
+        "| 2  | Bob    | 2024-04-14 | 1                 | true          | 3.14         | 1              | update_postimage | 1               |",
+        "| 7  | Dennis | 2024-04-16 | 6                 | true          | 3.14         | 1              | update_preimage  | 2               |",
+        "| 7  | Dennis | 2024-04-14 | 6                 | true          | 3.14         | 1              | update_postimage | 2               |",
+        "| 5  | Emily  | 2024-04-16 | 4                 | true          | 3.14         | 1              | update_preimage  | 2               |",
+        "| 5  | Emily  | 2024-04-14 | 4                 | true          | 3.14         | 1              | update_postimage | 2               |",
+        "| 6  | Carl   | 2024-04-16 | 5                 | true          | 3.14         | 1              | update_preimage  | 2               |",
+        "| 6  | Carl   | 2024-04-14 | 5                 | true          | 3.14         | 1              | update_postimage | 2               |",
+        "| 7  | Dennis | 2024-04-14 | 6                 | true          | 3.14         | 1              | delete           | 3               |",
+        "| 1  | Alex   | 2024-04-14 | 1                 | true          | 3.14         | 1              | insert           | 4               |",
+        "| 2  | Alan   | 2024-04-15 | 1                 | true          | 3.14         | 1              | insert           | 4               |",
+        "+----+--------+------------+-------------------+---------------+--------------+----------------+------------------+-----------------+",
     ];
     sort_lines!(expected);
     assert_batches_sorted_eq!(expected, &batches);
@@ -177,7 +221,7 @@ fn cdf_non_partitioned() -> Result<(), Box<dyn error::Error>> {
 }
 
 #[test]
-fn cdf_with_cdc_and_dvs() -> Result<(), Box<dyn error::Error>> {
+fn cdf_with_cdc_and_dvs() -> delta_kernel::Result<()> {
     let batches = read_cdf_for_table("cdf-table-with-cdc-and-dvs", 0, None, None)?;
     let mut expected = vec![
         "+----+--------------------+------------------+-----------------+",
@@ -234,7 +278,7 @@ fn cdf_with_cdc_and_dvs() -> Result<(), Box<dyn error::Error>> {
 }
 
 #[test]
-fn simple_cdf_version_ranges() -> DeltaResult<()> {
+fn simple_cdf_version_ranges() -> delta_kernel::Result<()> {
     let batches = read_cdf_for_table("cdf-table-simple", 0, 0, None)?;
     let mut expected = vec![
         "+----+--------------+-----------------+",
@@ -328,7 +372,7 @@ fn simple_cdf_version_ranges() -> DeltaResult<()> {
 }
 
 #[test]
-fn update_operations() -> DeltaResult<()> {
+fn update_operations() -> delta_kernel::Result<()> {
     let batches = read_cdf_for_table("cdf-table-update-ops", 0, 2, None)?;
     // Note: `update_pre` and `update_post` are technically not part of the delta spec, and instead
     // should be `update_preimage` and `update_postimage` respectively. However, the tests in
@@ -365,7 +409,7 @@ fn update_operations() -> DeltaResult<()> {
 }
 
 #[test]
-fn false_data_change_is_ignored() -> DeltaResult<()> {
+fn false_data_change_is_ignored() -> delta_kernel::Result<()> {
     let batches = read_cdf_for_table("cdf-table-data-change", 0, 1, None)?;
     let mut expected = vec![
         "+----+--------------+-----------------+",
@@ -391,20 +435,34 @@ fn false_data_change_is_ignored() -> DeltaResult<()> {
 #[test]
 fn invalid_range_end_before_start() {
     let res = read_cdf_for_table("cdf-table-simple", 1, 0, None);
-    let expected_msg =
-        "Failed to build LogSegment: start_version cannot be greater than end_version";
-    assert!(matches!(res, Err(Error::Generic(msg)) if msg == expected_msg));
+    let Err(delta_kernel::Error::Delta(error)) = res else {
+        panic!("expected invalid CDC range");
+    };
+    assert_eq!(error.name(), "DELTA_INVALID_CDC_RANGE");
+    assert_eq!(error.sql_state(), Some("22003"));
+    assert_eq!(error.parameters()[0].value(), "1");
+    assert_eq!(error.parameters()[1].value(), "0");
+    let source = std::error::Error::source(&error)
+        .unwrap()
+        .downcast_ref::<KernelError>()
+        .unwrap();
+    assert!(
+        matches!(source.without_backtrace(), KernelError::Generic(message)
+        if message == "Failed to build LogSegment: start_version cannot be greater than end_version")
+    );
 }
 
 #[test]
 fn invalid_range_start_after_last_version_of_table() {
     let res = read_cdf_for_table("cdf-table-simple", 3, 4, None);
-    let expected_msg = "Expected the first commit to have version 3, got None";
-    assert!(matches!(res, Err(Error::Generic(msg)) if msg == expected_msg));
+    assert!(matches!(
+        res,
+        Err(delta_kernel::Error::Kernel(KernelError::EmptyLog))
+    ));
 }
 
 #[test]
-fn partition_table() -> DeltaResult<()> {
+fn partition_table() -> delta_kernel::Result<()> {
     let batches = read_cdf_for_table("cdf-table-partitioned", 0, 2, None)?;
     let mut expected = vec![
         "+----+------+------+------------------+-----------------+",
@@ -430,7 +488,7 @@ fn partition_table() -> DeltaResult<()> {
 }
 
 #[test]
-fn backtick_column_names() -> DeltaResult<()> {
+fn backtick_column_names() -> delta_kernel::Result<()> {
     let batches = read_cdf_for_table("cdf-table-backtick-column-names", 0, None, None)?;
     let mut expected = vec![
         "+--------+----------+--------------------------+--------------+-----------------+",
@@ -449,7 +507,7 @@ fn backtick_column_names() -> DeltaResult<()> {
 }
 
 #[test]
-fn unconditional_delete() -> DeltaResult<()> {
+fn unconditional_delete() -> delta_kernel::Result<()> {
     let batches = read_cdf_for_table("cdf-table-delete-unconditional", 0, None, None)?;
     let mut expected = vec![
         "+----+--------------+-----------------+",
@@ -483,7 +541,7 @@ fn unconditional_delete() -> DeltaResult<()> {
 }
 
 #[test]
-fn conditional_delete_all_rows() -> DeltaResult<()> {
+fn conditional_delete_all_rows() -> delta_kernel::Result<()> {
     let batches = read_cdf_for_table("cdf-table-delete-conditional-all-rows", 0, None, None)?;
     let mut expected = vec![
         "+----+--------------+-----------------+",
@@ -517,7 +575,7 @@ fn conditional_delete_all_rows() -> DeltaResult<()> {
 }
 
 #[test]
-fn conditional_delete_two_rows() -> DeltaResult<()> {
+fn conditional_delete_two_rows() -> delta_kernel::Result<()> {
     let batches = read_cdf_for_table("cdf-table-delete-conditional-two-rows", 0, None, None)?;
     let mut expected = vec![
         "+----+--------------+-----------------+",
@@ -543,7 +601,7 @@ fn conditional_delete_two_rows() -> DeltaResult<()> {
 }
 
 #[test]
-fn cdf_with_column_mapping_name_mode() -> Result<(), Box<dyn error::Error>> {
+fn cdf_with_column_mapping_name_mode() -> delta_kernel::Result<()> {
     // NOTE: these tables only have CDF enabled in version 1+, so we start reading from 1. This is
     // due to pyspark limitation while writing: we were unable to create a table with column
     // mapping + CDF enabled in commit 0, so we created with column mapping and enabled CDF in
@@ -580,8 +638,69 @@ fn cdf_with_column_mapping_name_mode() -> Result<(), Box<dyn error::Error>> {
     Ok(())
 }
 
+/// CDF over a commit whose Add carries an extended-year ISO 8601 timestamp in `stats`.
+/// The bad `EventTime` cell becomes a per-cell NULL while sibling `UserId` stats survive;
+/// the `UserId > 1000` predicate then prunes the file inside the `DataSkippingFilter` in
+/// `table_changes` log-replay, so `execute()` never tries to read the phantom parquet
+/// file and returns zero rows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cdf_per_cell_null_on_malformed_stats() -> delta_kernel::Result<()> {
+    let schema = schema_ref! {
+        nullable "EventTime": TIMESTAMP,
+        nullable "UserId": LONG,
+    };
+
+    let tmp_dir = tempfile::tempdir().map_err(KernelError::from)?;
+    let tmp_url = Url::from_directory_path(tmp_dir.path()).unwrap();
+    let (store, _engine, table_url) = engine_store_setup("cdf_per_cell_null", Some(&tmp_url));
+
+    create_table(
+        store.clone(),
+        table_url.clone(),
+        schema.clone(),
+        &[],
+        true,
+        vec![],
+        vec!["changeDataFeed"],
+    )
+    .await?;
+
+    let stats = r#"{"numRecords":20,"minValues":{"EventTime":"+48690-07-02T22:50:38.211Z","UserId":5},"maxValues":{"EventTime":"+48690-07-02T22:50:38.211Z","UserId":200},"nullCount":{"EventTime":0,"UserId":0},"tightBounds":true}"#;
+    let stats_escaped = serde_json::Value::String(stats.to_string()).to_string();
+    let commit_info =
+        r#"{"commitInfo":{"timestamp":1700000000000,"operation":"WRITE","version":1}}"#;
+    let add = format!(
+        r#"{{"add":{{"path":"phantom_file.parquet","size":1024,"modificationTime":1700000000000,"dataChange":true,"partitionValues":{{}},"stats":{stats_escaped}}}}}"#
+    );
+    let commit_body = format!("{commit_info}\n{add}");
+    add_commit(table_url.as_str(), store.as_ref(), 1, commit_body).await?;
+
+    let engine = create_default_engine(&table_url)?;
+    let table_changes = TableChanges::try_new(table_url.clone(), engine.as_ref(), 1, Some(1))?;
+
+    let predicate: PredicateRef = Arc::new(Pred::from_expr(expr!(col("UserId") > 1000i64)));
+    let scan = table_changes
+        .into_scan_builder()
+        .with_predicate(predicate)
+        .build()?;
+
+    // execute() must succeed and yield zero rows. The phantom file would crash an actual
+    // parquet read; the test passing means the per-cell NULL kept UserId stats valid and
+    // the predicate pruned the file before reading.
+    let batches: Vec<RecordBatch> = scan
+        .execute(engine)?
+        .map(|data| -> delta_kernel::Result<_> { Ok(data?.try_into_record_batch()?) })
+        .try_collect()?;
+    let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
+    assert_eq!(
+        total_rows, 0,
+        "predicate should have pruned the phantom file"
+    );
+    Ok(())
+}
+
 #[test]
-fn cdf_with_column_mapping_id_mode() -> Result<(), Box<dyn error::Error>> {
+fn cdf_with_column_mapping_id_mode() -> delta_kernel::Result<()> {
     // NOTE: these tables only have CDF enabled in version 1+, so we start reading from 1. This is
     // due to pyspark limitation while writing: we were unable to create a table with column
     // mapping + CDF enabled in commit 0, so we created with column mapping and enabled CDF in

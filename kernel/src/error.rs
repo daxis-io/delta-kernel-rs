@@ -5,25 +5,247 @@ use std::convert::Infallible;
 use std::num::ParseIntError;
 use std::str::Utf8Error;
 
+use delta_kernel_derive::internal_api;
+
+use crate::Version;
 #[cfg(feature = "default-engine-base")]
 use crate::arrow::error::ArrowError;
 #[cfg(feature = "default-engine-base")]
 use crate::object_store;
 use crate::schema::{DataType, StructType};
 use crate::table_properties::ParseIntervalError;
-use crate::Version;
 
-/// A [`std::result::Result`] that has the kernel [`Error`] as the error variant
-pub type DeltaResult<T, E = Error> = std::result::Result<T, E>;
+mod delta_error;
+mod delta_error_condition;
+
+pub use delta_error::{DeltaError, DeltaErrorParameter};
+pub use delta_error_condition::DeltaErrorCondition;
+
+/// An error returned by a Delta Kernel operation.
+#[derive(Debug, thiserror::Error)]
+// TODO(#2630): Remove non_exhaustive once the Engine variant is introduced.
+#[non_exhaustive]
+pub enum Error {
+    /// A stable, user-facing Delta failure.
+    #[error(transparent)]
+    Delta(#[from] DeltaError),
+
+    /// A failure represented by a kernel implementation error.
+    #[error(transparent)]
+    Kernel(#[from] KernelError),
+}
+
+/// Details of a failed conversion from a scalar into a Rust value.
+///
+/// Conversion code adds path elements as an error unwinds, producing a path from the outermost
+/// value to the value that failed without carrying mutable path state through successful parsing.
+#[derive(Debug)]
+pub struct ScalarConversionError {
+    expected: String,
+    actual: String,
+    // Stored innermost-first because parent context is appended as conversion errors unwind.
+    path: Vec<String>,
+}
+
+impl ScalarConversionError {
+    pub(crate) fn new(expected: impl Into<String>, actual: impl Into<String>) -> Self {
+        Self {
+            expected: expected.into(),
+            actual: actual.into(),
+            path: Vec::new(),
+        }
+    }
+
+    fn add_path_context(mut self, element: impl Into<String>) -> Self {
+        self.path.push(element.into());
+        self
+    }
+
+    fn path_string(&self) -> String {
+        let mut path = String::new();
+        for element in self.path.iter().rev() {
+            if !path.is_empty() && !element.starts_with('[') {
+                path.push('.');
+            }
+            path.push_str(element);
+        }
+        path
+    }
+}
+
+impl std::fmt::Display for ScalarConversionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut target = self.path_string();
+        if target.is_empty() {
+            target.push_str("scalar");
+        }
+        write!(
+            f,
+            "Cannot convert {target}: expected {}, found {}",
+            self.expected, self.actual
+        )
+    }
+}
+
+impl std::error::Error for ScalarConversionError {}
+
+/// Adds an outer path element to a scalar conversion error as nested conversion unwinds.
+///
+/// Other error variants are returned unchanged: a field's `TryFrom<Scalar>` implementation may
+/// report a failure unrelated to scalar shape, and this helper must not reclassify it.
+#[internal_api]
+pub(crate) fn add_scalar_path_context(
+    error: KernelError,
+    element: impl Into<String>,
+) -> KernelError {
+    match error {
+        KernelError::ScalarConversion(error) => {
+            KernelError::ScalarConversion(error.add_path_context(element))
+        }
+        other => other,
+    }
+}
+
+/// An owned, thread-safe error used as a diagnostic source.
+pub type BoxedError = Box<dyn std::error::Error + Send + Sync + 'static>;
+
+/// A result whose error is the top-level [`Error`].
+///
+/// APIs that can fail with a [`DeltaError`] return this type. Other kernel APIs return
+/// [`KernelResult`]; `?` converts their errors into [`Error::Kernel`].
+pub type Result<T> = std::result::Result<T, Error>;
+
+/// A `Send` iterator of [`Result<T>`] items.
+///
+/// Use `impl ResultIterator<T>` for unboxed streams. At `dyn` and stored-iterator
+/// boundaries, erase with `Box<dyn ResultIterator<T>>` (`'static`) or
+/// `Box<dyn ResultIterator<T> + '_>` (borrowed).
+///
+/// ```
+/// use delta_kernel::{Result, ResultIterator};
+///
+/// fn values() -> impl ResultIterator<i32> {
+///     [Ok(1), Ok(2)].into_iter()
+/// }
+///
+/// assert_eq!(values().collect::<Result<Vec<_>>>()?, vec![1, 2]);
+/// # Ok::<(), delta_kernel::Error>(())
+/// ```
+pub trait ResultIterator<T>: Iterator<Item = Result<T>> + Send {}
+
+impl<T, I> ResultIterator<T> for I where I: Iterator<Item = Result<T>> + Send {}
+
+/// A result whose error defaults to [`KernelError`].
+pub type KernelResult<T, E = KernelError> = std::result::Result<T, E>;
+
+/// A `Send` iterator of [`KernelResult<T>`] items.
+///
+/// Use `impl KernelResultIterator<T>` for unboxed streams. At `dyn` and stored-iterator
+/// boundaries, erase with `Box<dyn KernelResultIterator<T>>` (`'static`) or
+/// `Box<dyn KernelResultIterator<T> + '_>` (borrowed).
+pub trait KernelResultIterator<T>: Iterator<Item = KernelResult<T>> + Send {}
+
+impl<T, I> KernelResultIterator<T> for I where I: Iterator<Item = KernelResult<T>> + Send {}
+
+/// An error validating connector-provided state for snapshot construction.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum SnapshotHintError {
+    /// A hint was combined with a log tail.
+    #[error("Invalid snapshot hint: A snapshot hint cannot be combined with a log tail")]
+    LogTail,
+    /// A hint was combined with incremental CRC replay.
+    #[error(
+        "Invalid snapshot hint: A snapshot hint cannot be combined with incremental CRC replay"
+    )]
+    IncrementalReplay,
+    /// The builder requested a version different from the hint's version.
+    #[error(
+        "Invalid snapshot hint: Requested version {requested} does not match snapshot hint version {hint}"
+    )]
+    VersionMismatch {
+        /// The version requested from the snapshot builder.
+        requested: Version,
+        /// The version described by the snapshot hint.
+        hint: Version,
+    },
+    /// The maximum catalog version differs from the hint when no time-travel version was
+    /// requested.
+    #[error(
+        "Invalid snapshot hint: Max catalog version {max_catalog_version} does not match snapshot \
+         hint version {hint}"
+    )]
+    MaxCatalogVersionMismatch {
+        /// The maximum version ratified by the catalog.
+        max_catalog_version: Version,
+        /// The version described by the snapshot hint.
+        hint: Version,
+    },
+    /// Retained for compatibility. Snapshot construction accepts log compaction files and does
+    /// not return this variant.
+    #[deprecated(note = "snapshot hints support log compaction; this error is not returned")]
+    #[error("Invalid snapshot hint: deprecated log compaction error")]
+    LogCompaction,
+    /// A supplied log file is not beneath the table's `_delta_log` root.
+    #[error("Invalid snapshot hint: log path '{path}' is not beneath log root '{log_root}'")]
+    LogPathOutsideRoot {
+        /// The supplied log file path.
+        path: String,
+        /// The expected table log root.
+        log_root: String,
+    },
+    /// The supplied log files cannot form a valid log segment.
+    #[error("Invalid snapshot hint: supplied log files do not form a valid log segment")]
+    LogSegment {
+        /// The log-segment construction error.
+        #[source]
+        source: Box<KernelError>,
+    },
+    /// The hint includes a published version after its snapshot version.
+    #[error("Invalid snapshot hint: max_published_version exceeds snapshot hint version {hint}")]
+    MaxPublishedVersion {
+        /// The version described by the snapshot hint.
+        hint: Version,
+    },
+    /// The hint has neither a complete checkpoint nor replay coverage starting at version zero.
+    #[error("Invalid snapshot hint: snapshot history does not start at version 0")]
+    MissingHistoryAnchor,
+    /// The supplied CRC describes a different table version.
+    #[error("Invalid snapshot hint: CRC version {crc} does not match snapshot hint version {hint}")]
+    CrcVersion {
+        /// The version described by the CRC.
+        crc: Version,
+        /// The version described by the snapshot hint.
+        hint: Version,
+    },
+    /// The supplied CRC protocol differs from the hint protocol.
+    #[error("Invalid snapshot hint: CRC protocol does not match snapshot hint protocol")]
+    CrcProtocol,
+    /// The supplied CRC metadata differs from the hint metadata.
+    #[error("Invalid snapshot hint: CRC metadata does not match snapshot hint metadata")]
+    CrcMetadata,
+    /// A connector reported invalid snapshot-hint state, optionally with an underlying error.
+    #[error("Invalid snapshot hint: {message}")]
+    Connector {
+        /// A description of the invalid connector state.
+        message: String,
+        /// The underlying validation error, if available.
+        #[source]
+        source: Option<Box<KernelError>>,
+    },
+}
+
+impl From<SnapshotHintError> for KernelError {
+    fn from(error: SnapshotHintError) -> Self {
+        Box::new(error).into()
+    }
+}
 
 /// All the types of errors that the kernel can run into
 #[non_exhaustive]
 #[derive(thiserror::Error, Debug)]
-pub enum Error {
-    /// This is an error that includes a backtrace. To have a particular type of error include such
-    /// backtrace (when RUST_BACKTRACE=1), annotate the error with `#[error(transparent)]` and then
-    /// add the error type and enum variant to the `from_with_backtrace!` macro invocation
-    /// below. See IOError for an example.
+pub enum KernelError {
+    /// An error paired with a backtrace captured by [`KernelError::with_backtrace`].
     #[error("{source}\n{backtrace}")]
     Backtraced {
         source: Box<Self>,
@@ -46,15 +268,36 @@ pub enum Error {
     #[error("Error extracting type {0}: {1}")]
     Extract(&'static str, &'static str),
 
+    /// A scalar could not be converted into the requested Rust value.
+    #[error(transparent)]
+    ScalarConversion(#[from] ScalarConversionError),
+
     /// A generic error with a message
     #[error("Generic delta kernel error: {0}")]
     Generic(String),
+
+    /// Commit range configuration or construction failed.
+    #[error("Commit range error: {0}")]
+    CommitRange(String),
 
     /// A generic error wrapping another error
     #[error("Generic error: {source}")]
     GenericError {
         /// Source error
-        source: Box<dyn std::error::Error + Send + Sync + 'static>,
+        source: BoxedError,
+    },
+
+    /// An error involving the maximum catalog-ratified version when building a snapshot.
+    #[error("Max catalog version error: {0}")]
+    MaxCatalogVersion(String),
+
+    /// The supplied log tail contains adjacent versions that are not contiguous.
+    #[error("Log tail versions {first_version} and {second_version} are not contiguous")]
+    LogTailVersionsNotContiguous {
+        /// Earlier version in the invalid adjacent pair.
+        first_version: Version,
+        /// Later version in the invalid adjacent pair.
+        second_version: Version,
     },
 
     /// Some kind of [`std::io::Error`]
@@ -107,9 +350,50 @@ pub enum Error {
     #[error("Expected is missing: {0}")]
     MissingData(String),
 
-    /// A version for the delta table could not be found in the log
+    /// No table versions were found for the requested log operation.
     #[error("No table version found.")]
-    MissingVersion,
+    EmptyLog,
+
+    /// One or more table versions required by a log operation are unavailable.
+    ///
+    /// The payload is the lowest version that the operation requires but cannot obtain.
+    #[error("Table version {0} is missing or unavailable for this log operation.")]
+    MissingVersion(Version),
+
+    /// Original commit metadata is not retained for every version in the required inclusive range.
+    ///
+    /// This does not establish that the files are absent from storage. A connector can discover
+    /// original commits and retry at the same snapshot version, preserving catalog visibility
+    /// bounds.
+    #[error("original commit metadata is unavailable for versions {start_version}..={end_version}")]
+    OriginalCommitsUnavailable {
+        /// First version required by the operation, not necessarily the first missing original
+        /// commit.
+        start_version: Version,
+        /// Last version required by the operation.
+        end_version: Version,
+    },
+
+    /// The requested start version is unavailable from the queried log segment, though later
+    /// versions remain.
+    #[error(
+        "Start version {requested} is not available; earliest available version is {earliest}."
+    )]
+    StartVersionNotFound {
+        /// The start version the caller requested.
+        requested: Version,
+        /// The earliest version servable from the queried log segment (always > `requested`).
+        /// This is the lowest version this producer can serve, not a promise about the lowest
+        /// version readable on disk: a checkpoint may have trimmed the segment past commits a
+        /// path-based read could still serve.
+        earliest: Version,
+    },
+
+    /// A table version required by an operation has not been published to the Delta log.
+    ///
+    /// The payload is the first unpublished version.
+    #[error("Table version {0} has not been published to the Delta log.")]
+    UnpublishedVersion(Version),
 
     /// An error occurred while working with deletion vectors
     #[error("Deletion Vector error: {0}")]
@@ -174,6 +458,28 @@ pub enum Error {
     #[error("Invalid decimal: {0}")]
     InvalidDecimal(String),
 
+    /// Interval value cannot be represented by its declared qualifier
+    #[error("Invalid interval: {0}")]
+    InvalidInterval(String),
+
+    /// The `uri` of a `file` value has a form that kernel doesn't resolve; see
+    /// [`resolve_file_uri`](crate::resolve_file_uri).
+    #[error("Unsupported file uri: {0}")]
+    UnsupportedFileUri(String),
+
+    /// Kernel cannot create a location for a new file that a `file` value references, because the
+    /// table's write location or the requested extension is unsupported; see
+    /// [`BoundWriteContext::new_referenced_file_path`].
+    ///
+    /// [`BoundWriteContext::new_referenced_file_path`]:
+    ///     crate::transaction::BoundWriteContext::new_referenced_file_path
+    #[error("Cannot create a referenced file path: {0}")]
+    UnsupportedReferencedFilePath(String),
+
+    /// Invalid CRS or other parameter for a Geometry / Geography type
+    #[error("Invalid geo parameters: {0}")]
+    InvalidGeoParams(String),
+
     /// Inconsistent data passed to struct scalar
     #[error("Invalid struct data: {0}")]
     InvalidStructData(String),
@@ -186,9 +492,27 @@ pub enum Error {
     #[error("Invalid log path: {0}")]
     InvalidLogPath(String),
 
+    /// The assembled log segment is inconsistent with its declared file kinds, ordering, or
+    /// version bounds. Malformed checkpoint file sets use [`KernelError::InvalidCheckpoint`].
+    #[error("Invalid log segment: {0}")]
+    InvalidLogSegment(String),
+
+    /// Snapshot-hint validation failed. Log-segment errors caused by supplied hint state,
+    /// including invalid paths and checkpoints, are wrapped in `SnapshotHintError::LogSegment`.
+    /// Failures outside hint validation retain their existing categories.
+    #[error(transparent)]
+    SnapshotHint(#[from] Box<SnapshotHintError>),
+
     /// The file already exists at the path, prohibiting a non-overwrite write
     #[error("File already exists: {0}")]
     FileAlreadyExists(String),
+
+    /// A Delta table was found during create-table validation.
+    ///
+    /// The payload is the caller-supplied table path, not the normalized table URL. Concurrent
+    /// create attempts that pass validation surface as a commit conflict instead of this error.
+    #[error("Table already exists at path: {0}")]
+    TableAlreadyExistsAtPath(String),
 
     /// Some functionality is currently unsupported
     #[error("Unsupported: {0}")]
@@ -205,6 +529,14 @@ pub enum Error {
     #[error("Change data feed is unsupported for the table at version {0}")]
     ChangeDataFeedUnsupported(Version),
 
+    /// Row tracking (`delta.enableRowTracking`) must be enabled for the entire version range of a
+    /// row-tracking change feed, but it is not enabled at the given version.
+    #[error(
+        "Row tracking (delta.enableRowTracking) must be enabled for the entire row-tracking change \
+         feed range, but it is not enabled at version {0}"
+    )]
+    RowTrackingChangeFeedUnsupported(Version),
+
     #[error("Change data feed encountered incompatible schema. Expected {0}, got {1}")]
     ChangeDataFeedIncompatibleSchema(String, String),
 
@@ -212,13 +544,7 @@ pub enum Error {
     #[error("Invalid Checkpoint: {0}")]
     InvalidCheckpoint(String),
 
-    /// Error while transforming a schema + leaves into an Expression of literals
-    #[error(transparent)]
-    LiteralExpressionTransformError(
-        #[from] crate::expressions::literal_expression_transform::Error,
-    ),
-
-    /// Schema mismatch has occurred or invalid schema used somewhere
+    /// Schema mismatch has occurred or invalid/not-kernel-supported schema used somewhere
     #[error("Schema error: {0}")]
     Schema(String),
 
@@ -229,15 +555,38 @@ pub enum Error {
     /// Error during log history operations (timestamp queries, version lookups)
     #[error(transparent)]
     LogHistory(#[from] Box<crate::history_manager::error::LogHistoryError>),
+
+    #[cfg(feature = "declarative-plans")]
+    #[error(
+        "Declarative plan execution yielded the incorrect type: expected PlanResult::{expected}, got PlanResult::{actual}"
+    )]
+    PlanResultTypeMismatch {
+        expected: &'static str,
+        actual: &'static str,
+    },
+
+    /// The operation was cancelled via a [`CancellationToken`](crate::CancellationToken).
+    ///
+    /// Surfaced by cancellation-aware operations when a cancellation is detected. See the
+    /// [Engine operation cancellation contract](crate::cancellation#engine-operation-contract).
+    #[error("Operation cancelled")]
+    Cancelled,
 }
 
-// Convenience constructors for Error types that take a String argument
-impl Error {
+// Convenience constructors for KernelError types that take a String argument
+impl KernelError {
+    pub(crate) fn scalar_conversion(
+        expected: impl Into<String>,
+        actual: impl Into<String>,
+    ) -> Self {
+        ScalarConversionError::new(expected, actual).into()
+    }
+
     pub(crate) fn checkpoint_write(msg: impl ToString) -> Self {
         Self::CheckpointWrite(msg.to_string())
     }
 
-    pub fn generic_err(source: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> Self {
+    pub fn generic_err(source: impl Into<BoxedError>) -> Self {
         Self::GenericError {
             source: source.into(),
         }
@@ -278,6 +627,25 @@ impl Error {
     pub fn invalid_decimal(msg: impl ToString) -> Self {
         Self::InvalidDecimal(msg.to_string())
     }
+    /// Creates an InvalidInterval error. The message explains why the interval value cannot be
+    /// represented by its qualifier.
+    pub fn invalid_interval(msg: impl ToString) -> Self {
+        Self::InvalidInterval(msg.to_string())
+    }
+    /// Creates an UnsupportedFileUri error. The message names the `uri` and why it is not
+    /// supported.
+    pub fn unsupported_file_uri(msg: impl ToString) -> Self {
+        Self::UnsupportedFileUri(msg.to_string())
+    }
+    /// Creates an UnsupportedReferencedFilePath error. The message says whether the write location
+    /// or the extension is invalid or unsupported, and why.
+    pub fn unsupported_referenced_file_path(msg: impl ToString) -> Self {
+        Self::UnsupportedReferencedFilePath(msg.to_string())
+    }
+    #[cfg(feature = "geo-type-in-dev")]
+    pub fn invalid_geo_params(msg: impl ToString) -> Self {
+        Self::InvalidGeoParams(msg.to_string())
+    }
     pub fn invalid_struct_data(msg: impl ToString) -> Self {
         Self::InvalidStructData(msg.to_string())
     }
@@ -286,6 +654,10 @@ impl Error {
     }
     pub(crate) fn invalid_log_path(msg: impl ToString) -> Self {
         Self::InvalidLogPath(msg.to_string())
+    }
+
+    pub(crate) fn invalid_log_segment(msg: impl ToString) -> Self {
+        Self::InvalidLogSegment(msg.to_string())
     }
 
     pub fn internal_error(msg: impl ToString) -> Self {
@@ -306,11 +678,29 @@ impl Error {
     pub fn change_data_feed_unsupported(version: impl Into<Version>) -> Self {
         Self::ChangeDataFeedUnsupported(version.into())
     }
+    /// Creates a [`KernelError::RowTrackingChangeFeedUnsupported`] for the given version, used
+    /// when row tracking is not enabled at some point in a row-tracking change feed's version
+    /// range.
+    pub(crate) fn row_tracking_change_feed_unsupported(version: impl Into<Version>) -> Self {
+        Self::RowTrackingChangeFeedUnsupported(version.into())
+    }
     pub(crate) fn change_data_feed_incompatible_schema(
         expected: &StructType,
         actual: &StructType,
     ) -> Self {
-        Self::ChangeDataFeedIncompatibleSchema(format!("{expected:?}"), format!("{actual:?}"))
+        Self::ChangeDataFeedIncompatibleSchema(expected.to_string(), actual.to_string())
+    }
+
+    /// Creates an incompatible-schema error that identifies the version of `actual`.
+    pub(crate) fn change_data_feed_incompatible_schema_at_version(
+        expected: &StructType,
+        actual: &StructType,
+        version: Version,
+    ) -> Self {
+        Self::ChangeDataFeedIncompatibleSchema(
+            expected.to_string(),
+            format!("schema at version {version}: {actual}"),
+        )
     }
 
     pub fn invalid_checkpoint(msg: impl ToString) -> Self {
@@ -325,7 +715,24 @@ impl Error {
         Self::StatsValidation(msg.to_string())
     }
 
-    // Capture a backtrace when the error is constructed.
+    #[cfg(feature = "declarative-plans")]
+    pub fn plan_result_type_mismatch(expected: &'static str, actual: &'static str) -> Self {
+        Self::PlanResultTypeMismatch { expected, actual }
+    }
+
+    /// Returns the first error that is not wrapped by [`KernelError::Backtraced`].
+    ///
+    /// If this error has no backtrace wrapper, this returns `self`.
+    pub fn without_backtrace(&self) -> &Self {
+        match self {
+            Self::Backtraced { source, .. } => source.without_backtrace(),
+            error => error,
+        }
+    }
+
+    /// Captures a backtrace when enabled by Rust's backtrace environment settings.
+    ///
+    /// See [`Backtrace::capture`] for configuration and platform support.
     #[must_use]
     pub fn with_backtrace(self) -> Self {
         let backtrace = Backtrace::capture();
@@ -342,7 +749,7 @@ impl Error {
 macro_rules! from_with_backtrace(
     ( $(($error_type: ty, $error_variant: ident)), * ) => {
         $(
-            impl From<$error_type> for Error {
+            impl From<$error_type> for KernelError {
                 fn from(value: $error_type) -> Self {
                     Self::$error_variant(value).with_backtrace()
                 }
@@ -357,14 +764,14 @@ from_with_backtrace!(
 );
 
 #[cfg(feature = "default-engine-base")]
-impl From<ArrowError> for Error {
+impl From<ArrowError> for KernelError {
     fn from(value: ArrowError) -> Self {
         Self::Arrow(value).with_backtrace()
     }
 }
 
 #[cfg(feature = "default-engine-base")]
-impl From<object_store::Error> for Error {
+impl From<object_store::Error> for KernelError {
     fn from(value: object_store::Error) -> Self {
         match value {
             object_store::Error::NotFound { path, .. } => Self::file_not_found(path),
@@ -373,12 +780,25 @@ impl From<object_store::Error> for Error {
     }
 }
 
-/// This impl is needed so the `?` operator can auto-convert `Result<T, Infallible>` to
-/// `DeltaResult<T>`. For example, `TryFrom` impls for infallible conversions use `Infallible` as
+/// This impl is needed so the `?` operator can auto-convert `KernelResult<T, Infallible>` to
+/// `KernelResult<T>`. For example, `TryFrom` impls for infallible conversions use `Infallible` as
 /// their error type, and this allows those results to be propagated with `?` in functions
-/// returning `DeltaResult`. The match is unreachable since `Infallible` has no variants.
-impl From<Infallible> for Error {
+/// returning `KernelResult`. The match is unreachable since `Infallible` has no variants.
+impl From<Infallible> for KernelError {
     fn from(value: Infallible) -> Self {
         match value {}
+    }
+}
+
+/// Classifies a partition parse failure after obsolete file actions have been removed.
+pub(crate) fn partition_value_error(error: KernelError) -> Error {
+    if let KernelError::ParseError(value, data_type) = error.without_backtrace() {
+        Error::Delta(DeltaError::failed_cast_partition_value(
+            &value.clone(),
+            &data_type.clone(),
+            Some(Box::new(error)),
+        ))
+    } else {
+        Error::Kernel(error)
     }
 }

@@ -30,6 +30,10 @@ where
             try_parse(&mut props, k.as_ref(), v.as_ref()).is_none()
         });
         props.unknown_properties = unparsed.map(|(k, v)| (k.into(), v.into())).collect();
+        // The configuration has no defined order, so sort to make equal configurations parse equal.
+        props
+            .check_constraints
+            .sort_by(|a, b| (&a.name, &a.raw_sql).cmp(&(&b.name, &b.raw_sql)));
         props
     }
 }
@@ -72,6 +76,7 @@ fn try_parse(props: &mut TableProperties, k: &str, v: &str) -> Option<()> {
         ENABLE_ICEBERG_COMPAT_V1 => props.enable_iceberg_compat_v1 = Some(parse_bool(v)?),
         ENABLE_ICEBERG_COMPAT_V2 => props.enable_iceberg_compat_v2 = Some(parse_bool(v)?),
         ENABLE_ICEBERG_COMPAT_V3 => props.enable_iceberg_compat_v3 = Some(parse_bool(v)?),
+        ENABLE_ICEBERG_NATIVE_V4 => props.enable_iceberg_native_v4 = Some(parse_bool(v)?),
         ISOLATION_LEVEL => props.isolation_level = IsolationLevel::try_from(v).ok(),
         LOG_RETENTION_DURATION => props.log_retention_duration = Some(parse_interval(v)?),
         ENABLE_EXPIRED_LOG_CLEANUP => props.enable_expired_log_cleanup = Some(parse_bool(v)?),
@@ -92,6 +97,12 @@ fn try_parse(props: &mut TableProperties, k: &str, v: &str) -> Option<()> {
         }
         ROW_TRACKING_SUSPENDED => props.row_tracking_suspended = Some(parse_bool(v)?),
         PARQUET_FORMAT_VERSION => props.parquet_format_version = Some(v.to_string()),
+        FILE_TYPE_WRITE_LOCATION => props.file_type_write_location = Some(v.to_string()),
+        PARQUET_COMPRESSION_CODEC => {
+            // Preserve unrecognized codecs in `unknown_properties` so connectors can fall back
+            // themselves.
+            props.parquet_compression_codec = Some(ParquetCompressionCodec::try_from(v).ok()?)
+        }
         ENABLE_IN_COMMIT_TIMESTAMPS => props.enable_in_commit_timestamps = Some(parse_bool(v)?),
         IN_COMMIT_TIMESTAMP_ENABLEMENT_VERSION => {
             props.in_commit_timestamp_enablement_version = Some(parse_non_negative(v)?)
@@ -99,7 +110,13 @@ fn try_parse(props: &mut TableProperties, k: &str, v: &str) -> Option<()> {
         IN_COMMIT_TIMESTAMP_ENABLEMENT_TIMESTAMP => {
             props.in_commit_timestamp_enablement_timestamp = Some(parse_non_negative(v)?)
         }
-        _ => return None,
+        _ => {
+            let name = strip_check_constraint_prefix(k)?;
+            props.check_constraints.push(CheckConstraint {
+                name: name.to_string(),
+                raw_sql: v.to_string(),
+            });
+        }
     }
     Some(())
 }
@@ -140,10 +157,20 @@ pub(crate) fn parse_column_names(s: &str) -> Option<Vec<ColumnName>> {
         .ok()
 }
 
-/// Deserialize an interval string of the form "interval 5 days" into an `Option<Duration>`.
-/// Returns `Some` if successfully parses, and `None` otherwise.
+/// Parses snapshot interval properties, ignoring tokens after the first number/unit pair.
+/// Use [`parse_interval_strict`] for validation, including comparisons with stored values.
 pub(crate) fn parse_interval(s: &str) -> Option<Duration> {
-    parse_interval_impl(s).ok()
+    parse_interval_prefix(s)
+        .ok()
+        .map(|(duration, _rest)| duration)
+}
+
+/// Like [`parse_interval`], but rejects trailing tokens such as the `1 hour` in
+/// `interval 7 days 1 hour`. Spark sums compound intervals, so ignoring the tail would store a
+/// value that Spark and kernel interpret differently.
+pub(crate) fn parse_interval_strict(s: &str) -> Option<Duration> {
+    let (duration, mut rest) = parse_interval_prefix(s).ok()?;
+    rest.next().is_none().then_some(duration)
 }
 
 #[derive(thiserror::Error, Debug)]
@@ -176,7 +203,9 @@ pub enum ParseIntervalError {
 /// https://github.com/delta-io/delta-rs/blob/d4f18b3ae9d616e771b5d0e0fa498d0086fd91eb/crates/core/src/table/config.rs#L474
 ///
 /// See issue delta-kernel-rs/#507 for details: https://github.com/delta-io/delta-kernel-rs/issues/507
-fn parse_interval_impl(value: &str) -> Result<Duration, ParseIntervalError> {
+fn parse_interval_prefix(
+    value: &str,
+) -> Result<(Duration, std::str::SplitWhitespace<'_>), ParseIntervalError> {
     let mut it = value.split_whitespace();
     if it.next() != Some("interval") {
         return Err(ParseIntervalError::NotAnInterval(value.to_string()));
@@ -197,18 +226,18 @@ fn parse_interval_impl(value: &str) -> Result<Duration, ParseIntervalError> {
     // convert to u64 since Duration expects it
     let number = number as u64; // non-negative i64 => always safe
 
-    let duration = match it
+    let unit = it
         .next()
-        .ok_or_else(|| ParseIntervalError::NotAnInterval(value.to_string()))?
-    {
-        "nanosecond" | "nanoseconds" => Duration::from_nanos(number),
-        "microsecond" | "microseconds" => Duration::from_micros(number),
-        "millisecond" | "milliseconds" => Duration::from_millis(number),
-        "second" | "seconds" => Duration::from_secs(number),
-        "minute" | "minutes" => Duration::from_secs(number * SECONDS_PER_MINUTE),
-        "hour" | "hours" => Duration::from_secs(number * SECONDS_PER_HOUR),
-        "day" | "days" => Duration::from_secs(number * SECONDS_PER_DAY),
-        "week" | "weeks" => Duration::from_secs(number * SECONDS_PER_WEEK),
+        .ok_or_else(|| ParseIntervalError::NotAnInterval(value.to_string()))?;
+    let seconds_per_unit = match unit {
+        "nanosecond" | "nanoseconds" => return Ok((Duration::from_nanos(number), it)),
+        "microsecond" | "microseconds" => return Ok((Duration::from_micros(number), it)),
+        "millisecond" | "milliseconds" => return Ok((Duration::from_millis(number), it)),
+        "second" | "seconds" => 1,
+        "minute" | "minutes" => SECONDS_PER_MINUTE,
+        "hour" | "hours" => SECONDS_PER_HOUR,
+        "day" | "days" => SECONDS_PER_DAY,
+        "week" | "weeks" => SECONDS_PER_WEEK,
         unit @ ("month" | "months") => {
             return Err(ParseIntervalError::UnsupportedInterval(unit.to_string()));
         }
@@ -216,12 +245,18 @@ fn parse_interval_impl(value: &str) -> Result<Duration, ParseIntervalError> {
             return Err(ParseIntervalError::UnknownUnit(unit.to_string()));
         }
     };
+    let seconds = number
+        .checked_mul(seconds_per_unit)
+        .ok_or_else(|| ParseIntervalError::UnsupportedInterval(value.to_string()))?;
 
-    Ok(duration)
+    Ok((Duration::from_secs(seconds), it))
 }
 
 #[cfg(test)]
 mod tests {
+    use ParquetCompressionCodec::*;
+    use rstest::rstest;
+
     use super::*;
 
     #[test]
@@ -242,6 +277,31 @@ mod tests {
         assert_eq!(parse_non_negative::<i64>("12").unwrap(), 12);
         assert_eq!(parse_non_negative::<i64>("0").unwrap(), 0);
         assert_eq!(parse_non_negative::<i64>("-12"), None);
+    }
+
+    #[rstest]
+    #[case::compound("interval 7 days 1 hour")]
+    #[case::trailing_garbage("interval 7 days foo")]
+    #[case::overflow("interval 9223372036854775807 days")]
+    fn parse_interval_strict_rejects(#[case] value: &str) {
+        assert_eq!(parse_interval_strict(value), None);
+    }
+
+    #[test]
+    fn parse_interval_strict_accepts_single_component() {
+        assert_eq!(
+            parse_interval_strict("interval 7 days"),
+            Some(Duration::from_secs(7 * 86400))
+        );
+    }
+
+    #[test]
+    fn parse_interval_ignores_trailing_tokens_and_rejects_overflow() {
+        assert_eq!(
+            parse_interval("interval 7 days 1 hour"),
+            Some(Duration::from_secs(7 * 86400))
+        );
+        assert_eq!(parse_interval("interval 9223372036854775807 days"), None);
     }
 
     #[test]
@@ -330,22 +390,25 @@ mod tests {
     #[test]
     fn test_invalid_parse_interval() {
         assert_eq!(
-            parse_interval_impl("whatever").err().unwrap().to_string(),
+            parse_interval_prefix("whatever").err().unwrap().to_string(),
             "'whatever' is not an interval".to_string()
         );
 
         assert_eq!(
-            parse_interval_impl("interval").err().unwrap().to_string(),
+            parse_interval_prefix("interval").err().unwrap().to_string(),
             "'interval' is not an interval".to_string()
         );
 
         assert_eq!(
-            parse_interval_impl("interval 2").err().unwrap().to_string(),
+            parse_interval_prefix("interval 2")
+                .err()
+                .unwrap()
+                .to_string(),
             "'interval 2' is not an interval".to_string()
         );
 
         assert_eq!(
-            parse_interval_impl("interval 2 months")
+            parse_interval_prefix("interval 2 months")
                 .err()
                 .unwrap()
                 .to_string(),
@@ -353,7 +416,7 @@ mod tests {
         );
 
         assert_eq!(
-            parse_interval_impl("interval 2 years")
+            parse_interval_prefix("interval 2 years")
                 .err()
                 .unwrap()
                 .to_string(),
@@ -361,7 +424,7 @@ mod tests {
         );
 
         assert_eq!(
-            parse_interval_impl("interval two years")
+            parse_interval_prefix("interval two years")
                 .err()
                 .unwrap()
                 .to_string(),
@@ -369,11 +432,114 @@ mod tests {
         );
 
         assert_eq!(
-            parse_interval_impl("interval -25 hours")
+            parse_interval_prefix("interval -25 hours")
                 .err()
                 .unwrap()
                 .to_string(),
             "Interval 'interval -25 hours' cannot be negative".to_string()
         );
+    }
+
+    #[test]
+    fn test_parse_compression_codec_accepts_all_variants_case_insensitively() {
+        for (input, expected) in [
+            ("uncompressed", Uncompressed),
+            ("UNCOMPRESSED", Uncompressed),
+            ("UnCoMpReSsEd", Uncompressed),
+            ("none", Uncompressed),
+            ("NONE", Uncompressed),
+            ("nOnE", Uncompressed),
+            ("snappy", Snappy),
+            ("SNAPPY", Snappy),
+            ("sNaPpY", Snappy),
+            ("gzip", Gzip),
+            ("GZIP", Gzip),
+            ("gZiP", Gzip),
+            ("lz4", Lz4),
+            ("LZ4", Lz4),
+            ("lZ4", Lz4),
+            ("lz4_raw", Lz4Raw),
+            ("LZ4_RAW", Lz4Raw),
+            ("Lz4_Raw", Lz4Raw),
+            ("zstd", Zstd),
+            ("ZSTD", Zstd),
+            ("zStD", Zstd),
+        ] {
+            let props = TableProperties::from([(PARQUET_COMPRESSION_CODEC, input)]);
+            assert_eq!(props.parquet_compression_codec, Some(expected), "{input}");
+            assert!(props.unknown_properties.is_empty(), "{input}");
+        }
+    }
+
+    #[rstest]
+    fn test_parse_compression_codec_unknown_falls_through_to_unknown_properties(
+        #[values("brotli", "BROTLI", "lzo", "LZO", "foobar")] codec: &str,
+    ) {
+        let props = TableProperties::from([(PARQUET_COMPRESSION_CODEC, codec)]);
+        assert_eq!(props.parquet_compression_codec, None);
+        assert_eq!(
+            props.unknown_properties.get(PARQUET_COMPRESSION_CODEC),
+            Some(&codec.to_string())
+        );
+    }
+
+    #[test]
+    fn test_compression_codec_round_trips_to_canonical_protocol_string() {
+        // Each variant must Display-format to its Delta-protocol canonical name (lowercased,
+        // snake_case). The `Uncompressed` variant has `none` as a parser-only alias; its
+        // canonical output is `uncompressed`.
+        for (variant, expected) in [
+            (Zstd, "zstd"),
+            (Uncompressed, "uncompressed"),
+            (Snappy, "snappy"),
+            (Gzip, "gzip"),
+            (Lz4, "lz4"),
+            (Lz4Raw, "lz4_raw"),
+        ] {
+            assert_eq!(variant.to_string(), expected);
+            assert_eq!(<&'static str>::from(variant), expected);
+            // And the canonical string parses back to the same variant.
+            assert_eq!(
+                ParquetCompressionCodec::try_from(expected).unwrap(),
+                variant
+            );
+        }
+    }
+
+    #[test]
+    fn test_compression_codec_or_default_falls_back_to_zstd_when_absent() {
+        // Absent: applies the spec-recommended Zstd fallback.
+        let props = TableProperties::default();
+        assert_eq!(props.compression_codec_or_default(), Zstd);
+
+        // Present: returns the parsed value as-is.
+        let props = TableProperties::from([(PARQUET_COMPRESSION_CODEC, "snappy")]);
+        assert_eq!(props.compression_codec_or_default(), Snappy);
+    }
+
+    #[rstest]
+    #[case::pascal_case_serializable("Serializable", Some(IsolationLevel::Serializable))]
+    #[case::uppercase_serializable("SERIALIZABLE", Some(IsolationLevel::Serializable))]
+    #[case::pascal_case_write_serializable(
+        "WriteSerializable",
+        Some(IsolationLevel::WriteSerializable)
+    )]
+    #[case::lowercase_write_serializable(
+        "writeserializable",
+        Some(IsolationLevel::WriteSerializable)
+    )]
+    #[case::pascal_case_snapshot_isolation(
+        "SnapshotIsolation",
+        Some(IsolationLevel::SnapshotIsolation)
+    )]
+    #[case::misspelled("Serializabel", None)]
+    #[case::snake_case("write_serializable", None)]
+    #[case::padded(" Serializable", None)]
+    fn test_parse_isolation_level_ignores_only_letter_case(
+        #[case] value: &str,
+        #[case] expected: Option<IsolationLevel>,
+    ) {
+        let props = TableProperties::from([(ISOLATION_LEVEL, value)]);
+        assert_eq!(props.isolation_level, expected);
     }
 }

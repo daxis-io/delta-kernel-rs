@@ -1,13 +1,14 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use derive_more::From;
 use itertools::Itertools;
-use tracing::debug;
+use tracing::trace;
 
 use crate::arrow::array::cast::AsArray;
 use crate::arrow::array::types::{
-    Date32Type, Decimal128Type, Float32Type, Float64Type, GenericStringType, Int16Type, Int32Type,
-    Int64Type, Int8Type, TimestampMicrosecondType,
+    Date32Type, Decimal128Type, Float32Type, Float64Type, GenericStringType, Int8Type, Int16Type,
+    Int32Type, Int64Type, TimestampMicrosecondType,
 };
 use crate::arrow::array::{
     Array, ArrayRef, GenericByteArray, OffsetSizeTrait, RecordBatch, RunArray, StringViewArray,
@@ -22,7 +23,8 @@ pub use crate::engine::arrow_utils::fix_nested_null_masks;
 use crate::engine_data::{EngineData, GetData, RowVisitor, StringArrayAccessor};
 use crate::expressions::ArrayData;
 use crate::schema::{ColumnName, DataType, PrimitiveType, SchemaRef};
-use crate::{DeltaResult, Error};
+use crate::utils::require;
+use crate::{KernelError, KernelResult};
 
 /// ArrowEngineData holds an Arrow `RecordBatch`, implements `EngineData` so the kernel can extract
 /// from it.
@@ -30,6 +32,8 @@ use crate::{DeltaResult, Error};
 /// WARNING: Row visitors require that all leaf columns of the record batch have correctly computed
 /// NULL masks. The arrow parquet reader is known to produce incomplete NULL masks, for
 /// example. When in doubt, call [`fix_nested_null_masks`] first.
+#[derive(From)]
+#[from(RecordBatch, StructArray)]
 pub struct ArrowEngineData {
     data: RecordBatch,
 }
@@ -37,33 +41,33 @@ pub struct ArrowEngineData {
 /// A trait to allow easy conversion from [`EngineData`] to an arrow [``RecordBatch`]. Returns an
 /// error if called on an `EngineData` that is not an `ArrowEngineData`.
 pub trait EngineDataArrowExt {
-    fn try_into_record_batch(self) -> DeltaResult<RecordBatch>;
+    fn try_into_record_batch(self) -> KernelResult<RecordBatch>;
 }
 
 impl EngineDataArrowExt for Box<dyn EngineData> {
-    fn try_into_record_batch(self) -> DeltaResult<RecordBatch> {
+    fn try_into_record_batch(self) -> KernelResult<RecordBatch> {
         Ok(self
             .into_any()
             .downcast::<ArrowEngineData>()
-            .map_err(|_| delta_kernel::Error::EngineDataType("ArrowEngineData".to_string()))?
+            .map_err(|_| delta_kernel::KernelError::EngineDataType("ArrowEngineData".to_string()))?
             .into())
     }
 }
 
-impl EngineDataArrowExt for DeltaResult<Box<dyn EngineData>> {
-    fn try_into_record_batch(self) -> DeltaResult<RecordBatch> {
+impl EngineDataArrowExt for KernelResult<Box<dyn EngineData>> {
+    fn try_into_record_batch(self) -> KernelResult<RecordBatch> {
         Ok(self?
             .into_any()
             .downcast::<ArrowEngineData>()
-            .map_err(|_| delta_kernel::Error::EngineDataType("ArrowEngineData".to_string()))?
+            .map_err(|_| delta_kernel::KernelError::EngineDataType("ArrowEngineData".to_string()))?
             .into())
     }
 }
 
 /// Helper function to extract a RecordBatch from EngineData, ensuring it's ArrowEngineData
-pub(crate) fn extract_record_batch(engine_data: &dyn EngineData) -> DeltaResult<&RecordBatch> {
+pub(crate) fn extract_record_batch(engine_data: &dyn EngineData) -> KernelResult<&RecordBatch> {
     let Some(arrow_data) = engine_data.any_ref().downcast_ref::<ArrowEngineData>() else {
-        return Err(Error::engine_data_type("ArrowEngineData"));
+        return Err(KernelError::engine_data_type("ArrowEngineData"));
     };
     Ok(arrow_data.record_batch())
 }
@@ -84,28 +88,16 @@ impl ArrowEngineData {
     }
 
     /// Utility constructor to get a `Box<ArrowEngineData>` out of a `Box<dyn EngineData>`
-    pub fn try_from_engine_data(engine_data: Box<dyn EngineData>) -> DeltaResult<Box<Self>> {
+    pub fn try_from_engine_data(engine_data: Box<dyn EngineData>) -> KernelResult<Box<Self>> {
         engine_data
             .into_any()
             .downcast::<ArrowEngineData>()
-            .map_err(|_| Error::engine_data_type("ArrowEngineData"))
+            .map_err(|_| KernelError::engine_data_type("ArrowEngineData"))
     }
 
     /// Get a reference to the `RecordBatch` this `ArrowEngineData` is wrapping
     pub fn record_batch(&self) -> &RecordBatch {
         &self.data
-    }
-}
-
-impl From<RecordBatch> for ArrowEngineData {
-    fn from(value: RecordBatch) -> Self {
-        ArrowEngineData::new(value)
-    }
-}
-
-impl From<StructArray> for ArrowEngineData {
-    fn from(value: StructArray) -> Self {
-        ArrowEngineData::new(value.into())
     }
 }
 
@@ -201,11 +193,11 @@ impl EngineData for ArrowEngineData {
         &self,
         leaf_columns: &[ColumnName],
         visitor: &mut dyn RowVisitor,
-    ) -> DeltaResult<()> {
+    ) -> KernelResult<()> {
         // Make sure the caller passed the correct number of column names
         let leaf_types = visitor.selected_column_names_and_types().1;
         if leaf_types.len() != leaf_columns.len() {
-            return Err(Error::MissingColumn(format!(
+            return Err(KernelError::MissingColumn(format!(
                 "Visitor expected {} column names, but caller passed {}",
                 leaf_types.len(),
                 leaf_columns.len()
@@ -233,7 +225,7 @@ impl EngineData for ArrowEngineData {
                 cur_parent = parent.parent();
             }
         }
-        debug!(
+        trace!(
             "Column map for selected columns {leaf_columns:?} has {} entries",
             column_map.len()
         );
@@ -247,7 +239,7 @@ impl EngineData for ArrowEngineData {
             match column_map.get(column.as_ref()) {
                 Some(ColumnState::HasGetter(getter)) => getters.push(*getter),
                 _ => {
-                    return Err(Error::MissingColumn(format!(
+                    return Err(KernelError::MissingColumn(format!(
                         "Column {column} not found in the data"
                     )));
                 }
@@ -255,7 +247,7 @@ impl EngineData for ArrowEngineData {
         }
 
         if getters.len() != leaf_columns.len() {
-            return Err(Error::MissingColumn(format!(
+            return Err(KernelError::MissingColumn(format!(
                 "Visitor expected {} leaf columns, but only {} were found in the data",
                 leaf_columns.len(),
                 getters.len()
@@ -268,7 +260,7 @@ impl EngineData for ArrowEngineData {
         &self,
         schema: SchemaRef,
         columns: Vec<ArrayData>,
-    ) -> DeltaResult<Box<dyn EngineData>> {
+    ) -> KernelResult<Box<dyn EngineData>> {
         // Combine existing and new schema fields
         let schema: ArrowSchema = schema.as_ref().try_into_arrow()?;
         let mut combined_fields = self.data.schema().fields().to_vec();
@@ -291,7 +283,18 @@ impl EngineData for ArrowEngineData {
     fn apply_selection_vector(
         self: Box<Self>,
         mut selection_vector: Vec<bool>,
-    ) -> DeltaResult<Box<dyn EngineData>> {
+    ) -> KernelResult<Box<dyn EngineData>> {
+        require!(
+            selection_vector.len() <= self.len(),
+            KernelError::InvalidSelectionVector(format!(
+                "Selection vector is larger than data length: {} > {}",
+                selection_vector.len(),
+                self.len()
+            ))
+        );
+        if !selection_vector.contains(&false) {
+            return Ok(self);
+        }
         selection_vector.resize(self.len(), true);
         let filtered = filter_record_batch(&self.data, &selection_vector.into())?;
         Ok(Box::new(Self::new(filtered)))
@@ -318,6 +321,35 @@ impl EngineData for ArrowEngineData {
         }
         true
     }
+
+    #[cfg(feature = "declarative-plans")]
+    fn is_null(&self, name: &ColumnName) -> KernelResult<Vec<bool>> {
+        let (first, rest) = name
+            .path()
+            .split_first()
+            .ok_or_else(|| KernelError::missing_column("Column path must not be empty"))?;
+        let column = self.data.column_by_name(first).ok_or_else(|| {
+            KernelError::missing_column(format!("Column {name}: field {first} not found"))
+        })?;
+        let (_, column) = rest.iter().try_fold(
+            (first, column),
+            |(parent, column), field| -> KernelResult<_> {
+                let nested = column.as_struct_opt().ok_or_else(|| {
+                    KernelError::unexpected_column_type(format!(
+                        "Column {name}: field {parent} is not a struct"
+                    ))
+                })?;
+                let column = nested.column_by_name(field).ok_or_else(|| {
+                    KernelError::missing_column(format!("Column {name}: field {field} not found"))
+                })?;
+                Ok((field, column))
+            },
+        )?;
+        Ok(match column.logical_nulls() {
+            Some(nulls) => nulls.iter().map(|valid| !valid).collect(),
+            None => vec![false; self.len()],
+        })
+    }
 }
 
 impl ArrowEngineData {
@@ -325,7 +357,7 @@ impl ArrowEngineData {
         path: &mut Vec<String>,
         column_map: &mut HashMap<ColumnName, ColumnState<'a>>,
         data: &'a dyn ProvidesColumnsAndFields,
-    ) -> DeltaResult<()> {
+    ) -> KernelResult<()> {
         for (column, field) in data.columns().iter().zip(data.fields()) {
             path.push(field.name().to_string());
 
@@ -335,7 +367,7 @@ impl ArrowEngineData {
                     ColumnState::Parent => {
                         // Parent path - recurse if it's a struct
                         if let Some(struct_array) = column.as_struct_opt() {
-                            debug!(
+                            trace!(
                                 "Recurse into a struct array for {}",
                                 ColumnName::new(path.iter())
                             );
@@ -345,7 +377,7 @@ impl ArrowEngineData {
                     ColumnState::AwaitingGetter(data_type) => {
                         // Leaf column - extract and transition to HasGetter
                         let getter = if column.data_type() == &ArrowDataType::Null {
-                            debug!("Pushing a null array for {}", ColumnName::new(path.iter()));
+                            trace!("Pushing a null array for {}", ColumnName::new(path.iter()));
                             &() as &'a dyn GetData<'a>
                         } else {
                             Self::extract_leaf_column(path, data_type, column)?
@@ -353,14 +385,14 @@ impl ArrowEngineData {
                         *state = ColumnState::HasGetter(getter);
                     }
                     ColumnState::HasGetter(_) => {
-                        return Err(Error::internal_error(format!(
+                        return Err(KernelError::internal_error(format!(
                             "Column {} already has a getter - duplicate column?",
                             ColumnName::new(path.iter())
                         )));
                     }
                 }
             } else {
-                debug!("Skipping unmasked path {}", ColumnName::new(path.iter()));
+                trace!("Skipping unmasked path {}", ColumnName::new(path.iter()));
             }
             path.pop();
         }
@@ -384,7 +416,7 @@ impl ArrowEngineData {
         path: &[String],
         data_type: &DataType,
         col: &'a dyn Array,
-    ) -> DeltaResult<&'a dyn GetData<'a>> {
+    ) -> KernelResult<&'a dyn GetData<'a>> {
         // TODO: Replace with `ArrowDataType::is_string()` once we bump arrow-schema past 57.2.0
         let is_string_type = |dt: &ArrowDataType| {
             matches!(
@@ -392,37 +424,41 @@ impl ArrowEngineData {
                 ArrowDataType::Utf8 | ArrowDataType::LargeUtf8 | ArrowDataType::Utf8View
             )
         };
-        let col_as_list = || -> Option<&'a dyn GetData<'a>> {
-            match col.data_type() {
-                ArrowDataType::List(f)
-                | ArrowDataType::LargeList(f)
-                | ArrowDataType::ListView(f)
-                | ArrowDataType::LargeListView(f)
-                    if is_string_type(f.data_type()) => {}
-                _ => return None,
-            }
-            col.as_list_opt::<i32>()
-                .map(|a| a as _)
-                .or_else(|| col.as_list_opt::<i64>().map(|a| a as _))
-                .or_else(|| col.as_list_view_opt::<i32>().map(|a| a as _))
-                .or_else(|| col.as_list_view_opt::<i64>().map(|a| a as _))
-        };
+        let is_struct_type = |dt: &ArrowDataType| matches!(dt, ArrowDataType::Struct(_));
+        // All four list flavors share one getter; only the element predicate distinguishes a
+        // string list from an array-of-structs.
+        let col_as_list_like =
+            |element_ok: fn(&ArrowDataType) -> bool| -> Option<&'a dyn GetData<'a>> {
+                match col.data_type() {
+                    ArrowDataType::List(f)
+                    | ArrowDataType::LargeList(f)
+                    | ArrowDataType::ListView(f)
+                    | ArrowDataType::LargeListView(f)
+                        if element_ok(f.data_type()) => {}
+                    _ => return None,
+                }
+                col.as_list_opt::<i32>()
+                    .map(|a| a as _)
+                    .or_else(|| col.as_list_opt::<i64>().map(|a| a as _))
+                    .or_else(|| col.as_list_view_opt::<i32>().map(|a| a as _))
+                    .or_else(|| col.as_list_view_opt::<i64>().map(|a| a as _))
+            };
         let col_as_map = || {
             col.as_map_opt().and_then(|array| {
                 (is_string_type(array.key_type()) && is_string_type(array.value_type()))
                     .then_some(array as _)
             })
         };
-        let result: Result<&'a dyn GetData<'a>, _> = match data_type {
+        let result: KernelResult<&'a dyn GetData<'a>, _> = match data_type {
             &DataType::BOOLEAN => {
-                debug!("Pushing boolean array for {}", ColumnName::new(path));
+                trace!("Pushing boolean array for {}", ColumnName::new(path));
                 col.as_boolean_opt()
                     .map(|a| a as _)
                     .or_else(|| Self::try_extract_with_ree(col))
                     .ok_or("bool")
             }
             &DataType::STRING => {
-                debug!("Pushing string array for {}", ColumnName::new(path));
+                trace!("Pushing string array for {}", ColumnName::new(path));
                 col.as_string_opt::<i32>()
                     .map(|a| a as _)
                     .or_else(|| col.as_string_opt::<i64>().map(|a| a as _))
@@ -431,7 +467,7 @@ impl ArrowEngineData {
                     .ok_or("string")
             }
             &DataType::BINARY => {
-                debug!("Pushing binary array for {}", ColumnName::new(path));
+                trace!("Pushing binary array for {}", ColumnName::new(path));
                 col.as_binary_opt::<i32>()
                     .map(|a| a as _)
                     .or_else(|| col.as_binary_opt::<i64>().map(|a| a as _))
@@ -440,78 +476,91 @@ impl ArrowEngineData {
                     .ok_or("binary")
             }
             &DataType::BYTE => {
-                debug!("Pushing int8 array for {}", ColumnName::new(path));
+                trace!("Pushing int8 array for {}", ColumnName::new(path));
                 col.as_primitive_opt::<Int8Type>()
                     .map(|a| a as _)
                     .ok_or("byte")
             }
             &DataType::SHORT => {
-                debug!("Pushing int16 array for {}", ColumnName::new(path));
+                trace!("Pushing int16 array for {}", ColumnName::new(path));
                 col.as_primitive_opt::<Int16Type>()
                     .map(|a| a as _)
                     .ok_or("short")
             }
             &DataType::INTEGER => {
-                debug!("Pushing int32 array for {}", ColumnName::new(path));
+                trace!("Pushing int32 array for {}", ColumnName::new(path));
                 col.as_primitive_opt::<Int32Type>()
                     .map(|a| a as _)
                     .or_else(|| Self::try_extract_with_ree(col))
                     .ok_or("int")
             }
             &DataType::LONG => {
-                debug!("Pushing int64 array for {}", ColumnName::new(path));
+                trace!("Pushing int64 array for {}", ColumnName::new(path));
                 col.as_primitive_opt::<Int64Type>()
                     .map(|a| a as _)
                     .or_else(|| Self::try_extract_with_ree(col))
                     .ok_or("long")
             }
             &DataType::FLOAT => {
-                debug!("Pushing float array for {}", ColumnName::new(path));
+                trace!("Pushing float array for {}", ColumnName::new(path));
                 col.as_primitive_opt::<Float32Type>()
                     .map(|a| a as _)
                     .ok_or("float")
             }
             &DataType::DOUBLE => {
-                debug!("Pushing double array for {}", ColumnName::new(path));
+                trace!("Pushing double array for {}", ColumnName::new(path));
                 col.as_primitive_opt::<Float64Type>()
                     .map(|a| a as _)
                     .ok_or("double")
             }
             &DataType::DATE => {
-                debug!("Pushing date array for {}", ColumnName::new(path));
+                trace!("Pushing date array for {}", ColumnName::new(path));
                 col.as_primitive_opt::<Date32Type>()
                     .map(|a| a as _)
                     .ok_or("date")
             }
             &DataType::TIMESTAMP | &DataType::TIMESTAMP_NTZ => {
-                debug!("Pushing timestamp array for {}", ColumnName::new(path));
+                trace!("Pushing timestamp array for {}", ColumnName::new(path));
                 col.as_primitive_opt::<TimestampMicrosecondType>()
                     .map(|a| a as _)
                     .ok_or("timestamp")
             }
             DataType::Primitive(PrimitiveType::Decimal(_)) => {
-                debug!("Pushing decimal array for {}", ColumnName::new(path));
+                trace!("Pushing decimal array for {}", ColumnName::new(path));
                 col.as_primitive_opt::<Decimal128Type>()
                     .map(|a| a as _)
                     .ok_or("decimal")
             }
+            DataType::Array(array) if matches!(array.element_type(), DataType::Struct(_)) => {
+                trace!("Pushing struct list for {}", ColumnName::new(path));
+                // A nested visitor sees one row per element and cannot observe a skipped one, so
+                // reject nullable elements up front, where the column can still be named.
+                require!(
+                    !array.contains_null(),
+                    KernelError::unexpected_column_type(format!(
+                        "On {}: array<struct> columns with nullable elements are not visitable",
+                        ColumnName::new(path)
+                    ))
+                );
+                col_as_list_like(is_struct_type).ok_or("array<struct>")
+            }
             DataType::Array(_) => {
-                debug!("Pushing list for {}", ColumnName::new(path));
-                col_as_list().ok_or("array<string>")
+                trace!("Pushing list for {}", ColumnName::new(path));
+                col_as_list_like(is_string_type).ok_or("array<string>")
             }
             DataType::Map(_) => {
-                debug!("Pushing map for {}", ColumnName::new(path));
+                trace!("Pushing map for {}", ColumnName::new(path));
                 col_as_map().ok_or("map<string, string>")
             }
             data_type => {
-                return Err(Error::UnexpectedColumnType(format!(
+                return Err(KernelError::UnexpectedColumnType(format!(
                     "On {}: Unsupported type {data_type}",
                     ColumnName::new(path)
                 )));
             }
         };
         result.map_err(|type_name| {
-            Error::UnexpectedColumnType(format!(
+            KernelError::UnexpectedColumnType(format!(
                 "Type mismatch on {}: expected {}, got {}",
                 ColumnName::new(path),
                 type_name,
@@ -527,28 +576,31 @@ mod tests {
 
     use rstest::rstest;
 
-    use super::{extract_record_batch, ArrowEngineData};
-    use crate::actions::{get_commit_schema, Metadata, Protocol};
+    use super::{ArrowEngineData, extract_record_batch};
+    use crate::actions::{LOG_PROTOCOL_SCHEMA, Metadata, Protocol, get_commit_schema};
+    #[cfg(feature = "declarative-plans")]
+    use crate::arrow::array::new_null_array;
     use crate::arrow::array::types::{Int32Type, Int64Type};
     use crate::arrow::array::{
         Array, ArrayRef, AsArray, BinaryArray, BooleanArray, Int32Array, Int64Array,
-        LargeBinaryArray, LargeStringArray, ListViewArray, MapArray, RecordBatch, RunArray,
-        StringArray, StringViewArray, StructArray,
+        LargeBinaryArray, LargeStringArray, ListArray, ListViewArray, MapArray, RecordBatch,
+        RunArray, StringArray, StringViewArray, StructArray,
     };
     use crate::arrow::buffer::{OffsetBuffer, ScalarBuffer};
     use crate::arrow::datatypes::{
         DataType as ArrowDataType, Field as ArrowField, Schema as ArrowSchema,
     };
     use crate::engine::sync::SyncEngine;
+    use crate::engine::test_utils::{CollectNVisitor, ListFlavor, struct_list_fixture_as};
     use crate::engine_data::{GetData, ListItem, MapItem, RowVisitor, TypedGetData};
-    use crate::expressions::ArrayData;
-    use crate::schema::{ArrayType, ColumnName, DataType, StructField, StructType};
+    use crate::expressions::{ArrayData, column_name};
+    use crate::schema::{ArrayType, ColumnName, ColumnNamesAndTypes, DataType, schema, schema_ref};
     use crate::table_features::TableFeature;
-    use crate::utils::test_utils::{assert_result_error_with_message, string_array_to_engine_data};
-    use crate::{DeltaResult, Engine as _, EngineData as _};
+    use crate::unit_test_utils::{assert_result_error_with_message, string_array_to_engine_data};
+    use crate::{Engine as _, EngineData as _, KernelResult};
 
     #[test]
-    fn test_md_extract() -> DeltaResult<()> {
+    fn test_md_extract() -> KernelResult<()> {
         let engine = SyncEngine::new();
         let handler = engine.json_handler();
         let json_strings: StringArray = vec![
@@ -567,14 +619,14 @@ mod tests {
     }
 
     #[test]
-    fn test_protocol_extract() -> DeltaResult<()> {
+    fn test_protocol_extract() -> KernelResult<()> {
         let engine = SyncEngine::new();
         let handler = engine.json_handler();
         let json_strings: StringArray = vec![
             r#"{"protocol": {"minReaderVersion": 3, "minWriterVersion": 7, "readerFeatures": ["rw1"], "writerFeatures": ["rw1", "w2"]}}"#,
         ]
         .into();
-        let output_schema = get_commit_schema().project(&["protocol"])?;
+        let output_schema = LOG_PROTOCOL_SCHEMA.clone();
         let parsed = handler
             .parse_json(string_array_to_engine_data(json_strings), output_schema)
             .unwrap();
@@ -593,7 +645,7 @@ mod tests {
     }
 
     #[test]
-    fn test_append_columns() -> DeltaResult<()> {
+    fn test_append_columns() -> KernelResult<()> {
         // Create initial ArrowEngineData with 2 rows and 2 columns
         let initial_schema = Arc::new(ArrowSchema::new(vec![
             ArrowField::new("id", ArrowDataType::Int32, false),
@@ -618,10 +670,10 @@ mod tests {
         ];
 
         // Create schema for the new columns
-        let new_schema = Arc::new(StructType::new_unchecked([
-            StructField::new("age", DataType::INTEGER, true),
-            StructField::new("active", DataType::BOOLEAN, false),
-        ]));
+        let new_schema = schema_ref! {
+            nullable "age": INTEGER,
+            not_null "active": BOOLEAN,
+        };
 
         // Test the append_columns method
         let arrow_data = arrow_data.append_columns(new_schema, new_columns)?;
@@ -659,7 +711,7 @@ mod tests {
     }
 
     #[test]
-    fn test_append_columns_row_mismatch() -> DeltaResult<()> {
+    fn test_append_columns_row_mismatch() -> KernelResult<()> {
         // Create initial ArrowEngineData with 2 rows
         let initial_schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
             "id",
@@ -676,11 +728,7 @@ mod tests {
             vec![25, 30, 35],
         )?];
 
-        let new_schema = Arc::new(StructType::new_unchecked([StructField::new(
-            "age",
-            DataType::INTEGER,
-            true,
-        )]));
+        let new_schema = schema_ref! { nullable "age": INTEGER };
 
         let result = arrow_data.append_columns(new_schema, new_columns);
         assert_result_error_with_message(
@@ -692,7 +740,7 @@ mod tests {
     }
 
     #[test]
-    fn test_append_columns_schema_field_count_mismatch() -> DeltaResult<()> {
+    fn test_append_columns_schema_field_count_mismatch() -> KernelResult<()> {
         let initial_schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
             "id",
             ArrowDataType::Int32,
@@ -708,10 +756,10 @@ mod tests {
             vec![Some("Alice".to_string()), Some("Bob".to_string())],
         )?];
 
-        let new_schema = Arc::new(StructType::new_unchecked([
-            StructField::new("name", DataType::STRING, true),
-            StructField::new("email", DataType::STRING, true), // Extra field in schema
-        ]));
+        let new_schema = schema_ref! {
+            nullable "name": STRING,
+            nullable "email": STRING, // Extra field in schema
+        };
 
         let result = arrow_data.append_columns(new_schema, new_columns);
         assert_result_error_with_message(
@@ -723,7 +771,7 @@ mod tests {
     }
 
     #[test]
-    fn test_append_columns_empty_existing_data() -> DeltaResult<()> {
+    fn test_append_columns_empty_existing_data() -> KernelResult<()> {
         // Create empty ArrowEngineData with schema but no rows
         let initial_schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
             "id",
@@ -741,11 +789,7 @@ mod tests {
             ArrayType::new(DataType::STRING, true),
             Vec::<Option<String>>::new(),
         )?];
-        let new_schema = Arc::new(StructType::new_unchecked([StructField::new(
-            "name",
-            DataType::STRING,
-            true,
-        )]));
+        let new_schema = schema_ref! { nullable "name": STRING };
 
         let result_data = arrow_data.append_columns(new_schema, new_columns)?;
         let result_batch = extract_record_batch(result_data.as_ref())?;
@@ -759,7 +803,7 @@ mod tests {
     }
 
     #[test]
-    fn test_append_columns_empty_new_columns() -> DeltaResult<()> {
+    fn test_append_columns_empty_new_columns() -> KernelResult<()> {
         // Create ArrowEngineData with some data
         let initial_schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
             "id",
@@ -772,7 +816,7 @@ mod tests {
 
         // Create empty schema and columns
         let new_columns = vec![];
-        let new_schema = Arc::new(StructType::new_unchecked([]));
+        let new_schema = schema_ref! {};
 
         let result_data = arrow_data.append_columns(new_schema, new_columns)?;
         let result_batch = extract_record_batch(result_data.as_ref())?;
@@ -786,7 +830,7 @@ mod tests {
     }
 
     #[test]
-    fn test_append_columns_with_nulls() -> DeltaResult<()> {
+    fn test_append_columns_with_nulls() -> KernelResult<()> {
         let initial_schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
             "id",
             ArrowDataType::Int32,
@@ -809,10 +853,10 @@ mod tests {
             )?,
         ];
 
-        let new_schema = Arc::new(StructType::new_unchecked([
-            StructField::new("name", DataType::STRING, true),
-            StructField::new("age", DataType::INTEGER, true),
-        ]));
+        let new_schema = schema_ref! {
+            nullable "name": STRING,
+            nullable "age": INTEGER,
+        };
 
         let result_data = arrow_data.append_columns(new_schema, new_columns)?;
         let result_batch = extract_record_batch(result_data.as_ref())?;
@@ -829,7 +873,7 @@ mod tests {
     }
 
     #[test]
-    fn test_append_columns_various_data_types() -> DeltaResult<()> {
+    fn test_append_columns_various_data_types() -> KernelResult<()> {
         let initial_schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
             "id",
             ArrowDataType::Int32,
@@ -851,11 +895,11 @@ mod tests {
             ArrayData::try_new(ArrayType::new(DataType::BOOLEAN, false), vec![true, false])?,
         ];
 
-        let new_schema = Arc::new(StructType::new_unchecked([
-            StructField::new("big_number", DataType::LONG, false),
-            StructField::new("pi", DataType::DOUBLE, true),
-            StructField::new("flag", DataType::BOOLEAN, false),
-        ]));
+        let new_schema = schema_ref! {
+            not_null "big_number": LONG,
+            nullable "pi": DOUBLE,
+            not_null "flag": BOOLEAN,
+        };
 
         let result_data = arrow_data.append_columns(new_schema, new_columns)?;
         let result_batch = extract_record_batch(result_data.as_ref())?;
@@ -874,7 +918,7 @@ mod tests {
     }
 
     #[test]
-    fn test_append_single_column() -> DeltaResult<()> {
+    fn test_append_single_column() -> KernelResult<()> {
         let initial_schema = Arc::new(ArrowSchema::new(vec![
             ArrowField::new("id", ArrowDataType::Int32, false),
             ArrowField::new("name", ArrowDataType::Utf8, true),
@@ -898,11 +942,7 @@ mod tests {
             vec![true, false, true],
         )?];
 
-        let new_schema = Arc::new(StructType::new_unchecked([StructField::new(
-            "active",
-            DataType::BOOLEAN,
-            false,
-        )]));
+        let new_schema = schema_ref! { not_null "active": BOOLEAN };
 
         let result_data = arrow_data.append_columns(new_schema, new_columns)?;
         let result_batch = extract_record_batch(result_data.as_ref())?;
@@ -915,7 +955,7 @@ mod tests {
     }
 
     #[test]
-    fn test_binary_column_extraction() -> DeltaResult<()> {
+    fn test_binary_column_extraction() -> KernelResult<()> {
         // Create a RecordBatch with binary data
         let binary_data: Vec<Option<&[u8]>> = vec![
             Some(b"hello"),
@@ -944,7 +984,7 @@ mod tests {
                 &self,
             ) -> (&'static [ColumnName], &'static [DataType]) {
                 static NAMES: LazyLock<Vec<ColumnName>> =
-                    LazyLock::new(|| vec![ColumnName::new(["data"])]);
+                    LazyLock::new(|| vec![column_name!("data")]);
                 static TYPES: LazyLock<Vec<DataType>> = LazyLock::new(|| vec![DataType::BINARY]);
                 (&NAMES, &TYPES)
             }
@@ -953,7 +993,7 @@ mod tests {
                 &mut self,
                 row_count: usize,
                 getters: &[&'a dyn GetData<'a>],
-            ) -> DeltaResult<()> {
+            ) -> KernelResult<()> {
                 assert_eq!(getters.len(), 1);
                 let getter = getters[0];
 
@@ -966,7 +1006,7 @@ mod tests {
         }
 
         let mut visitor = BinaryVisitor { values: vec![] };
-        arrow_data.visit_rows(&[ColumnName::new(["data"])], &mut visitor)?;
+        arrow_data.visit_rows(&[column_name!("data")], &mut visitor)?;
 
         // Verify the extracted values
         assert_eq!(visitor.values.len(), 4);
@@ -982,7 +1022,7 @@ mod tests {
     }
 
     #[test]
-    fn test_binary_column_extraction_type_mismatch() -> DeltaResult<()> {
+    fn test_binary_column_extraction_type_mismatch() -> KernelResult<()> {
         // Create a RecordBatch with Int32 data (not binary)
         let data: Vec<Option<i32>> = vec![Some(123)];
         let int_array = Int32Array::from(data);
@@ -1006,7 +1046,7 @@ mod tests {
                 &self,
             ) -> (&'static [ColumnName], &'static [DataType]) {
                 static NAMES: LazyLock<Vec<ColumnName>> =
-                    LazyLock::new(|| vec![ColumnName::new(["data"])]);
+                    LazyLock::new(|| vec![column_name!("data")]);
                 static TYPES: LazyLock<Vec<DataType>> = LazyLock::new(|| vec![DataType::BINARY]);
                 (&NAMES, &TYPES)
             }
@@ -1015,7 +1055,7 @@ mod tests {
                 &mut self,
                 row_count: usize,
                 getters: &[&'a dyn GetData<'a>],
-            ) -> DeltaResult<()> {
+            ) -> KernelResult<()> {
                 assert_eq!(getters.len(), 1);
                 let getter = getters[0];
 
@@ -1028,7 +1068,7 @@ mod tests {
         }
 
         let mut visitor = BinaryVisitor { values: vec![] };
-        let result = arrow_data.visit_rows(&[ColumnName::new(["data"])], &mut visitor);
+        let result = arrow_data.visit_rows(&[column_name!("data")], &mut visitor);
 
         // Verify that we get a type mismatch error
         assert_result_error_with_message(
@@ -1040,7 +1080,7 @@ mod tests {
     }
 
     #[test]
-    fn test_column_ordering_independence() -> DeltaResult<()> {
+    fn test_column_ordering_independence() -> KernelResult<()> {
         // Schema: field_a, field_b, nested.x, nested.y
         let nested_fields = vec![
             ArrowField::new("x", ArrowDataType::Int32, false),
@@ -1073,10 +1113,10 @@ mod tests {
         // Column names requested in reverse order (not schema order)
         static REQUESTED_COLUMNS: LazyLock<Vec<ColumnName>> = LazyLock::new(|| {
             vec![
-                ColumnName::new(["nested", "y"]),
-                ColumnName::new(["field_b"]),
-                ColumnName::new(["nested", "x"]),
-                ColumnName::new(["field_a"]),
+                column_name!("nested.y"),
+                column_name!("field_b"),
+                column_name!("nested.x"),
+                column_name!("field_a"),
             ]
         });
 
@@ -1096,7 +1136,7 @@ mod tests {
                 &mut self,
                 row_count: usize,
                 getters: &[&'a dyn GetData<'a>],
-            ) -> DeltaResult<()> {
+            ) -> KernelResult<()> {
                 for i in 0..row_count {
                     self.values.push((
                         getters[0].get(i, "nested.y")?,
@@ -1118,7 +1158,7 @@ mod tests {
     }
 
     #[test]
-    fn test_visit_duplicate_column_error() -> DeltaResult<()> {
+    fn test_visit_duplicate_column_error() -> KernelResult<()> {
         // Create batch with simple columns
         let batch = RecordBatch::try_new(
             Arc::new(ArrowSchema::new(vec![
@@ -1133,7 +1173,7 @@ mod tests {
 
         // Request the duplicate column
         static REQUESTED_COLUMNS: LazyLock<Vec<ColumnName>> =
-            LazyLock::new(|| vec![ColumnName::new(["field_a"])]);
+            LazyLock::new(|| vec![column_name!("field_a")]);
 
         struct DummyVisitor;
         impl RowVisitor for DummyVisitor {
@@ -1147,7 +1187,7 @@ mod tests {
                 &mut self,
                 _row_count: usize,
                 _getters: &[&'a dyn crate::engine_data::GetData<'a>],
-            ) -> DeltaResult<()> {
+            ) -> KernelResult<()> {
                 Ok(())
             }
         }
@@ -1163,7 +1203,7 @@ mod tests {
     }
 
     #[test]
-    fn test_run_array_out_of_bounds_errors() -> DeltaResult<()> {
+    fn test_run_array_out_of_bounds_errors() -> KernelResult<()> {
         // Test that out of bounds errors include field name for all types
         let run_ends = Int64Array::from(vec![2]);
 
@@ -1211,7 +1251,7 @@ mod tests {
     }
 
     #[test]
-    fn test_run_array_extraction_via_visitor() -> DeltaResult<()> {
+    fn test_run_array_extraction_via_visitor() -> KernelResult<()> {
         // Create RunArray columns with pattern: [val1, val1, null, null, val2]
         // Per Arrow spec: nulls are encoded as runs in the values child array
         let run_ends = Int64Array::from(vec![2, 4, 5]);
@@ -1277,11 +1317,11 @@ mod tests {
             ) -> (&'static [ColumnName], &'static [DataType]) {
                 static COLUMNS: LazyLock<[ColumnName; 5]> = LazyLock::new(|| {
                     [
-                        ColumnName::new(["s"]),
-                        ColumnName::new(["i"]),
-                        ColumnName::new(["l"]),
-                        ColumnName::new(["b"]),
-                        ColumnName::new(["bin"]),
+                        column_name!("s"),
+                        column_name!("i"),
+                        column_name!("l"),
+                        column_name!("b"),
+                        column_name!("bin"),
                     ]
                 });
                 static TYPES: &[DataType] = &[
@@ -1298,7 +1338,7 @@ mod tests {
                 &mut self,
                 row_count: usize,
                 getters: &[&'a dyn GetData<'a>],
-            ) -> DeltaResult<()> {
+            ) -> KernelResult<()> {
                 for i in 0..row_count {
                     self.data.push((
                         getters[0].get_str(i, "s")?.map(|s| s.to_string()),
@@ -1404,7 +1444,7 @@ mod tests {
     }
 
     #[test]
-    fn test_materialize_matches_get() -> DeltaResult<()> {
+    fn test_materialize_matches_get() -> KernelResult<()> {
         // Create MapArray with various keys
         let map_array = create_map_array(vec![vec![
             ("key1", Some("value1")),
@@ -1427,7 +1467,7 @@ mod tests {
     }
 
     #[test]
-    fn test_materialize_handles_nulls() -> DeltaResult<()> {
+    fn test_materialize_handles_nulls() -> KernelResult<()> {
         // Create MapArray with null values
         let map_array =
             create_map_array(vec![vec![("a", Some("1")), ("b", None), ("c", Some("3"))]]);
@@ -1444,7 +1484,7 @@ mod tests {
     }
 
     #[test]
-    fn test_materialize_empty_map() -> DeltaResult<()> {
+    fn test_materialize_empty_map() -> KernelResult<()> {
         // Create MapArray with empty map
         let map_array = create_map_array(vec![vec![]]);
 
@@ -1456,7 +1496,7 @@ mod tests {
     }
 
     #[test]
-    fn test_materialize_multiple_rows() -> DeltaResult<()> {
+    fn test_materialize_multiple_rows() -> KernelResult<()> {
         // Create MapArray with multiple rows
         let map_array = create_map_array(vec![
             vec![("a", Some("1")), ("b", Some("2"))],
@@ -1478,7 +1518,7 @@ mod tests {
     }
 
     #[test]
-    fn test_get_vs_materialize_consistency_with_duplicates() -> DeltaResult<()> {
+    fn test_get_vs_materialize_consistency_with_duplicates() -> KernelResult<()> {
         // Test that materialize() handles duplicate keys correctly (last wins)
         // and that get() returns the same value as materialize() for duplicate keys
         let map_array = create_map_array(vec![vec![
@@ -1507,7 +1547,7 @@ mod tests {
     }
 
     #[test]
-    fn test_materialize_null_map() -> DeltaResult<()> {
+    fn test_materialize_null_map() -> KernelResult<()> {
         // Create MapArray with 3 elements: 2 entries in first, 1 entry in second (null), 1 entry in
         // third
         let keys_array = Arc::new(StringArray::from(vec![
@@ -1579,6 +1619,102 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "declarative-plans")]
+    #[rstest]
+    #[case::primitive(
+        Arc::new(Int32Array::from(vec![Some(1), None, Some(2), None])),
+        [false, true, false, true]
+    )]
+    #[case::null(new_null_array(&ArrowDataType::Null, 4), [true; 4])]
+    #[case::ree(
+        Arc::new(RunArray::<Int64Type>::try_new(
+            &Int64Array::from(vec![2, 4]),
+            &Int32Array::from(vec![Some(1), None]),
+        ).unwrap()),
+        [false, false, true, true]
+    )]
+    fn test_is_null_logical_nulls(
+        #[case] column: ArrayRef,
+        #[case] expected: [bool; 4],
+        #[values(0, 1, 4)] offset: usize,
+        #[values(false, true)] nested: bool,
+    ) -> KernelResult<()> {
+        let (column, path, expected) = if nested {
+            let parent = StructArray::try_new(
+                vec![ArrowField::new("leaf", column.data_type().clone(), true)].into(),
+                vec![column],
+                Some(vec![false, true, false, true].into()),
+            )?;
+            (
+                Arc::new(parent) as ArrayRef,
+                ColumnName::new(["value", "leaf"]),
+                expected,
+            )
+        } else {
+            (column, column_name!("value"), expected)
+        };
+        let schema = ArrowSchema::new(vec![ArrowField::new(
+            "value",
+            column.data_type().clone(),
+            true,
+        )]);
+        let batch = RecordBatch::try_new(Arc::new(schema), vec![column])?;
+        let data = ArrowEngineData::new(batch.slice(offset, 4 - offset));
+        assert_eq!(data.is_null(&path)?, expected[offset..]);
+        Ok(())
+    }
+
+    #[cfg(feature = "declarative-plans")]
+    #[rstest]
+    #[case::struct_column(&["nested"], Ok([true, false, false, false]))]
+    #[case::inner_struct(&["nested", "inner"], Ok([false, true, false, false]))]
+    #[case::leaf(&["nested", "inner", "leaf"], Ok([false, false, true, false]))]
+    #[case::literal_dot(&["a.b"], Ok([false, false, true, false]))]
+    #[case::empty_path(&[], Err("path must not be empty"))]
+    #[case::missing(&["missing"], Err("field missing not found"))]
+    #[case::dot_is_not_separator(&["a", "b"], Err("field a not found"))]
+    #[case::missing_below_null_outer(&["nested", "missing"], Err("field missing not found"))]
+    #[case::missing_below_null_inner(
+        &["nested", "inner", "missing"], Err("field missing not found")
+    )]
+    #[case::non_struct_below_null(
+        &["nested", "inner", "leaf", "child"], Err("field leaf is not a struct")
+    )]
+    #[case::null_non_struct(&["a.b", "child"], Err("field a.b is not a struct"))]
+    fn test_is_null_nested(
+        #[case] path: &[&str],
+        #[case] expected: Result<[bool; 4], &str>,
+        #[values(0, 1, 4)] offset: usize,
+    ) -> KernelResult<()> {
+        let leaf: ArrayRef = Arc::new(Int32Array::from(vec![Some(1), Some(2), None, Some(4)]));
+        let inner = StructArray::try_new(
+            vec![ArrowField::new("leaf", ArrowDataType::Int32, true)].into(),
+            vec![Arc::clone(&leaf)],
+            Some(vec![true, false, true, true].into()),
+        )?;
+        let nested = StructArray::try_new(
+            vec![ArrowField::new("inner", inner.data_type().clone(), true)].into(),
+            vec![Arc::new(inner)],
+            Some(vec![false, true, true, true].into()),
+        )?;
+        let columns: Vec<ArrayRef> = vec![Arc::new(nested), leaf];
+        let fields: Vec<_> = ["nested", "a.b"]
+            .into_iter()
+            .zip(&columns)
+            .map(|(name, column)| ArrowField::new(name, column.data_type().clone(), true))
+            .collect();
+        let data = ArrowEngineData::new(
+            RecordBatch::try_new(Arc::new(ArrowSchema::new(fields)), columns)?
+                .slice(offset, 4 - offset),
+        );
+        let result = data.is_null(&ColumnName::new(path.iter().copied()));
+        match expected {
+            Ok(expected) => assert_eq!(result?, expected[offset..]),
+            Err(message) => assert_result_error_with_message(result, message),
+        }
+        Ok(())
+    }
+
     fn make_nested_batch() -> ArrowEngineData {
         let inner = ArrowField::new(
             "inner",
@@ -1615,7 +1751,7 @@ mod tests {
     #[case::utf8(Arc::new(StringArray::from(vec![Some("alice"), None, Some("charlie")])) as ArrayRef)]
     #[case::large_utf8(Arc::new(LargeStringArray::from(vec![Some("alice"), None, Some("charlie")])) as ArrayRef)]
     #[case::utf8_view(Arc::new(StringViewArray::from(vec![Some("alice"), None, Some("charlie")])) as ArrayRef)]
-    fn test_visit_rows_string_types(#[case] values: ArrayRef) -> DeltaResult<()> {
+    fn test_visit_rows_string_types(#[case] values: ArrayRef) -> KernelResult<()> {
         let batch = RecordBatch::try_new(
             Arc::new(ArrowSchema::new(vec![ArrowField::new(
                 "name",
@@ -1634,7 +1770,7 @@ mod tests {
                 &self,
             ) -> (&'static [ColumnName], &'static [DataType]) {
                 static NAMES: LazyLock<Vec<ColumnName>> =
-                    LazyLock::new(|| vec![ColumnName::new(["name"])]);
+                    LazyLock::new(|| vec![column_name!("name")]);
                 static TYPES: &[DataType] = &[DataType::STRING];
                 (&NAMES, TYPES)
             }
@@ -1642,7 +1778,7 @@ mod tests {
                 &mut self,
                 row_count: usize,
                 getters: &[&'a dyn GetData<'a>],
-            ) -> DeltaResult<()> {
+            ) -> KernelResult<()> {
                 for i in 0..row_count {
                     self.values
                         .push(getters[0].get_str(i, "name")?.map(|s| s.to_string()));
@@ -1652,7 +1788,7 @@ mod tests {
         }
 
         let mut visitor = Visitor { values: vec![] };
-        arrow_data.visit_rows(&[ColumnName::new(["name"])], &mut visitor)?;
+        arrow_data.visit_rows(&[column_name!("name")], &mut visitor)?;
         assert_eq!(
             visitor.values,
             vec![Some("alice".into()), None, Some("charlie".into())]
@@ -1662,7 +1798,7 @@ mod tests {
 
     /// visit_rows must accept LargeBinary columns when the visitor declares DataType::BINARY.
     #[test]
-    fn test_visit_rows_large_binary() -> DeltaResult<()> {
+    fn test_visit_rows_large_binary() -> KernelResult<()> {
         let batch = RecordBatch::try_new(
             Arc::new(ArrowSchema::new(vec![ArrowField::new(
                 "data",
@@ -1685,7 +1821,7 @@ mod tests {
                 &self,
             ) -> (&'static [ColumnName], &'static [DataType]) {
                 static NAMES: LazyLock<Vec<ColumnName>> =
-                    LazyLock::new(|| vec![ColumnName::new(["data"])]);
+                    LazyLock::new(|| vec![column_name!("data")]);
                 static TYPES: &[DataType] = &[DataType::BINARY];
                 (&NAMES, TYPES)
             }
@@ -1693,7 +1829,7 @@ mod tests {
                 &mut self,
                 row_count: usize,
                 getters: &[&'a dyn GetData<'a>],
-            ) -> DeltaResult<()> {
+            ) -> KernelResult<()> {
                 for i in 0..row_count {
                     self.values
                         .push(getters[0].get_binary(i, "data")?.map(|b| b.to_vec()));
@@ -1703,7 +1839,7 @@ mod tests {
         }
 
         let mut visitor = Visitor { values: vec![] };
-        arrow_data.visit_rows(&[ColumnName::new(["data"])], &mut visitor)?;
+        arrow_data.visit_rows(&[column_name!("data")], &mut visitor)?;
         assert_eq!(
             visitor.values,
             vec![Some(b"hello".to_vec()), None, Some(b"\x00\x01".to_vec())]
@@ -1713,7 +1849,7 @@ mod tests {
 
     /// visit_rows must accept ListView columns when the visitor declares a DataType::Array.
     #[test]
-    fn test_visit_rows_list_view() -> DeltaResult<()> {
+    fn test_visit_rows_list_view() -> KernelResult<()> {
         // Build a ListViewArray with string values: [["a", "b"], ["c"]]
         let values = Arc::new(StringArray::from(vec!["a", "b", "c"])) as ArrayRef;
         let field = Arc::new(ArrowField::new("item", ArrowDataType::Utf8, false));
@@ -1739,6 +1875,62 @@ mod tests {
                 &self,
             ) -> (&'static [ColumnName], &'static [DataType]) {
                 static NAMES: LazyLock<Vec<ColumnName>> =
+                    LazyLock::new(|| vec![column_name!("tags")]);
+                static TYPES: LazyLock<Vec<DataType>> =
+                    LazyLock::new(|| vec![ArrayType::new(DataType::STRING, false).into()]);
+                (&NAMES, &TYPES)
+            }
+            fn visit<'a>(
+                &mut self,
+                row_count: usize,
+                getters: &[&'a dyn GetData<'a>],
+            ) -> KernelResult<()> {
+                for i in 0..row_count {
+                    let list: ListItem<'_> = getters[0].get(i, "tags")?;
+                    self.values.push(list.materialize());
+                }
+                Ok(())
+            }
+        }
+
+        let mut visitor = Visitor { values: vec![] };
+        arrow_data.visit_rows(&[column_name!("tags")], &mut visitor)?;
+        assert_eq!(
+            visitor.values,
+            vec![
+                vec!["a".to_string(), "b".to_string()],
+                vec!["c".to_string()]
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_visit_rows_string_list() -> KernelResult<()> {
+        // [["a", "b"], ["c"]] as a plain List<Utf8>.
+        let values = Arc::new(StringArray::from(vec!["a", "b", "c"])) as ArrayRef;
+        let field = Arc::new(ArrowField::new("item", ArrowDataType::Utf8, false));
+        let offsets = OffsetBuffer::new(ScalarBuffer::from(vec![0i32, 2, 3]));
+        let list = ListArray::new(field, offsets, values, None);
+
+        let batch = RecordBatch::try_new(
+            Arc::new(ArrowSchema::new(vec![ArrowField::new(
+                "tags",
+                list.data_type().clone(),
+                false,
+            )])),
+            vec![Arc::new(list)],
+        )?;
+        let arrow_data = ArrowEngineData::new(batch);
+
+        struct Visitor {
+            values: Vec<Vec<String>>,
+        }
+        impl RowVisitor for Visitor {
+            fn selected_column_names_and_types(
+                &self,
+            ) -> (&'static [ColumnName], &'static [DataType]) {
+                static NAMES: LazyLock<Vec<ColumnName>> =
                     LazyLock::new(|| vec![ColumnName::new(["tags"])]);
                 static TYPES: LazyLock<Vec<DataType>> =
                     LazyLock::new(|| vec![ArrayType::new(DataType::STRING, false).into()]);
@@ -1748,7 +1940,7 @@ mod tests {
                 &mut self,
                 row_count: usize,
                 getters: &[&'a dyn GetData<'a>],
-            ) -> DeltaResult<()> {
+            ) -> KernelResult<()> {
                 for i in 0..row_count {
                     let list: ListItem<'_> = getters[0].get(i, "tags")?;
                     self.values.push(list.materialize());
@@ -1767,5 +1959,238 @@ mod tests {
             ]
         );
         Ok(())
+    }
+
+    /// Outer visitor that collects each row's element `n`s via the struct-list getter. The declared
+    /// element type is a parameter so a test can mis-declare it.
+    #[derive(Default)]
+    struct StructListVisitor {
+        per_row: Vec<Vec<Option<i32>>>,
+    }
+
+    impl RowVisitor for StructListVisitor {
+        fn selected_column_names_and_types(&self) -> (&'static [ColumnName], &'static [DataType]) {
+            static NT: LazyLock<ColumnNamesAndTypes> = LazyLock::new(|| {
+                let element = schema! { not_null "n": INTEGER };
+                (
+                    vec![ColumnName::new(["items"])],
+                    vec![ArrayType::new(element, false).into()],
+                )
+                    .into()
+            });
+            NT.as_ref()
+        }
+        fn visit<'a>(
+            &mut self,
+            row_count: usize,
+            getters: &[&'a dyn GetData<'a>],
+        ) -> KernelResult<()> {
+            for i in 0..row_count {
+                let mut inner = CollectNVisitor::default();
+                getters[0]
+                    .get_struct_list(i, "items")?
+                    .expect("non-null struct list")
+                    .visit_with(&mut inner)?;
+                self.per_row.push(inner.values);
+            }
+            Ok(())
+        }
+    }
+
+    /// Wrap a single `items` column in an `ArrowEngineData`.
+    fn engine_data_with_items(items: ArrayRef) -> KernelResult<ArrowEngineData> {
+        let batch = RecordBatch::try_new(
+            Arc::new(ArrowSchema::new(vec![ArrowField::new(
+                "items",
+                items.data_type().clone(),
+                false,
+            )])),
+            vec![items],
+        )?;
+        Ok(ArrowEngineData::new(batch))
+    }
+
+    /// Every list encoding must route through the struct-list branch of `extract_leaf_column` and
+    /// resolve the same element ranges, including the view flavors whose rows are laid out back to
+    /// front and separated only by their sizes buffer.
+    #[rstest]
+    fn test_visit_rows_struct_list_all_flavors(
+        #[values(
+            ListFlavor::List,
+            ListFlavor::LargeList,
+            ListFlavor::ListView,
+            ListFlavor::LargeListView
+        )]
+        flavor: ListFlavor,
+    ) -> KernelResult<()> {
+        let items = struct_list_fixture_as(&[&[1, 2], &[3]], flavor);
+        let arrow_data = engine_data_with_items(items)?;
+
+        let mut visitor = StructListVisitor::default();
+        arrow_data.visit_rows(&[ColumnName::new(["items"])], &mut visitor)?;
+        assert_eq!(visitor.per_row, vec![vec![Some(1), Some(2)], vec![Some(3)]]);
+        Ok(())
+    }
+
+    /// An `array<struct>` declaring nullable elements is rejected when getters are extracted, where
+    /// the offending column can still be named.
+    #[test]
+    fn test_visit_rows_struct_list_nullable_elements_rejected() -> KernelResult<()> {
+        let arrow_data =
+            engine_data_with_items(struct_list_fixture_as(&[&[1, 2]], ListFlavor::List))?;
+
+        struct NullableElementVisitor;
+        impl RowVisitor for NullableElementVisitor {
+            fn selected_column_names_and_types(
+                &self,
+            ) -> (&'static [ColumnName], &'static [DataType]) {
+                static NT: LazyLock<ColumnNamesAndTypes> = LazyLock::new(|| {
+                    let element = schema! { not_null "n": INTEGER };
+                    (
+                        vec![ColumnName::new(["items"])],
+                        // contains_null = true
+                        vec![ArrayType::new(element, true).into()],
+                    )
+                        .into()
+                });
+                NT.as_ref()
+            }
+            fn visit<'a>(&mut self, _: usize, _: &[&'a dyn GetData<'a>]) -> KernelResult<()> {
+                panic!("visit must not be reached");
+            }
+        }
+
+        let err = arrow_data
+            .visit_rows(&[ColumnName::new(["items"])], &mut NullableElementVisitor)
+            .expect_err("nullable elements are not visitable");
+        assert!(err.to_string().contains("nullable elements"), "{err}");
+        Ok(())
+    }
+
+    /// Collects one int leaf, declaring whatever columns and types it is constructed with so a test
+    /// can deliberately request an absent or mistyped element field.
+    struct LeafCollector {
+        declared: &'static LazyLock<ColumnNamesAndTypes>,
+        collected: Vec<Option<i32>>,
+    }
+
+    impl RowVisitor for LeafCollector {
+        fn selected_column_names_and_types(&self) -> (&'static [ColumnName], &'static [DataType]) {
+            self.declared.as_ref()
+        }
+        fn visit<'a>(
+            &mut self,
+            row_count: usize,
+            getters: &[&'a dyn GetData<'a>],
+        ) -> KernelResult<()> {
+            for i in 0..row_count {
+                self.collected.push(getters[0].get_int(i, "leaf")?);
+            }
+            Ok(())
+        }
+    }
+
+    fn nt(name: ColumnName, data_type: DataType) -> ColumnNamesAndTypes {
+        (vec![name], vec![data_type]).into()
+    }
+
+    static NESTED_ELEMENT_PATH: LazyLock<ColumnNamesAndTypes> =
+        LazyLock::new(|| nt(ColumnName::new(["inner", "deep"]), DataType::INTEGER));
+    static ABSENT_ELEMENT_COLUMN: LazyLock<ColumnNamesAndTypes> =
+        LazyLock::new(|| nt(ColumnName::new(["nope"]), DataType::INTEGER));
+    static MISTYPED_ELEMENT_COLUMN: LazyLock<ColumnNamesAndTypes> =
+        LazyLock::new(|| nt(ColumnName::new(["n"]), DataType::STRING));
+
+    /// A nested visitor's columns resolve against the element struct's schema, not the outer row's,
+    /// so a multi-segment element path must resolve while an absent or mistyped one must error.
+    #[rstest]
+    #[case::nested_path(&NESTED_ELEMENT_PATH, None)]
+    #[case::absent_column(&ABSENT_ELEMENT_COLUMN, Some("nope"))]
+    #[case::type_mismatch(&MISTYPED_ELEMENT_COLUMN, Some("n"))]
+    fn test_struct_list_element_schema_resolution(
+        #[case] declared: &'static LazyLock<ColumnNamesAndTypes>,
+        #[case] expect_err_containing: Option<&str>,
+    ) -> KernelResult<()> {
+        // Elements are `struct<n: int, inner: struct<deep: int>>`, so a multi-segment element path
+        // has something to resolve against.
+        let deep = Arc::new(Int32Array::from(vec![10, 20])) as ArrayRef;
+        let inner = Arc::new(StructArray::from(vec![(
+            Arc::new(ArrowField::new("deep", ArrowDataType::Int32, false)),
+            deep,
+        )])) as ArrayRef;
+        let elements = StructArray::from(vec![
+            (
+                Arc::new(ArrowField::new("n", ArrowDataType::Int32, false)),
+                Arc::new(Int32Array::from(vec![1, 2])) as ArrayRef,
+            ),
+            (
+                Arc::new(ArrowField::new("inner", inner.data_type().clone(), false)),
+                inner,
+            ),
+        ]);
+
+        // Wrap the element structs in a single-row list so they are visited via the public
+        // `get_struct_list` -> `visit_with` path, which exposes no offsets.
+        let element_field = Arc::new(ArrowField::new("item", elements.data_type().clone(), false));
+        let list = ListArray::new(
+            element_field,
+            OffsetBuffer::from_lengths([elements.len()]),
+            Arc::new(elements),
+            None,
+        );
+
+        let mut visitor = LeafCollector {
+            declared,
+            collected: vec![],
+        };
+        let result = list
+            .get_struct_list(0, "elements")?
+            .expect("present struct list")
+            .visit_with(&mut visitor);
+        match expect_err_containing {
+            None => {
+                result?;
+                assert_eq!(visitor.collected, vec![Some(10), Some(20)]);
+            }
+            Some(needle) => {
+                let err = result.expect_err("element schema resolution must fail");
+                assert!(err.to_string().contains(needle), "{err}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_apply_selection_vector_shorter_than_data_keeps_trailing_rows() -> KernelResult<()> {
+        let data = string_array_to_engine_data(StringArray::from(vec!["a", "b", "c"]));
+        let filtered = data.apply_selection_vector(vec![false])?;
+        let batch = extract_record_batch(filtered.as_ref())?;
+        let column = batch.column(0).as_string::<i32>();
+        let values: Vec<_> = column.iter().flatten().collect();
+        assert_eq!(values, ["b", "c"]);
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::empty(vec![])]
+    #[case::shorter_all_true(vec![true])]
+    #[case::all_true(vec![true, true, true])]
+    fn test_apply_selection_vector_selecting_all_rows_returns_data_unfiltered(
+        #[case] selection_vector: Vec<bool>,
+    ) -> KernelResult<()> {
+        let data = string_array_to_engine_data(StringArray::from(vec!["a", "b", "c"]));
+        let column = extract_record_batch(data.as_ref())?.column(0).clone();
+        let filtered = data.apply_selection_vector(selection_vector)?;
+        let batch = extract_record_batch(filtered.as_ref())?;
+        assert_eq!(batch.num_rows(), 3);
+        assert!(Arc::ptr_eq(batch.column(0), &column));
+        Ok(())
+    }
+
+    #[test]
+    fn test_apply_selection_vector_longer_than_data_returns_error() {
+        let data = string_array_to_engine_data(StringArray::from(vec!["a", "b"]));
+        let result = data.apply_selection_vector(vec![true, true, true]);
+        assert_result_error_with_message(result, "Selection vector is larger than data length");
     }
 }
