@@ -19,7 +19,8 @@ use crate::{DeltaResult, Engine, EngineData, Error};
 impl LogSegment {
     /// Check that the replay base has both actions independently of any CRC. Protocol and
     /// Metadata replacements cannot remove either action, so checking the checkpoint or commit
-    /// zero is enough to prove presence without replaying the commit tail.
+    /// zero is enough to prove presence without replaying the commit tail. A read or decode error
+    /// is distinct from a readable base that lacks an action. No CRC values are compared here.
     pub(crate) fn has_protocol_metadata_anchor(&self, engine: &dyn Engine) -> DeltaResult<bool> {
         let schema = pm_schema();
         let (metadata, protocol) = if self.checkpoint_version.is_some() {

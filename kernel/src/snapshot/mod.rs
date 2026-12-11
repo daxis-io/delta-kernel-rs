@@ -179,9 +179,10 @@ impl Snapshot {
         })
     }
 
-    /// Create a new [`Snapshot`] from a freshly-listed [`LogSegment`]. A CRC can supply Protocol
-    /// and Metadata only after the retained checkpoint or commit zero proves both actions exist.
-    /// If the replay base is incomplete or there is no usable CRC, reconcile the log directly.
+    /// Create a snapshot from a freshly listed segment. Before using a CRC, independently check
+    /// for Protocol and Metadata in the retained checkpoint or commit zero. This checks presence,
+    /// not equality with the CRC. If either action is absent, reconcile the log without the CRC.
+    /// If the base cannot be read or decoded, propagate the underlying error.
     #[instrument(err, fields(version, operation_id = %metric_context.operation_id, correlation_id = metric_context.correlation_id.as_deref().unwrap_or("")), skip(engine))]
     fn try_new_from_log_segment(
         location: Url,
@@ -192,10 +193,16 @@ impl Snapshot {
     ) -> DeltaResult<Self> {
         // Step 1: read the latest on-disk CRC and, if usable, advance it to the end version
         //         (or use it as-is when already there) per `incremental_replay`.
-        let base_crc = match log_segment.read_latest_crc(engine) {
-            Some(crc) if log_segment.has_protocol_metadata_anchor(engine)? => Some(crc),
-            _ => None,
-        };
+        let mut base_crc = log_segment.read_latest_crc(engine);
+        if let Some(crc) = &base_crc {
+            if !log_segment.has_protocol_metadata_anchor(engine)? {
+                debug!(
+                    crc_version = crc.version,
+                    "Ignoring CRC on fresh open because the replay base lacks protocol or metadata"
+                );
+                base_crc = None;
+            }
+        }
         let crc_at_version = log_segment.try_build_crc_within_budget(
             engine,
             base_crc.as_ref(),

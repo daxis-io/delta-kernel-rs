@@ -18,10 +18,12 @@ use crate::crc::{
     SetTransactionState,
 };
 use crate::engine::sync::SyncEngine;
+use crate::metrics::{MeteredDeltaEngine, MetricEvent};
 use crate::object_store::memory::InMemory;
 use crate::object_store::ObjectStoreExt as _;
 use crate::path::ParsedLogPath;
 use crate::snapshot::{IncrementalReplay, SnapshotBuilder, SnapshotRef};
+use crate::utils::test_utils::{install_thread_local_metrics_reporter, CapturingReporter};
 use crate::utils::FoldWithOption as _;
 use crate::{DeltaResult, Engine, Error, Snapshot};
 
@@ -574,25 +576,34 @@ async fn test_get_p_m_from_delta_after_checkpoint() {
 #[tokio::test]
 async fn test_fresh_open_crc_cannot_supply_missing_log_action(
     #[case] missing: &str,
-    #[values(Some(0), Some(1), None)] at: Option<u64>,
+    #[values((0, Some(0)), (0, Some(1)), (0, None), (1, Some(1)), (1, None))] request: (
+        u64,
+        Option<u64>,
+    ),
 ) {
+    let (crc_version, at) = request;
+    let file_sizes = if crc_version == 0 {
+        &[][..]
+    } else {
+        &[100][..]
+    };
     let mut damaged = create_table_actions();
     damaged.retain(|action| action.get(missing).is_none());
     let broken = CrcReadTest::new()
         .commit(0, damaged)
-        .crc(0, protocol_a(), metadata_a(), None)
+        .crc_with_files(crc_version, protocol_a(), metadata_a(), None, file_sizes)
         .commit(1, [add("a", 100)])
         .build()
         .await;
     let repaired = CrcReadTest::new()
         .commit(0, create_table_actions())
-        .crc(0, protocol_a(), metadata_a(), None)
+        .crc_with_files(crc_version, protocol_a(), metadata_a(), None, file_sizes)
         .commit(1, [add("a", 100)])
         .build()
         .await;
 
-    // Only commit zero has a CRC. Exact v0 uses it as-is, while exact/latest v1 can seed
-    // P&M replay even with CRC advancement disabled.
+    // Before the anchor check, a target-version CRC bypassed P&M replay and a stale CRC seeded
+    // it even with advancement disabled. Neither is evidence that commit zero has both actions.
     for mode in [IncrementalReplay::Disabled, IncrementalReplay::Unlimited] {
         let err = Snapshot::builder_for(broken.url.clone())
             .with_incremental_crc_replay(mode)
@@ -613,7 +624,7 @@ async fn test_fresh_open_crc_cannot_supply_missing_log_action(
         assert_eq!(snapshot.table_configuration().metadata(), &metadata_a());
         assert_eq!(
             snapshot.crc().map(|c| c.version),
-            (version == 0 || mode == IncrementalReplay::Unlimited).then_some(version)
+            (version == crc_version || mode == IncrementalReplay::Unlimited).then_some(version)
         );
     }
 }
@@ -627,6 +638,262 @@ async fn test_fresh_open_replays_tail_if_crc_anchor_is_incomplete() {
         .build()
         .await
         .assert_p_m(None, &protocol_b(), &metadata_b());
+}
+
+#[rstest]
+#[case::protocol("protocol")]
+#[case::metadata("metaData")]
+#[tokio::test]
+async fn test_fresh_open_crc_cannot_supply_missing_checkpoint_action(
+    #[case] missing: &str,
+    #[values(1, 2)] crc_version: u64,
+    #[values(false, true)] repair: bool,
+) {
+    let store = Arc::new(InMemory::new());
+    let engine = SyncEngine::new_with_store(store.clone());
+    let root = Url::parse("memory:///").unwrap();
+    let checkpoint_protocol =
+        Protocol::try_new_modern(["v2Checkpoint"], ["v2Checkpoint", "domainMetadata"]).unwrap();
+    let actions = [
+        protocol(checkpoint_protocol),
+        metadata(metadata_a()),
+        json!({"checkpointMetadata": {"version": 1}}),
+        domain_metadata("fixture", "from-checkpoint"),
+        add("checkpoint.parquet", 10),
+    ];
+    let checkpoint = actions
+        .iter()
+        .filter(|action| action.get(missing).is_none())
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+    put(
+        &store,
+        1,
+        "checkpoint.00000000-0000-0000-0000-000000000000.json",
+        &checkpoint,
+    )
+    .await;
+    let mut tail = add("tail.parquet", 20).to_string();
+    if repair {
+        let action = actions.iter().find(|a| a.get(missing).is_some()).unwrap();
+        tail.push_str(&format!("\n{action}"));
+    }
+    put(&store, 2, "json", &tail).await;
+    let open = |at, mode| {
+        Snapshot::builder_for(root.clone())
+            .with_incremental_crc_replay(mode)
+            .fold_with(at, SnapshotBuilder::at_version)
+            .build(&engine)
+    };
+    let control = repair.then(|| open(Some(2), IncrementalReplay::Disabled).unwrap());
+    let mut crc = crc_json(&protocol_b(), &metadata_b(), None, &[999]);
+    crc["domainMetadata"] = json!([domain_metadata("fixture", "from-checksum")["domainMetadata"]]);
+    put(&store, crc_version, "crc", &crc.to_string()).await;
+    let disk_crc = try_read_crc_file(
+        &engine,
+        &ParsedLogPath::create_parsed_crc(&root, crc_version),
+    )
+    .unwrap();
+    assert_eq!(disk_crc.file_stats().unwrap().table_size_bytes(), 999);
+    assert_eq!(
+        disk_crc.domain_metadata_state.expect_complete()["fixture"].configuration(),
+        "from-checksum"
+    );
+
+    for mode in [IncrementalReplay::Disabled, IncrementalReplay::Unlimited] {
+        for at in [Some(1), Some(2), None] {
+            let result = open(at, mode);
+            if let Some(control) = control.as_ref().filter(|_| at != Some(1)) {
+                let snapshot = result.unwrap();
+                assert_eq!(snapshot.version(), 2);
+                let p_m = snapshot.table_configuration();
+                assert_eq!(p_m.protocol(), control.table_configuration().protocol());
+                assert_eq!(p_m.metadata(), control.table_configuration().metadata());
+                assert!(snapshot.crc().is_none());
+                assert!(snapshot.get_file_stats_if_present().is_none());
+                for snapshot in [control, &snapshot] {
+                    assert_eq!(
+                        snapshot
+                            .get_domain_metadata("fixture", &engine)
+                            .unwrap()
+                            .as_deref(),
+                        Some("from-checkpoint")
+                    );
+                    let mut files = Vec::new();
+                    let scan = snapshot.clone().scan_builder().build().unwrap();
+                    for batch in scan.scan_metadata(&engine).unwrap() {
+                        files = batch
+                            .unwrap()
+                            .visit_scan_files(files, |files, f| {
+                                files.push((f.path, f.size));
+                            })
+                            .unwrap();
+                    }
+                    files.sort();
+                    assert_eq!(
+                        files,
+                        [
+                            ("checkpoint.parquet".into(), 10),
+                            ("tail.parquet".into(), 20)
+                        ]
+                    );
+                }
+            } else {
+                let err = result.unwrap_err();
+                assert!(
+                    matches!(
+                        (missing, &err),
+                        ("protocol", Error::MissingProtocol) | ("metaData", Error::MissingMetadata)
+                    ),
+                    "{at:?} {mode:?}: {err:?}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_fresh_open_crc_propagates_corrupt_checkpoint_error() {
+    let store = Arc::new(InMemory::new());
+    put(&store, 1, "checkpoint.parquet", "not a parquet file").await;
+    let commit = format!("{}\n{}", protocol(protocol_a()), metadata(metadata_a()));
+    put(&store, 2, "json", &commit).await;
+    let crc = crc_json(&protocol_a(), &metadata_a(), None, &[]).to_string();
+    put(&store, 1, "crc", &crc).await;
+    put(&store, 2, "crc", &crc).await;
+    let engine = SyncEngine::new_with_store(store);
+    for version in [1, 2] {
+        let err = Snapshot::builder_for(Url::parse("memory:///").unwrap())
+            .at_version(version)
+            .build(&engine)
+            .unwrap_err();
+        assert!(matches!(err, Error::Parquet(_)), "{err:?}");
+    }
+}
+
+#[tokio::test]
+async fn test_fresh_open_crc_does_not_replace_missing_genesis() {
+    let built = CrcReadTest::new()
+        .commit(1, [add("a", 100)])
+        .crc_with_files(1, protocol_a(), metadata_a(), None, &[100])
+        .build()
+        .await;
+    for at in [Some(1), None] {
+        let err = Snapshot::builder_for(built.url.clone())
+            .fold_with(at, SnapshotBuilder::at_version)
+            .build(&built.engine)
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::Generic(ref msg)
+            if msg == "Expected snapshot history from version 0 without a checkpoint, found first commit at version 1"),
+            "{err:?}"
+        );
+    }
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_fresh_open_valid_crc_reads_one_genesis_file(#[values(false, true)] bad_hint: bool) {
+    let store = Arc::new(InMemory::new());
+    let genesis = create_table_actions()
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+    put(&store, 0, "json", &genesis).await;
+    for v in 1..=32 {
+        put(
+            &store,
+            v,
+            "json",
+            &add(&format!("{v}.parquet"), 100).to_string(),
+        )
+        .await;
+    }
+    put(
+        &store,
+        32,
+        "crc",
+        &crc_json(&protocol_a(), &metadata_a(), None, &[100; 32]).to_string(),
+    )
+    .await;
+    if bad_hint {
+        store
+            .put(
+                &"_delta_log/_last_checkpoint".into(),
+                r#"{"version":999,"size":1}"#.into(),
+            )
+            .await
+            .unwrap();
+    }
+    let engine = MeteredDeltaEngine::new(Arc::new(SyncEngine::new_with_store(store)));
+    let reporter = Arc::new(CapturingReporter::default());
+    let _guard = install_thread_local_metrics_reporter(reporter.clone());
+    let builder = Snapshot::builder_for(Url::parse("memory:///").unwrap());
+    // The contradictory hint is exercised through latest listing, not time travel.
+    let snapshot = if bad_hint {
+        builder
+    } else {
+        builder.at_version(32)
+    }
+    .build(&engine)
+    .unwrap();
+    assert_eq!(snapshot.version(), 32);
+    assert_eq!(
+        snapshot.get_file_stats_if_present().unwrap().num_files(),
+        32
+    );
+    let requested = reporter
+        .events()
+        .iter()
+        .fold((0, 0), |(files, bytes), event| match event {
+            MetricEvent::JsonReadCompleted(event) => {
+                (files + event.num_files, bytes + event.bytes_read)
+            }
+            _ => (files, bytes),
+        });
+    assert_eq!(requested, (1, genesis.len() as u64));
+}
+
+#[tokio::test]
+async fn test_fresh_open_crc_with_retained_multipart_checkpoint() {
+    let store = Arc::new(InMemory::new());
+    for part in 1..=5 {
+        let name = format!("00000000000000000001.checkpoint.{part:010}.0000000005.parquet");
+        let path = format!("./tests/data/parquet_row_group_skipping/_delta_log/{name}");
+        store
+            .put(
+                &format!("_delta_log/{name}").into(),
+                std::fs::read(path).unwrap().into(),
+            )
+            .await
+            .unwrap();
+    }
+    let engine = SyncEngine::new_with_store(store);
+    let root = Url::parse("memory:///").unwrap();
+    let control = Snapshot::builder_for(root.clone()).build(&engine).unwrap();
+    let crc = control
+        .log_segment()
+        .build_crc_from_checkpoint(&engine)
+        .unwrap()
+        .unwrap();
+    let crc_path = ParsedLogPath::create_parsed_crc(&root, 1);
+    try_write_crc_file(&engine, &crc_path.location.location, &crc).unwrap();
+    let snapshot = Snapshot::builder_for(root)
+        .at_version(1)
+        .build(&engine)
+        .unwrap();
+    assert_eq!(
+        snapshot.table_configuration().protocol(),
+        control.table_configuration().protocol()
+    );
+    assert_eq!(
+        snapshot.table_configuration().metadata(),
+        control.table_configuration().metadata()
+    );
+    let stats = snapshot.get_file_stats_if_present().unwrap();
+    assert_eq!((stats.num_files(), stats.table_size_bytes()), (1, 4959));
 }
 
 #[tokio::test]
