@@ -113,6 +113,10 @@ pub(crate) struct LogSegment {
     /// The set of log files found during listing.
     pub listed: LogSegmentFiles,
 
+    /// CRC versions rejected by this snapshot lineage. Keep the listing intact so a rejected
+    /// file still counts as physically present. Version identifies an immutable CRC at this root.
+    pub(crate) rejected_crc_versions: Vec<Version>,
+
     /// The retained `_last_checkpoint` hint, if one was read when this segment was built. The hint
     /// may describe a different checkpoint than the one this segment selected, so for validated
     /// access use [`Self::checkpoint_hint`] (and the [`Self::checkpoint_hint_schema`] /
@@ -186,6 +190,7 @@ impl LogSegment {
             checkpoint_version: None,
             log_root,
             last_checkpoint_metadata: None,
+            rejected_crc_versions: Vec::new(),
             listed: LogSegmentFiles {
                 max_published_version: Some(commit_file.version),
                 latest_commit_file: Some(commit_file.clone()),
@@ -246,6 +251,7 @@ impl LogSegment {
             log_root,
             last_checkpoint_metadata,
             listed: listed_files,
+            rejected_crc_versions: Vec::new(),
         };
 
         info!(segment = %log_segment.summary());
@@ -1123,6 +1129,7 @@ impl LogSegment {
             checkpoint_version: None,
             log_root: self.log_root.clone(),
             last_checkpoint_metadata: None,
+            rejected_crc_versions: Vec::new(),
             listed: LogSegmentFiles {
                 ascending_commit_files: commits,
                 ascending_compaction_files: compactions,

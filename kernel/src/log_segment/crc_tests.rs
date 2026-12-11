@@ -22,7 +22,7 @@ use crate::metrics::{MeteredDeltaEngine, MetricEvent};
 use crate::object_store::memory::InMemory;
 use crate::object_store::ObjectStoreExt as _;
 use crate::path::ParsedLogPath;
-use crate::snapshot::{IncrementalReplay, SnapshotBuilder, SnapshotRef};
+use crate::snapshot::{ChecksumWriteResult, IncrementalReplay, SnapshotBuilder, SnapshotRef};
 use crate::utils::test_utils::{install_thread_local_metrics_reporter, CapturingReporter};
 use crate::utils::FoldWithOption as _;
 use crate::{DeltaResult, Engine, Error, Snapshot};
@@ -641,6 +641,209 @@ async fn test_fresh_open_replays_tail_if_crc_anchor_is_incomplete() {
 }
 
 #[rstest]
+#[case::outside_refresh_listing(0)]
+#[case::relisted_on_refresh(1)]
+#[tokio::test]
+async fn test_rejected_crc_stays_rejected_on_refresh_and_write(
+    #[case] rejected_version: u64,
+    #[values(false, true)] missing_protocol: bool,
+) {
+    let store = Arc::new(InMemory::new());
+    let built = BuiltCrcTest {
+        engine: SyncEngine::new_with_store(store.clone()),
+        url: Url::parse("memory:///").unwrap(),
+    };
+    let checkpoint_suffix = "checkpoint.00000000-0000-0000-0000-000000000000.json";
+    let actual_protocol =
+        Protocol::try_new_modern(["v2Checkpoint"], ["v2Checkpoint", "domainMetadata"]).unwrap();
+    let checkpoint = |version, actions: &[Value]| {
+        std::iter::once(json!({"checkpointMetadata": {"version": version}}))
+            .chain(actions.iter().cloned())
+            .map(|a| a.to_string())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let checkpoint_file = add("checkpoint.parquet", 10);
+    let domain = domain_metadata("fixture", "actual");
+    let (present, repair) = if missing_protocol {
+        (metadata(metadata_a()), protocol(actual_protocol.clone()))
+    } else {
+        (protocol(actual_protocol.clone()), metadata(metadata_a()))
+    };
+    put(
+        &store,
+        0,
+        checkpoint_suffix,
+        &checkpoint(0, &[present, domain.clone(), checkpoint_file.clone()]),
+    )
+    .await;
+    let write = commit_info("WRITE", None);
+    let first_add = add("first.parquet", 20);
+    let second_add = add("second.parquet", 30);
+    put(
+        &store,
+        1,
+        "json",
+        &format!("{write}\n{repair}\n{first_add}"),
+    )
+    .await;
+    put(&store, 2, "json", &format!("{write}\n{second_add}")).await;
+    let (control_v1, _) = built.snapshot_at(Some(1));
+    let (control_v2, _) = built.snapshot_at(Some(2));
+
+    let mut crc = crc_json(&actual_protocol, &metadata_a(), None, &[999]);
+    crc["domainMetadata"] = json!([domain_metadata("fixture", "rejected")["domainMetadata"]]);
+    let rejected_bytes = crc.to_string();
+    put(&store, rejected_version, "crc", &rejected_bytes).await;
+
+    let (fresh, _) = built.snapshot_at_with_replay(Some(1), IncrementalReplay::Unlimited);
+    assert!(fresh.crc().is_none());
+    let update = |snapshot, version| {
+        Snapshot::builder_from(snapshot)
+            .at_version(version)
+            .with_incremental_crc_replay(IncrementalReplay::Unlimited)
+            .build(&built.engine)
+            .unwrap()
+    };
+    assert!(Arc::ptr_eq(&fresh, &update(fresh.clone(), 1)));
+    let refreshed = update(fresh.clone(), 2);
+    assert_eq!(
+        refreshed
+            .get_file_stats_if_present()
+            .map(|s| s.table_size_bytes()),
+        None
+    );
+    assert_eq!(
+        refreshed
+            .get_domain_metadata("fixture", &built.engine)
+            .unwrap(),
+        control_v2
+            .get_domain_metadata("fixture", &built.engine)
+            .unwrap()
+    );
+
+    let assert_written_matches_replay = |snapshot: &SnapshotRef, control: &SnapshotRef| {
+        let (result, written) = snapshot.write_checksum(&built.engine).unwrap();
+        assert!(matches!(result, ChecksumWriteResult::Written));
+        let mut files = Vec::new();
+        for batch in control
+            .clone()
+            .scan_builder()
+            .build()
+            .unwrap()
+            .scan_metadata(&built.engine)
+            .unwrap()
+        {
+            files = batch
+                .unwrap()
+                .visit_scan_files(files, |files, f| files.push(f.size))
+                .unwrap();
+        }
+        let actual = built.read_crc_at(snapshot.version()).unwrap();
+        assert_eq!(&actual.metadata, control.table_configuration().metadata());
+        assert_eq!(&actual.protocol, control.table_configuration().protocol());
+        let stats = written.get_file_stats_if_present().unwrap();
+        assert_eq!(stats.table_size_bytes(), files.iter().sum::<i64>());
+        assert_eq!(stats.num_files(), files.len() as i64);
+        assert_eq!(actual.file_stats(), Some(&stats));
+        assert_eq!(
+            written
+                .get_domain_metadata("fixture", &built.engine)
+                .unwrap(),
+            control
+                .get_domain_metadata("fixture", &built.engine)
+                .unwrap()
+        );
+        assert_eq!(
+            actual.domain_metadata_state.expect_complete()["fixture"].configuration(),
+            "actual"
+        );
+    };
+    if rejected_version == 1 {
+        let (result, unchanged) = fresh.write_checksum(&built.engine).unwrap();
+        assert!(matches!(result, ChecksumWriteResult::AlreadyExists));
+        assert!(Arc::ptr_eq(&fresh, &unchanged));
+        // A checkpoint at the existing version may relist the rejected CRC, but not revive it.
+        put(
+            &store,
+            1,
+            checkpoint_suffix,
+            &checkpoint(
+                1,
+                &[
+                    protocol(actual_protocol.clone()),
+                    metadata(metadata_a()),
+                    domain.clone(),
+                    checkpoint_file.clone(),
+                    first_add.clone(),
+                ],
+            ),
+        )
+        .await;
+        assert!(update(fresh.clone(), 2)
+            .get_file_stats_if_present()
+            .is_none());
+    } else {
+        assert_written_matches_replay(&fresh, &control_v1);
+    }
+    assert_written_matches_replay(&refreshed, &control_v2);
+    assert_eq!(
+        store
+            .get(&delta_path_for_version(rejected_version, "crc"))
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap(),
+        rejected_bytes.as_bytes()
+    );
+
+    // The new v2 CRC was independently reconstructed and may be picked up by a refresh.
+    let accepted = update(fresh.clone(), 2);
+    assert_eq!(
+        accepted
+            .get_file_stats_if_present()
+            .unwrap()
+            .table_size_bytes(),
+        60
+    );
+
+    // A checkpoint ahead of the original snapshot goes through fresh construction.
+    put(
+        &store,
+        3,
+        checkpoint_suffix,
+        &checkpoint(
+            3,
+            &[
+                protocol(actual_protocol.clone()),
+                metadata(metadata_a()),
+                domain,
+                checkpoint_file,
+                first_add,
+                second_add,
+            ],
+        ),
+    )
+    .await;
+    put(
+        &store,
+        3,
+        "crc",
+        &crc_json(&actual_protocol, &metadata_a(), None, &[10, 20, 30]).to_string(),
+    )
+    .await;
+    let from_checkpoint = update(fresh, 3);
+    assert_eq!(
+        from_checkpoint
+            .get_file_stats_if_present()
+            .unwrap()
+            .table_size_bytes(),
+        60
+    );
+}
+
+#[rstest]
 #[case::protocol("protocol")]
 #[case::metadata("metaData")]
 #[tokio::test]
@@ -875,7 +1078,7 @@ async fn test_fresh_open_crc_with_retained_multipart_checkpoint() {
     let control = Snapshot::builder_for(root.clone()).build(&engine).unwrap();
     let crc = control
         .log_segment()
-        .build_crc_from_checkpoint(&engine)
+        .build_crc_from_checkpoint(&engine, None)
         .unwrap()
         .unwrap();
     let crc_path = ParsedLogPath::create_parsed_crc(&root, 1);
@@ -915,7 +1118,7 @@ async fn test_fresh_open_crc_with_retained_classic_checkpoint() {
     let (checkpoint, _) = built.snapshot_at(Some(2));
     let crc = checkpoint
         .log_segment()
-        .build_crc_from_checkpoint(&built.engine)
+        .build_crc_from_checkpoint(&built.engine, None)
         .unwrap()
         .unwrap();
     let crc_path = ParsedLogPath::create_parsed_crc(&built.url, 2);

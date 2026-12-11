@@ -186,7 +186,7 @@ impl Snapshot {
     #[instrument(err, fields(version, operation_id = %metric_context.operation_id, correlation_id = metric_context.correlation_id.as_deref().unwrap_or("")), skip(engine))]
     fn try_new_from_log_segment(
         location: Url,
-        log_segment: LogSegment,
+        mut log_segment: LogSegment,
         engine: &dyn Engine,
         metric_context: SnapshotLoadMetricContext,
         incremental_replay: IncrementalReplay,
@@ -200,6 +200,7 @@ impl Snapshot {
                     crc_version = crc.version,
                     "Ignoring CRC on fresh open because the replay base lacks protocol or metadata"
                 );
+                log_segment.rejected_crc_versions.push(crc.version);
                 base_crc = None;
             }
         }
@@ -989,7 +990,7 @@ impl Snapshot {
                 // at the checkpoint version and returns None when ICT is disabled, or errors when
                 // it is enabled but unreadable.
                 let mut crc = log_segment
-                    .build_crc_from_checkpoint(engine)?
+                    .build_crc_from_checkpoint(engine, None)?
                     .ok_or_else(|| unresolved_crc("checkpoint is missing protocol or metadata"))?;
                 crc.in_commit_timestamp_opt = self.get_in_commit_timestamp(engine)?;
                 return Ok(Arc::new(crc));
@@ -1005,8 +1006,11 @@ impl Snapshot {
                 delta.is_incremental_safe,
                 unresolved_crc("commits after the checkpoint are not incremental-safe")
             );
+            // A fresh open can reconcile an incomplete checkpoint with real tail actions.
+            // Use those same actions to reconstruct a CRC instead of importing a rejected base.
+            let repair = (!log_segment.rejected_crc_versions.is_empty()).then_some(&delta);
             let base = log_segment
-                .build_crc_from_checkpoint(engine)?
+                .build_crc_from_checkpoint(engine, repair)?
                 .ok_or_else(|| unresolved_crc("checkpoint is missing protocol or metadata"))?;
             // The tail delta carries v_end's ICT, which `apply` sets on the result.
             return Ok(Arc::new(base.apply(delta, end)));

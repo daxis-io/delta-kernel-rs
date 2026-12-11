@@ -91,7 +91,8 @@ impl LogSegment {
 
     /// Pick the latest CRC to use as an advance base: this segment's on-disk CRC or
     /// `in_memory_base` (e.g. the CRC an updating snapshot holds), whichever is newer. A failed
-    /// on-disk read falls back to `in_memory_base`. Returns None when neither is available.
+    /// on-disk read or a previously rejected version falls back to `in_memory_base`. Returns None
+    /// when neither is available.
     pub(crate) fn pick_latest_base_crc(
         &self,
         engine: &dyn Engine,
@@ -101,6 +102,7 @@ impl LogSegment {
             .listed
             .latest_crc_file
             .as_ref()
+            .filter(|f| !self.rejected_crc_versions.contains(&f.version))
             .filter(|f| in_memory_base.is_none_or(|m| f.version > m.version));
         preferred_disk_crc
             .and_then(|f| read_crc_file_or_none(engine, f))
@@ -137,7 +139,9 @@ impl LogSegment {
     /// Build a Complete base [`Crc`] at `checkpoint_version` from this segment's checkpoint files.
     /// The tail commits are folded in separately by the caller as a [`CrcDelta`], so this reads
     /// only the checkpoint. Returns `None` when the segment has no checkpoint, or if protocol or
-    /// metadata could not be recovered from it.
+    /// metadata could not be recovered from it. For checksum writing after a rejection, actual
+    /// tail actions in `repair` may fill missing checkpoint actions. The caller must apply that
+    /// tail before returning the checksum so these values are never exposed at the checkpoint.
     ///
     /// File stats sum the checkpoint's AddFile actions (a reconciled checkpoint holds only live
     /// files). Domain metadata and set transactions are
@@ -147,6 +151,7 @@ impl LogSegment {
     pub(crate) fn build_crc_from_checkpoint(
         &self,
         engine: &dyn Engine,
+        repair: Option<&CrcDelta>,
     ) -> DeltaResult<Option<Crc>> {
         let Some(version) = self.checkpoint_version else {
             return Ok(None);
@@ -163,7 +168,12 @@ impl LogSegment {
             let mut visitor = CheckpointCrcVisitor { acc: &mut acc };
             visitor.visit_rows_of(batch.actions())?;
         }
-        Ok(acc.into_crc_delta().into_complete_crc(version))
+        let mut base = acc.into_crc_delta();
+        if let Some(tail) = repair {
+            base.protocol = base.protocol.or_else(|| tail.protocol.clone());
+            base.metadata = base.metadata.or_else(|| tail.metadata.clone());
+        }
+        Ok(base.into_complete_crc(version))
     }
 
     /// Build a Complete [`Crc`] at `end_version` by reverse-replaying every commit in the segment,
