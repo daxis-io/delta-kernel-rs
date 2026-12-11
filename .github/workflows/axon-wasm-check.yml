@@ -2,7 +2,8 @@ name: axon-wasm-check
 
 # Fork-only (daxis-io): compile and run the downstream wasm-check crate for wasm32-unknown-unknown,
 # lint kernel's Arrow-only feature sets without default features, and check that upstream's feature
-# sets resolve exactly as at upstream v0.31.0. See AXON.md. Restrict push to long-lived branches to avoid duplicate CI runs. See .github/CLAUDE.md.
+# sets resolve exactly as at the upstream base recorded in AXON.md (`AXON_UPSTREAM_BASE`).
+# Restrict push to long-lived branches to avoid duplicate CI runs. See .github/CLAUDE.md.
 on:
   push:
     branches: [main, "axon/kernel-*"]
@@ -96,10 +97,10 @@ jobs:
           cargo clippy --locked -p delta_kernel --lib --no-default-features --features parquet-read-plan,internal-api -- -D warnings
 
   feature-parity:
-    name: native feature parity with upstream v0.31.0
+    name: native feature parity with the upstream base
     runs-on: ubuntu-latest
     steps:
-      # The full history includes the upstream v0.31.0 commit the script compares against.
+      # The full history includes the upstream base commit the script compares against.
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           fetch-depth: 0
