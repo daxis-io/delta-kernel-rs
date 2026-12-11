@@ -193,17 +193,7 @@ impl Snapshot {
     ) -> DeltaResult<Self> {
         // Step 1: read the latest on-disk CRC and, if usable, advance it to the end version
         //         (or use it as-is when already there) per `incremental_replay`.
-        let mut base_crc = log_segment.read_latest_crc(engine);
-        if let Some(crc) = &base_crc {
-            if !log_segment.has_protocol_metadata_anchor(engine)? {
-                debug!(
-                    crc_version = crc.version,
-                    "Ignoring CRC on fresh open because the replay base lacks protocol or metadata"
-                );
-                log_segment.rejected_crc_versions.push(crc.version);
-                base_crc = None;
-            }
-        }
+        let base_crc = log_segment.pick_latest_base_crc(engine, None, 0)?;
         let crc_at_version = log_segment.try_build_crc_within_budget(
             engine,
             base_crc.as_ref(),
@@ -916,14 +906,15 @@ impl Snapshot {
             return Ok((ChecksumWriteResult::AlreadyExists, Arc::clone(self)));
         }
 
-        let crc = self.resolve_crc_for_write(engine)?;
+        let mut log_segment = self.log_segment.clone();
+        let crc = self.resolve_crc_for_write(engine, &mut log_segment)?;
 
         let crc_path = ParsedLogPath::new_crc(self.table_root(), self.version())?;
 
         match try_write_crc_file(engine, &crc_path.location, &crc) {
             Ok(()) => {
                 info!("Wrote CRC file at {}", crc_path.location);
-                let new_log_segment = self.log_segment.try_new_with_crc_file(crc_path)?;
+                let new_log_segment = log_segment.try_new_with_crc_file(crc_path)?;
                 let new_snapshot = Arc::new(Snapshot::new_with_crc(
                     new_log_segment,
                     self.table_configuration().clone(),
@@ -958,7 +949,11 @@ impl Snapshot {
     ///
     /// The `root` span field records which root resolved the CRC.
     #[instrument(parent = &self.span, name = "snap.resolve_crc_for_write", skip_all, err, fields(root))]
-    fn resolve_crc_for_write(&self, engine: &dyn Engine) -> DeltaResult<Arc<Crc>> {
+    fn resolve_crc_for_write(
+        &self,
+        engine: &dyn Engine,
+        log_segment: &mut LogSegment,
+    ) -> DeltaResult<Arc<Crc>> {
         let span = tracing::Span::current();
         // Case 1: an in-memory CRC at this version is ready to write as-is.
         if let Some(crc) = &self.crc {
@@ -967,15 +962,13 @@ impl Snapshot {
         }
 
         let end = self.version();
-        let log_segment = &self.log_segment;
-
         // Case 2: a stale on-disk CRC, older than this version. An on-disk CRC at exactly this
         // version would have short-circuited to `AlreadyExists` in `write_checksum`. Advance it
         // over the tail commits.
-        // TODO(#2889): `read_latest_crc` re-reads the CRC from disk. `LazyCrc` was deleted in the
+        // TODO(#2889): `pick_latest_base_crc` re-reads the CRC from disk. `LazyCrc` was deleted in the
         //              pivot to incremental CRC being optional; reintroduce something like it so a
         //              CRC already read during snapshot load is reused here instead of re-read.
-        if let Some(base) = log_segment.read_latest_crc(engine) {
+        if let Some(base) = log_segment.pick_latest_base_crc(engine, None, 0)? {
             span.record("root", "stale_crc");
             let crc = log_segment.build_crc_from_base(engine, &base)?;
             return Ok(Arc::new(crc));

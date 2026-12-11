@@ -14,7 +14,7 @@ use url::Url;
 use super::LogSegment;
 use crate::actions::{DomainMetadata, Format, Metadata, Protocol, SetTransaction};
 use crate::crc::{
-    try_read_crc_file, try_write_crc_file, Crc, DomainMetadataState, FileSizeHistogram,
+    try_read_crc_file, try_write_crc_file, Crc, CrcDelta, DomainMetadataState, FileSizeHistogram,
     SetTransactionState,
 };
 use crate::engine::sync::SyncEngine;
@@ -641,6 +641,190 @@ async fn test_fresh_open_replays_tail_if_crc_anchor_is_incomplete() {
 }
 
 #[rstest]
+#[case::missing_protocol(Some(false))]
+#[case::complete(Some(true))]
+#[case::corrupt(None)]
+#[tokio::test]
+async fn test_refresh_checks_newer_disk_crc_against_selected_checkpoint(
+    #[case] anchor: Option<bool>,
+) {
+    let store = Arc::new(InMemory::new());
+    let engine = MeteredDeltaEngine::new(Arc::new(SyncEngine::new_with_store(store.clone())));
+    let root = Url::parse("memory:///").unwrap();
+    let write = commit_info("WRITE", None);
+    let first = add("first.parquet", 10);
+    let second = add("second.parquet", 20);
+    let genesis = create_table_actions()
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+    put(&store, 0, "json", &genesis).await;
+    put(&store, 1, "json", &format!("{write}\n{first}")).await;
+    put(&store, 2, "json", &format!("{write}\n{second}")).await;
+    let control = Snapshot::builder_for(root.clone())
+        .at_version(2)
+        .build(&engine)
+        .unwrap();
+    let replay_only = Snapshot::builder_for(root.clone())
+        .at_version(1)
+        .build(&engine)
+        .unwrap();
+    put(
+        &store,
+        1,
+        "crc",
+        &crc_json(&protocol_a(), &metadata_a(), None, &[10]).to_string(),
+    )
+    .await;
+    let accepted = Snapshot::builder_for(root.clone())
+        .at_version(1)
+        .build(&engine)
+        .unwrap();
+    assert_eq!(
+        accepted
+            .get_file_stats_if_present()
+            .unwrap()
+            .table_size_bytes(),
+        10
+    );
+
+    // The checkpoint at the existing snapshot version arrives only after that snapshot is open.
+    let mut checkpoint = format!(
+        "{}\n{}\n{first}",
+        json!({"checkpointMetadata": {"version": 1}}),
+        metadata(metadata_a())
+    );
+    if let Some(complete) = anchor {
+        if complete {
+            checkpoint.push_str(&format!("\n{}", protocol(protocol_a())));
+        }
+        put(
+            &store,
+            1,
+            "checkpoint.00000000-0000-0000-0000-000000000000.json",
+            &checkpoint,
+        )
+        .await;
+    } else {
+        put(&store, 1, "checkpoint.parquet", "corrupt anchor").await;
+        // The older CRC cannot advance or supply newer P&M, so it must not force an anchor read.
+        let without_candidate = Snapshot::builder_from(replay_only)
+            .at_version(2)
+            .build(&engine)
+            .unwrap();
+        assert!(without_candidate.crc().is_none());
+    }
+    let file_sizes = if anchor == Some(true) {
+        &[10, 20][..]
+    } else {
+        &[999][..]
+    };
+    put(
+        &store,
+        2,
+        "crc",
+        &crc_json(&protocol_a(), &metadata_a(), None, file_sizes).to_string(),
+    )
+    .await;
+
+    let refresh = |snapshot, version, mode| {
+        Snapshot::builder_from(snapshot)
+            .at_version(version)
+            .with_incremental_crc_replay(mode)
+            .build(&engine)
+    };
+    match anchor {
+        None => assert!(matches!(
+            refresh(accepted, 2, IncrementalReplay::Unlimited),
+            Err(Error::Parquet(_))
+        )),
+        Some(false) => {
+            // Fresh open lacks the prior evidence. Refresh may instead use S1's in-memory CRC,
+            // but must not import the newer disk CRC, even if advancement is disabled.
+            let fresh = Snapshot::builder_for(root).at_version(2).build(&engine);
+            assert!(matches!(fresh, Err(Error::MissingProtocol)));
+            let disabled = refresh(accepted.clone(), 2, IncrementalReplay::Disabled).unwrap();
+            assert_eq!(
+                disabled
+                    .get_file_stats_if_present()
+                    .map(|s| s.table_size_bytes()),
+                None
+            );
+            let refreshed = refresh(accepted, 2, IncrementalReplay::Unlimited).unwrap();
+            assert_eq!(refreshed.log_segment().checkpoint_version, Some(1));
+            assert_eq!(
+                refreshed.table_configuration(),
+                control.table_configuration()
+            );
+            let mut actual_bytes = 0;
+            for batch in control
+                .scan_builder()
+                .build()
+                .unwrap()
+                .scan_metadata(&engine)
+                .unwrap()
+            {
+                actual_bytes = batch
+                    .unwrap()
+                    .visit_scan_files(actual_bytes, |bytes, f| *bytes += f.size)
+                    .unwrap();
+            }
+            assert_eq!(
+                refreshed
+                    .get_file_stats_if_present()
+                    .unwrap()
+                    .table_size_bytes(),
+                actual_bytes
+            );
+        }
+        Some(true) => {
+            let reporter = Arc::new(CapturingReporter::default());
+            let _guard = install_thread_local_metrics_reporter(reporter.clone());
+            // A CRC at target works even with advancement disabled.
+            let refreshed = refresh(accepted, 2, IncrementalReplay::Disabled).unwrap();
+            assert_eq!(
+                refreshed
+                    .get_file_stats_if_present()
+                    .unwrap()
+                    .table_size_bytes(),
+                30
+            );
+            let request_totals = || {
+                reporter
+                    .events()
+                    .iter()
+                    .fold((0, 0), |(files, bytes), event| match event {
+                        MetricEvent::JsonReadCompleted(event) => {
+                            (files + event.num_files, bytes + event.bytes_read)
+                        }
+                        _ => (files, bytes),
+                    })
+            };
+            assert_eq!(request_totals(), (1, checkpoint.len() as u64));
+            let third = add("third.parquet", 30);
+            put(&store, 3, "json", &format!("{write}\n{third}")).await;
+            put(
+                &store,
+                3,
+                "crc",
+                &crc_json(&protocol_a(), &metadata_a(), None, &[10, 20, 30]).to_string(),
+            )
+            .await;
+            let refreshed = refresh(refreshed, 3, IncrementalReplay::Disabled).unwrap();
+            assert_eq!(
+                refreshed
+                    .get_file_stats_if_present()
+                    .unwrap()
+                    .table_size_bytes(),
+                60
+            );
+            assert_eq!(request_totals(), (1, checkpoint.len() as u64));
+        }
+    }
+}
+
+#[rstest]
 #[case::outside_refresh_listing(0)]
 #[case::relisted_on_refresh(1)]
 #[tokio::test]
@@ -758,6 +942,7 @@ async fn test_rejected_crc_stays_rejected_on_refresh_and_write(
             actual.domain_metadata_state.expect_complete()["fixture"].configuration(),
             "actual"
         );
+        written
     };
     if rejected_version == 1 {
         let (result, unchanged) = fresh.write_checksum(&built.engine).unwrap();
@@ -786,7 +971,7 @@ async fn test_rejected_crc_stays_rejected_on_refresh_and_write(
     } else {
         assert_written_matches_replay(&fresh, &control_v1);
     }
-    assert_written_matches_replay(&refreshed, &control_v2);
+    let written = assert_written_matches_replay(&refreshed, &control_v2);
     assert_eq!(
         store
             .get(&delta_path_for_version(rejected_version, "crc"))
@@ -798,8 +983,16 @@ async fn test_rejected_crc_stays_rejected_on_refresh_and_write(
         rejected_bytes.as_bytes()
     );
 
-    // The new v2 CRC was independently reconstructed and may be picked up by a refresh.
-    let accepted = update(fresh.clone(), 2);
+    // A different disk CRC cannot bypass the incomplete anchor. The case that published a
+    // complete v1 checkpoint may use it. The writer's in-memory CRC can advance in either case.
+    assert_eq!(
+        update(fresh.clone(), 2)
+            .get_file_stats_if_present()
+            .map(|s| s.table_size_bytes()),
+        (rejected_version == 1).then_some(60)
+    );
+    put(&store, 3, "json", &write.to_string()).await;
+    let accepted = update(written, 3);
     assert_eq!(
         accepted
             .get_file_stats_if_present()
@@ -840,6 +1033,67 @@ async fn test_rejected_crc_stays_rejected_on_refresh_and_write(
             .unwrap()
             .table_size_bytes(),
         60
+    );
+}
+
+#[tokio::test]
+async fn test_post_commit_preserves_rejected_crc_and_uses_commit_ict() {
+    let built = CrcReadTest::new()
+        .commit(0, [protocol(protocol_ict())])
+        .commit(
+            1,
+            [metadata(metadata_ict()), commit_info("WRITE", Some(1000))],
+        )
+        .crc_with_files(0, protocol_ict(), metadata_ict(), 999, &[999])
+        .commit(
+            2,
+            [commit_info("WRITE", Some(2000)), add("second.parquet", 20)],
+        )
+        .commit(
+            3,
+            [commit_info("WRITE", Some(3000)), add("third.parquet", 30)],
+        )
+        .build()
+        .await;
+    let (fresh, _) = built.snapshot_at(Some(1));
+    let commit = ParsedLogPath::create_parsed_published_commit(&built.url, 2);
+    // The actual commit exists in storage. With no in-memory CRC there is no delta to apply
+    // during derivation, so the CRC delta's contents cannot affect this snapshot.
+    let post_commit = Arc::new(fresh.new_post_commit(commit, CrcDelta::default()).unwrap());
+    assert_eq!(post_commit.version(), 2);
+    assert!(post_commit.crc().is_none());
+    assert_eq!(
+        post_commit.get_in_commit_timestamp(&built.engine).unwrap(),
+        Some(2000)
+    );
+
+    let refreshed = Snapshot::builder_from(post_commit.clone())
+        .with_incremental_crc_replay(IncrementalReplay::Unlimited)
+        .build(&built.engine)
+        .unwrap();
+    assert_eq!(refreshed.version(), 3);
+    assert!(refreshed.crc().is_none());
+    assert_eq!(
+        refreshed.get_in_commit_timestamp(&built.engine).unwrap(),
+        Some(3000)
+    );
+
+    let (result, written) = post_commit.write_checksum(&built.engine).unwrap();
+    assert!(matches!(result, ChecksumWriteResult::Written));
+    assert_eq!(
+        written
+            .get_file_stats_if_present()
+            .unwrap()
+            .table_size_bytes(),
+        20
+    );
+    assert_eq!(
+        built.read_crc_at(2).unwrap().in_commit_timestamp_opt,
+        Some(2000)
+    );
+    assert_eq!(
+        built.read_crc_at(0).unwrap().in_commit_timestamp_opt,
+        Some(999)
     );
 }
 

@@ -4166,15 +4166,17 @@ async fn test_try_new_with_crc_file_rejects_invalid_path(
 
 #[tokio::test]
 async fn test_try_new_with_crc_file_sets_crc_and_preserves_other_fields() {
-    let log_segment = create_segment_for(LogSegmentConfig {
+    let mut log_segment = create_segment_for(LogSegmentConfig {
         published_commit_versions: &[0, 1, 2],
         checkpoint_version: Some(1),
         ..Default::default()
     })
     .await;
+    log_segment.rejected_crc_versions.push(1);
+    log_segment.crc_anchor_has_pm = Some(false);
     let url = Url::parse("file:///_delta_log/00000000000000000002.crc").unwrap();
     let crc_path = ParsedLogPath::try_from(url).unwrap().unwrap();
-    let result = log_segment.try_new_with_crc_file(crc_path).unwrap();
+    let result = log_segment.clone().try_new_with_crc_file(crc_path).unwrap();
 
     let crc_file = result.listed.latest_crc_file.as_ref().unwrap();
     assert_eq!(crc_file.version, 2);
@@ -4191,6 +4193,11 @@ async fn test_try_new_with_crc_file_sets_crc_and_preserves_other_fields() {
         log_segment.listed.checkpoint_parts.len()
     );
     assert_eq!(result.log_root, log_segment.log_root);
+    assert_eq!(
+        result.rejected_crc_versions,
+        log_segment.rejected_crc_versions
+    );
+    assert_eq!(result.crc_anchor_has_pm, log_segment.crc_anchor_has_pm);
 }
 
 // ============================================================================
