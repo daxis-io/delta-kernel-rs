@@ -7,16 +7,44 @@ use std::sync::Arc;
 
 use tracing::{info, instrument};
 
-use super::LogSegment;
+use super::{schema_to_is_not_null_predicate, LogSegment};
 use crate::actions::{Metadata, Protocol, METADATA_FIELD, PROTOCOL_FIELD};
 use crate::crc::Crc;
 use crate::log_replay::ActionsBatch;
 use crate::metrics::events::PROTOCOL_METADATA_LOADED_SPAN;
 use crate::metrics::SnapshotLoadMetricContext;
-use crate::schema::schema_ref;
-use crate::{DeltaResult, Engine, Error};
+use crate::schema::{schema_ref, SchemaRef};
+use crate::{DeltaResult, Engine, EngineData, Error};
 
 impl LogSegment {
+    /// Check that the replay base has both actions independently of any CRC. Protocol and
+    /// Metadata replacements cannot remove either action, so checking the checkpoint or commit
+    /// zero is enough to prove presence without replaying the commit tail.
+    pub(crate) fn has_protocol_metadata_anchor(&self, engine: &dyn Engine) -> DeltaResult<bool> {
+        let schema = pm_schema();
+        let (metadata, protocol) = if self.checkpoint_version.is_some() {
+            let predicate = schema_to_is_not_null_predicate(&schema);
+            let checkpoint =
+                self.create_checkpoint_stream(engine, schema, predicate, None, None)?;
+            find_protocol_metadata(checkpoint.actions.map(|batch| batch.map(|b| b.actions)))?
+        } else if let Some(first) = self
+            .listed
+            .ascending_commit_files
+            .first()
+            .filter(|first| first.version == 0)
+        {
+            let batches = engine.json_handler().read_json_files(
+                std::slice::from_ref(&first.location),
+                schema,
+                None,
+            )?;
+            find_protocol_metadata(batches)?
+        } else {
+            return Ok(false);
+        };
+        Ok(metadata.is_some() && protocol.is_some())
+    }
+
     /// Read the latest Protocol and Metadata from this log segment, using CRC when available.
     /// Returns an error if either is missing.
     ///
@@ -102,21 +130,10 @@ impl LogSegment {
         &self,
         engine: &dyn Engine,
     ) -> DeltaResult<(Option<Metadata>, Option<Protocol>)> {
-        let mut metadata_opt = None;
-        let mut protocol_opt = None;
-        for actions_batch in self.read_pm_batches(engine)? {
-            let actions = actions_batch?.actions;
-            if metadata_opt.is_none() {
-                metadata_opt = Metadata::try_new_from_data(actions.as_ref())?;
-            }
-            if protocol_opt.is_none() {
-                protocol_opt = Protocol::try_new_from_data(actions.as_ref())?;
-            }
-            if metadata_opt.is_some() && protocol_opt.is_some() {
-                break;
-            }
-        }
-        Ok((metadata_opt, protocol_opt))
+        find_protocol_metadata(
+            self.read_pm_batches(engine)?
+                .map(|batch| batch.map(|b| b.actions)),
+        )
     }
 
     // Replay the commit log, projecting rows to only contain Protocol and Metadata action columns.
@@ -124,12 +141,35 @@ impl LogSegment {
         &self,
         engine: &dyn Engine,
     ) -> DeltaResult<impl Iterator<Item = DeltaResult<ActionsBatch>> + Send> {
-        let schema = schema_ref! {
-            (&PROTOCOL_FIELD),
-            (&METADATA_FIELD),
-        };
-        self.read_actions(engine, schema)
+        self.read_actions(engine, pm_schema())
     }
+}
+
+fn pm_schema() -> SchemaRef {
+    schema_ref! {
+        (&PROTOCOL_FIELD),
+        (&METADATA_FIELD),
+    }
+}
+
+fn find_protocol_metadata(
+    batches: impl Iterator<Item = DeltaResult<Box<dyn EngineData>>>,
+) -> DeltaResult<(Option<Metadata>, Option<Protocol>)> {
+    let mut metadata = None;
+    let mut protocol = None;
+    for batch in batches {
+        let actions = batch?;
+        if metadata.is_none() {
+            metadata = Metadata::try_new_from_data(actions.as_ref())?;
+        }
+        if protocol.is_none() {
+            protocol = Protocol::try_new_from_data(actions.as_ref())?;
+        }
+        if metadata.is_some() && protocol.is_some() {
+            break;
+        }
+    }
+    Ok((metadata, protocol))
 }
 
 #[cfg(test)]

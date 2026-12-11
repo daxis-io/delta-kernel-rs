@@ -51,9 +51,9 @@ pub struct SnapshotBuilder {
 }
 
 /// Controls whether kernel replays commits to advance a stale base CRC (the existing snapshot's
-/// in-memory CRC, or an on-disk CRC) to the target snapshot version on load. A CRC already at the
-/// target version is always used regardless of this setting; this only bounds the cost of
-/// advancing a *stale* CRC.
+/// in-memory CRC, or an on-disk CRC) to the target snapshot version on load. This setting does not
+/// prevent using an eligible CRC at the target version. Fresh snapshot opens check for protocol
+/// and metadata actions in the checkpoint or commit zero before using an on-disk CRC.
 ///
 /// A resolved CRC gives the snapshot precomputed file statistics (file count and sizes, useful
 /// for query optimization and for writers producing a post-commit CRC) along with domain metadata

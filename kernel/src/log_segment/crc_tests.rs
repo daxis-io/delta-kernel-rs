@@ -14,7 +14,8 @@ use url::Url;
 use super::LogSegment;
 use crate::actions::{DomainMetadata, Format, Metadata, Protocol, SetTransaction};
 use crate::crc::{
-    try_read_crc_file, Crc, DomainMetadataState, FileSizeHistogram, SetTransactionState,
+    try_read_crc_file, try_write_crc_file, Crc, DomainMetadataState, FileSizeHistogram,
+    SetTransactionState,
 };
 use crate::engine::sync::SyncEngine;
 use crate::object_store::memory::InMemory;
@@ -22,7 +23,7 @@ use crate::object_store::ObjectStoreExt as _;
 use crate::path::ParsedLogPath;
 use crate::snapshot::{IncrementalReplay, SnapshotBuilder, SnapshotRef};
 use crate::utils::FoldWithOption as _;
-use crate::{DeltaResult, Engine, Snapshot};
+use crate::{DeltaResult, Engine, Error, Snapshot};
 
 // ============================================================================
 // Expected values
@@ -566,6 +567,102 @@ async fn test_get_p_m_from_delta_after_checkpoint() {
 // ============================================================================
 // Tests: CRC at target version
 // ============================================================================
+
+#[rstest]
+#[case::protocol("protocol")]
+#[case::metadata("metaData")]
+#[tokio::test]
+async fn test_fresh_open_crc_cannot_supply_missing_log_action(
+    #[case] missing: &str,
+    #[values(Some(0), Some(1), None)] at: Option<u64>,
+) {
+    let mut damaged = create_table_actions();
+    damaged.retain(|action| action.get(missing).is_none());
+    let broken = CrcReadTest::new()
+        .commit(0, damaged)
+        .crc(0, protocol_a(), metadata_a(), None)
+        .commit(1, [add("a", 100)])
+        .build()
+        .await;
+    let repaired = CrcReadTest::new()
+        .commit(0, create_table_actions())
+        .crc(0, protocol_a(), metadata_a(), None)
+        .commit(1, [add("a", 100)])
+        .build()
+        .await;
+
+    // Only commit zero has a CRC. Exact v0 uses it as-is, while exact/latest v1 can seed
+    // P&M replay even with CRC advancement disabled.
+    for mode in [IncrementalReplay::Disabled, IncrementalReplay::Unlimited] {
+        let err = Snapshot::builder_for(broken.url.clone())
+            .with_incremental_crc_replay(mode)
+            .fold_with(at, SnapshotBuilder::at_version)
+            .build(&broken.engine)
+            .unwrap_err();
+        assert!(
+            matches!(
+                (missing, &err),
+                ("protocol", Error::MissingProtocol) | ("metaData", Error::MissingMetadata)
+            ),
+            "{at:?} {mode:?}: {err:?}"
+        );
+        let version = at.unwrap_or(1);
+        let (snapshot, _) = repaired.snapshot_at_with_replay(at, mode);
+        assert_eq!(snapshot.version(), version);
+        assert_eq!(snapshot.table_configuration().protocol(), &protocol_a());
+        assert_eq!(snapshot.table_configuration().metadata(), &metadata_a());
+        assert_eq!(
+            snapshot.crc().map(|c| c.version),
+            (version == 0 || mode == IncrementalReplay::Unlimited).then_some(version)
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_fresh_open_replays_tail_if_crc_anchor_is_incomplete() {
+    CrcReadTest::new()
+        .commit(0, [commit_info(DEFAULT_OPERATION, None)])
+        .crc(0, protocol_a(), metadata_a(), None)
+        .commit(1, [protocol(protocol_b()), metadata(metadata_b())])
+        .build()
+        .await
+        .assert_p_m(None, &protocol_b(), &metadata_b());
+}
+
+#[tokio::test]
+async fn test_fresh_open_crc_with_retained_classic_checkpoint() {
+    let store = Arc::new(InMemory::new());
+    store
+        .put(
+            &delta_path_for_version(2, "checkpoint.parquet"),
+            include_bytes!("../../tests/data/with_checkpoint_no_last_checkpoint/_delta_log/00000000000000000002.checkpoint.parquet")
+                .as_slice()
+                .into(),
+        )
+        .await
+        .unwrap();
+    let built = BuiltCrcTest {
+        engine: SyncEngine::new_with_store(store.clone()),
+        url: Url::parse("memory:///").unwrap(),
+    };
+    let (checkpoint, _) = built.snapshot_at(Some(2));
+    let crc = checkpoint
+        .log_segment()
+        .build_crc_from_checkpoint(&built.engine)
+        .unwrap()
+        .unwrap();
+    let crc_path = ParsedLogPath::create_parsed_crc(&built.url, 2);
+    try_write_crc_file(&built.engine, &crc_path.location.location, &crc).unwrap();
+    put(&store, 3, "json", &add("tail", 100).to_string()).await;
+
+    for (at, version) in [(Some(2), 2), (Some(3), 3), (None, 3)] {
+        let (snapshot, _) = built.snapshot_at_with_replay(at, IncrementalReplay::Unlimited);
+        assert_eq!(snapshot.version(), version);
+        assert_eq!(snapshot.table_configuration().protocol(), &crc.protocol);
+        assert_eq!(snapshot.table_configuration().metadata(), &crc.metadata);
+        assert_eq!(snapshot.crc().map(|c| c.version), Some(version));
+    }
+}
 
 #[tokio::test]
 async fn test_get_p_m_from_crc_at_target() {
