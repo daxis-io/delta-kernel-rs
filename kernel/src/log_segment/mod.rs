@@ -104,7 +104,7 @@ pub(crate) struct ActionsWithCheckpointInfo<A: Iterator<Item = DeltaResult<Actio
 /// in `TableChanges` when built with [`LogSegment::for_table_changes`].
 ///
 /// [`Snapshot`]: crate::snapshot::Snapshot
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 #[internal_api]
 pub(crate) struct LogSegment {
     pub end_version: Version,
@@ -113,6 +113,13 @@ pub(crate) struct LogSegment {
     /// The set of log files found during listing.
     pub listed: LogSegmentFiles,
 
+    /// CRC versions rejected by this snapshot lineage. Keep the listing intact so a rejected
+    /// file still counts as physically present. Version identifies an immutable CRC at this root.
+    pub(crate) rejected_crc_versions: Vec<Version>,
+    /// Presence of both protocol and metadata in this segment's checkpoint or commit zero.
+    /// None until a disk CRC candidate requires checking the anchor.
+    pub(crate) crc_anchor_has_pm: Option<bool>,
+
     /// The retained `_last_checkpoint` hint, if one was read when this segment was built. The hint
     /// may describe a different checkpoint than the one this segment selected, so for validated
     /// access use [`Self::checkpoint_hint`] (and the [`Self::checkpoint_hint_schema`] /
@@ -120,6 +127,20 @@ pub(crate) struct LogSegment {
     /// when the raw hint is wanted as-is -- e.g. re-threading it into a derived segment.
     pub(crate) last_checkpoint_metadata: Option<LastCheckpointHint>,
 }
+
+impl PartialEq for LogSegment {
+    fn eq(&self, other: &Self) -> bool {
+        // The cached anchor check avoids I/O but does not change segment identity.
+        self.end_version == other.end_version
+            && self.checkpoint_version == other.checkpoint_version
+            && self.log_root == other.log_root
+            && self.listed == other.listed
+            && self.rejected_crc_versions == other.rejected_crc_versions
+            && self.last_checkpoint_metadata == other.last_checkpoint_metadata
+    }
+}
+
+impl Eq for LogSegment {}
 
 /// Returns the identifying leaf column path for a known action type, used to build IS NOT NULL
 /// predicates that enable row group skipping in checkpoint parquet files.
@@ -186,6 +207,8 @@ impl LogSegment {
             checkpoint_version: None,
             log_root,
             last_checkpoint_metadata: None,
+            rejected_crc_versions: Vec::new(),
+            crc_anchor_has_pm: None,
             listed: LogSegmentFiles {
                 max_published_version: Some(commit_file.version),
                 latest_commit_file: Some(commit_file.clone()),
@@ -246,6 +269,8 @@ impl LogSegment {
             log_root,
             last_checkpoint_metadata,
             listed: listed_files,
+            rejected_crc_versions: Vec::new(),
+            crc_anchor_has_pm: None,
         };
 
         info!(segment = %log_segment.summary());
@@ -586,6 +611,7 @@ impl LogSegment {
 
         let mut new_log_segment = self.clone();
         new_log_segment.checkpoint_version = Some(checkpoint.version);
+        new_log_segment.crc_anchor_has_pm = None;
         let checkpoint_version = checkpoint.version;
         new_log_segment.listed.checkpoint_parts = vec![checkpoint];
         // A snapshot at version N only contains commits and compactions at versions <= N,
@@ -610,7 +636,10 @@ impl LogSegment {
 
     /// Creates a new LogSegment with the given CRC file recorded as the latest.
     /// The CRC file must be at `end_version`.
-    pub(crate) fn try_new_with_crc_file(&self, crc_file: ParsedLogPath<Url>) -> DeltaResult<Self> {
+    pub(crate) fn try_new_with_crc_file(
+        mut self,
+        crc_file: ParsedLogPath<Url>,
+    ) -> DeltaResult<Self> {
         require!(
             crc_file.file_type == LogPathFileType::Crc,
             Error::internal_error(format!(
@@ -642,9 +671,8 @@ impl LogSegment {
             version: crc_file.version,
             file_type: crc_file.file_type,
         };
-        let mut new_log_segment = self.clone();
-        new_log_segment.listed.latest_crc_file = Some(crc_file);
-        Ok(new_log_segment)
+        self.listed.latest_crc_file = Some(crc_file);
+        Ok(self)
     }
 
     pub(crate) fn new_as_published(&self) -> DeltaResult<Self> {
@@ -1123,6 +1151,8 @@ impl LogSegment {
             checkpoint_version: None,
             log_root: self.log_root.clone(),
             last_checkpoint_metadata: None,
+            rejected_crc_versions: Vec::new(),
+            crc_anchor_has_pm: None,
             listed: LogSegmentFiles {
                 ascending_commit_files: commits,
                 ascending_compaction_files: compactions,
