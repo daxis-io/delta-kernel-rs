@@ -197,6 +197,63 @@ impl StorageHandler for CountingStorageHandler {
     }
 }
 
+#[rstest]
+#[case::latest(Some(0), None)]
+#[case::exact(Some(0), Some(2))]
+#[case::missing_prefix(None, None)]
+#[tokio::test]
+async fn checkpoint_hint_without_checkpoint_relists_once(
+    #[case] first: Option<Version>,
+    #[case] end: Option<Version>,
+) {
+    let files = first
+        .into_iter()
+        .map(|v| (v, LogPathFileType::Commit, CommitSource::Filesystem))
+        .collect();
+    let (storage, root) = create_storage(files).await;
+    let storage = CountingStorageHandler::new(storage);
+    let hint = LastCheckpointHint {
+        version: 2,
+        ..Default::default()
+    };
+    let tail = (1..=3)
+        .map(|v| {
+            make_parsed_log_path_with_source(
+                v,
+                LogPathFileType::StagedCommit,
+                CommitSource::Catalog,
+            )
+        })
+        .collect();
+    let segment =
+        crate::log_segment::LogSegment::for_snapshot_impl(&storage, root, tail, Some(hint), end);
+    assert_eq!(storage.call_count(), 2);
+    if first.is_some() {
+        let segment = segment.unwrap();
+        assert_eq!(segment.end_version, end.unwrap_or(3));
+        assert!(segment.last_checkpoint_version().is_none());
+    } else {
+        crate::utils::test_utils::assert_result_error_with_message(segment, "version 0");
+    }
+}
+
+#[test]
+fn checkpoint_hint_listing_error_propagates_without_retry() {
+    let storage = CountingStorageHandler::new(SyncEngine::new().storage_handler());
+    let root = Url::parse("memory:///_delta_log/").unwrap();
+    let hint = LastCheckpointHint {
+        version: 2,
+        ..Default::default()
+    };
+    let segment =
+        crate::log_segment::LogSegment::for_snapshot_impl(&storage, root, vec![], Some(hint), None);
+    crate::utils::test_utils::assert_result_error_with_message(
+        segment,
+        "can only access file:// URLs",
+    );
+    assert_eq!(storage.call_count(), 1);
+}
+
 /// Helper to call `LogSegmentFiles::list()` and destructure the result for assertions.
 /// Returns (ascending_commit_files, ascending_compaction_files, checkpoint_parts,
 ///          latest_crc_file, latest_commit_file, max_published_version).

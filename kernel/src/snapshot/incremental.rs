@@ -160,6 +160,9 @@ impl Snapshot {
         // old one.
         let mut new_log_segment =
             LogSegment::try_new(new_listed_files, log_root.clone(), requested_version, None)?;
+        new_log_segment
+            .rejected_crc_versions
+            .clone_from(&existing_log_segment.rejected_crc_versions);
 
         let new_end_version = new_log_segment.end_version;
         if new_end_version < existing_snapshot_version {
@@ -177,6 +180,9 @@ impl Snapshot {
                 // of the listing, so a full rebuild is required. The existing snapshot's CRC
                 // is older than the new checkpoint and cannot apply, but a fresh on-disk CRC
                 // at or above the new checkpoint still advances per `incremental_replay`.
+                new_log_segment
+                    .rejected_crc_versions
+                    .retain(|&v| v >= new_checkpoint_version);
                 let snapshot = Self::try_new_from_log_segment(
                     existing_snapshot.table_root().clone(),
                     new_log_segment,
@@ -270,7 +276,7 @@ impl Snapshot {
                 existing_log_segment.last_checkpoint_metadata.clone(),
             )
         };
-        let combined_log_segment = LogSegment::try_new(
+        let mut combined_log_segment = LogSegment::try_new(
             LogSegmentFiles {
                 ascending_commit_files,
                 ascending_compaction_files,
@@ -289,11 +295,24 @@ impl Snapshot {
             requested_version,
             new_checkpoint_hint,
         )?;
+        combined_log_segment.rejected_crc_versions = new_log_segment.rejected_crc_versions;
+        if new_checkpoint_version.is_none() {
+            combined_log_segment.crc_anchor_has_pm = existing_log_segment.crc_anchor_has_pm;
+        }
 
-        // Advance the latest available base (the existing snapshot's in-memory CRC, or a newer
-        // on-disk CRC the combined segment carries) to the new end version, subject to
-        // `incremental_replay`.
-        let base_crc = combined_log_segment.pick_latest_base_crc(engine, existing_snapshot.crc());
+        // A disk CRC is useful if it can reach the target within budget or can supply P&M
+        // newer than the existing snapshot. Do not check the anchor for unused CRCs.
+        let min_disk_version = match incremental_replay {
+            IncrementalReplay::Disabled => new_end_version,
+            IncrementalReplay::UpToCommits(n) => new_end_version.saturating_sub(n),
+            IncrementalReplay::Unlimited => 0,
+        }
+        .min(existing_snapshot_version.saturating_add(1));
+        let base_crc = combined_log_segment.pick_latest_base_crc(
+            engine,
+            existing_snapshot.crc(),
+            min_disk_version,
+        )?;
         let crc_at_version = combined_log_segment.try_build_crc_within_budget(
             engine,
             base_crc.as_ref(),

@@ -179,21 +179,21 @@ impl Snapshot {
         })
     }
 
-    /// Create a new [`Snapshot`] from a freshly-listed [`LogSegment`]. Takes Protocol and Metadata
-    /// from the latest on-disk CRC, advanced to the segment's end version when `incremental_replay`
-    /// permits, or used to root Protocol and Metadata log replay otherwise. Falls back to full log
-    /// replay when no CRC is present.
+    /// Create a snapshot from a freshly listed segment. Before using a CRC, independently check
+    /// for Protocol and Metadata in the retained checkpoint or commit zero. This checks presence,
+    /// not equality with the CRC. If either action is absent, reconcile the log without the CRC.
+    /// If the base cannot be read or decoded, propagate the underlying error.
     #[instrument(err, fields(version, operation_id = %metric_context.operation_id, correlation_id = metric_context.correlation_id.as_deref().unwrap_or("")), skip(engine))]
     fn try_new_from_log_segment(
         location: Url,
-        log_segment: LogSegment,
+        mut log_segment: LogSegment,
         engine: &dyn Engine,
         metric_context: SnapshotLoadMetricContext,
         incremental_replay: IncrementalReplay,
     ) -> DeltaResult<Self> {
         // Step 1: read the latest on-disk CRC and, if usable, advance it to the end version
         //         (or use it as-is when already there) per `incremental_replay`.
-        let base_crc = log_segment.read_latest_crc(engine);
+        let base_crc = log_segment.pick_latest_base_crc(engine, None, 0)?;
         let crc_at_version = log_segment.try_build_crc_within_budget(
             engine,
             base_crc.as_ref(),
@@ -906,14 +906,15 @@ impl Snapshot {
             return Ok((ChecksumWriteResult::AlreadyExists, Arc::clone(self)));
         }
 
-        let crc = self.resolve_crc_for_write(engine)?;
+        let mut log_segment = self.log_segment.clone();
+        let crc = self.resolve_crc_for_write(engine, &mut log_segment)?;
 
         let crc_path = ParsedLogPath::new_crc(self.table_root(), self.version())?;
 
         match try_write_crc_file(engine, &crc_path.location, &crc) {
             Ok(()) => {
                 info!("Wrote CRC file at {}", crc_path.location);
-                let new_log_segment = self.log_segment.try_new_with_crc_file(crc_path)?;
+                let new_log_segment = log_segment.try_new_with_crc_file(crc_path)?;
                 let new_snapshot = Arc::new(Snapshot::new_with_crc(
                     new_log_segment,
                     self.table_configuration().clone(),
@@ -948,7 +949,11 @@ impl Snapshot {
     ///
     /// The `root` span field records which root resolved the CRC.
     #[instrument(parent = &self.span, name = "snap.resolve_crc_for_write", skip_all, err, fields(root))]
-    fn resolve_crc_for_write(&self, engine: &dyn Engine) -> DeltaResult<Arc<Crc>> {
+    fn resolve_crc_for_write(
+        &self,
+        engine: &dyn Engine,
+        log_segment: &mut LogSegment,
+    ) -> DeltaResult<Arc<Crc>> {
         let span = tracing::Span::current();
         // Case 1: an in-memory CRC at this version is ready to write as-is.
         if let Some(crc) = &self.crc {
@@ -957,15 +962,13 @@ impl Snapshot {
         }
 
         let end = self.version();
-        let log_segment = &self.log_segment;
-
         // Case 2: a stale on-disk CRC, older than this version. An on-disk CRC at exactly this
         // version would have short-circuited to `AlreadyExists` in `write_checksum`. Advance it
         // over the tail commits.
-        // TODO(#2889): `read_latest_crc` re-reads the CRC from disk. `LazyCrc` was deleted in the
+        // TODO(#2889): `pick_latest_base_crc` re-reads the CRC from disk. `LazyCrc` was deleted in the
         //              pivot to incremental CRC being optional; reintroduce something like it so a
         //              CRC already read during snapshot load is reused here instead of re-read.
-        if let Some(base) = log_segment.read_latest_crc(engine) {
+        if let Some(base) = log_segment.pick_latest_base_crc(engine, None, 0)? {
             span.record("root", "stale_crc");
             let crc = log_segment.build_crc_from_base(engine, &base)?;
             return Ok(Arc::new(crc));
@@ -980,7 +983,7 @@ impl Snapshot {
                 // at the checkpoint version and returns None when ICT is disabled, or errors when
                 // it is enabled but unreadable.
                 let mut crc = log_segment
-                    .build_crc_from_checkpoint(engine)?
+                    .build_crc_from_checkpoint(engine, None)?
                     .ok_or_else(|| unresolved_crc("checkpoint is missing protocol or metadata"))?;
                 crc.in_commit_timestamp_opt = self.get_in_commit_timestamp(engine)?;
                 return Ok(Arc::new(crc));
@@ -996,8 +999,11 @@ impl Snapshot {
                 delta.is_incremental_safe,
                 unresolved_crc("commits after the checkpoint are not incremental-safe")
             );
+            // A fresh open can reconcile an incomplete checkpoint with real tail actions.
+            // Use those same actions to reconstruct a CRC instead of importing a rejected base.
+            let repair = (!log_segment.rejected_crc_versions.is_empty()).then_some(&delta);
             let base = log_segment
-                .build_crc_from_checkpoint(engine)?
+                .build_crc_from_checkpoint(engine, repair)?
                 .ok_or_else(|| unresolved_crc("checkpoint is missing protocol or metadata"))?;
             // The tail delta carries v_end's ICT, which `apply` sets on the result.
             return Ok(Arc::new(base.apply(delta, end)));
