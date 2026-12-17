@@ -903,12 +903,15 @@ impl<MODE: ExecutionMode> TransactionBuilder<CreateTable, MODE> {
     /// Both times are in milliseconds since the Unix epoch. Use stable UUIDs from the logical
     /// table and commit identities when recreating the same table in an independent location.
     /// The commit timestamp applies to `commitInfo.timestamp`. The writer clock supplies the
-    /// filesystem committer's fallback time and any application transaction timestamps.
-    /// Reproducing log bytes also requires stable Add metadata and serialization order.
+    /// filesystem committer's fallback time.
+    /// Byte-identical logs also require stable serialization of the remaining actions.
+    /// In particular, application transaction actions carry wall-clock `lastUpdated` values.
     /// Repeated calls replace all four values.
     ///
-    /// Build rejects protocols with any table features. In particular, in-commit timestamps
-    /// use the writer's actual attempt time and cannot use a replayed timestamp.
+    /// Build requires empty reader features and allows only `invariants` as a writer feature,
+    /// including the implicit invariants for non-null columns. Schema validation still rejects
+    /// explicit `delta.invariants` expressions. In-commit timestamps require the writer's
+    /// actual attempt time.
     #[internal_api]
     pub(crate) fn with_deterministic_create_metadata(
         mut self,
@@ -1164,15 +1167,14 @@ impl<MODE: ExecutionMode> TransactionBuilder<CreateTable, MODE> {
             Protocol::try_new_modern(validated.reader_features, validated.writer_features)?;
         let deterministic_metadata = self.local_state.deterministic_metadata;
         if deterministic_metadata.is_some()
-            && (protocol
-                .reader_features()
-                .is_some_and(|features| !features.is_empty())
-                || protocol
-                    .writer_features()
-                    .is_some_and(|features| !features.is_empty()))
+            && (!matches!(protocol.reader_features(), Some([]))
+                || !matches!(
+                    protocol.writer_features(),
+                    Some([] | [TableFeature::Invariants])
+                ))
         {
             return Err(KernelError::unsupported(
-                "Deterministic CREATE metadata requires a protocol with no table features",
+                "Deterministic CREATE metadata allows only the Invariants writer feature",
             )
             .into());
         }

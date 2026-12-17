@@ -15,7 +15,7 @@ mod variant;
 
 use std::sync::Arc;
 
-use delta_kernel::arrow::array::Int32Array;
+use delta_kernel::arrow::array::{Int64Array, StringArray};
 use delta_kernel::arrow::record_batch::RecordBatch;
 use delta_kernel::committer::FileSystemCommitter;
 use delta_kernel::engine::arrow_conversion::TryIntoArrow;
@@ -118,11 +118,19 @@ async fn test_create_simple_table() -> delta_kernel::Result<()> {
 #[test]
 fn deterministic_create_metadata_reproduces_version_zero_with_data()
 -> Result<(), Box<dyn std::error::Error>> {
-    // GIVEN: One typed Parquet object and fixed identity and timestamps for the same logical table.
-    let schema = schema_ref! { nullable "id": INTEGER };
+    // GIVEN: A non-null dimension Parquet object with fixed table and commit identities.
+    let schema = schema_ref! {
+        not_null "id": LONG,
+        not_null "name": STRING,
+        not_null "group_id": LONG,
+    };
     let batch = RecordBatch::try_new(
         Arc::new(schema.as_ref().try_into_arrow()?),
-        vec![Arc::new(Int32Array::from(vec![Some(7), None, Some(42)]))],
+        vec![
+            Arc::new(Int64Array::from(vec![7, 8, 42])),
+            Arc::new(StringArray::from(vec!["alpha", "beta", "gamma"])),
+            Arc::new(Int64Array::from(vec![1, 1, 2])),
+        ],
     )?;
     let mut parquet = Vec::new();
     let mut writer = ArrowWriter::try_new(&mut parquet, batch.schema(), None)?;
@@ -163,7 +171,13 @@ fn deterministic_create_metadata_reproduces_version_zero_with_data()
         for snapshot in [returned, read_back] {
             assert_eq!(snapshot.version(), 0);
             assert_eq!(snapshot.schema(), schema);
-            let metadata = snapshot.table_configuration().metadata();
+            let config = snapshot.table_configuration();
+            assert_eq!(config.protocol().reader_features(), Some([].as_slice()));
+            assert_eq!(
+                config.protocol().writer_features(),
+                Some([TableFeature::Invariants].as_slice())
+            );
+            let metadata = config.metadata();
             assert_eq!(metadata.id(), table_id.to_string());
             assert_eq!(metadata.created_time(), Some(created_time));
             assert_eq!(
@@ -191,14 +205,18 @@ fn deterministic_create_metadata_reproduces_version_zero_with_data()
     Ok(())
 }
 
-#[test]
-fn deterministic_create_metadata_rejects_in_commit_timestamps() -> delta_kernel::Result<()> {
+#[rstest]
+#[case::in_commit_timestamps("delta.enableInCommitTimestamps")]
+#[case::deletion_vectors("delta.enableDeletionVectors")]
+fn deterministic_create_metadata_rejects_additional_features(
+    #[case] feature_property: &str,
+) -> delta_kernel::Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
-    let result = create_table(&table_path, simple_schema()?, "Test/1.0", true)
+    let result = create_table(&table_path, top_level_non_null_schema(), "Test/1.0", true)
         .with_deterministic_create_metadata(Uuid::new_v4(), 0, Uuid::new_v4(), 1)
-        .with_table_properties([("delta.enableInCommitTimestamps", "true")])
+        .with_table_properties([(feature_property, "true")])
         .build(engine.as_ref(), Box::new(FileSystemCommitter::new()));
-    assert_result_error_with_message(result, "requires a protocol with no table features");
+    assert_result_error_with_message(result, "allows only the Invariants writer feature");
     Ok(())
 }
 
