@@ -3,6 +3,7 @@ use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use delta_kernel_derive::internal_api;
+use uuid::Uuid;
 
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::actions::{CheckpointAction, LastManifestCommit};
@@ -316,6 +317,7 @@ pub struct Transaction<STATE = UpdateTable, MODE: ExecutionMode = Imperative> {
     // commit-wide timestamp (in milliseconds since epoch) - used in ICT, `txn` action, etc. to
     // keep all timestamps within the same commit consistent.
     commit_timestamp: i64,
+    commit_info_override: Option<(i64, Uuid)>,
     // User-provided domain metadata additions (via with_domain_metadata API).
     user_domain_metadata_additions: Vec<DomainMetadata>,
     // System-generated domain metadata produced by create-table transforms, e.g. clustering.
@@ -737,6 +739,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
             skip_dedup_validation: common_state.skip_dedup_validation,
             set_transactions,
             commit_timestamp,
+            commit_info_override: None,
             user_domain_metadata_additions: common_state.domain_metadata_additions,
             system_domain_metadata_additions: vec![],
             provided_row_tracking_high_water_mark: None,
@@ -1262,12 +1265,17 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
     fn prepare_nonfile_actions(&self, engine: &dyn Engine) -> KernelResult<NonfileCommitActions> {
         let set_transactions = self.set_transactions.clone();
         let in_commit_timestamp = self.get_in_commit_timestamp(engine)?;
+        let (timestamp, txn_id) = match self.commit_info_override {
+            Some((timestamp, id)) => (timestamp, Some(id)),
+            None => (self.commit_timestamp, None),
+        };
         let mut kernel_commit_info = CommitInfo::new(
-            self.commit_timestamp,
+            timestamp,
             in_commit_timestamp,
             Some(self.operation.to_string()),
             Some(self.engine_info.clone()),
             self.is_blind_append,
+            txn_id,
         );
         if let Some(operation_parameters) = self.operation_parameters.clone() {
             kernel_commit_info.set_operation_parameters(operation_parameters);
@@ -1699,6 +1707,7 @@ mod tests {
             skip_dedup_validation,
             set_transactions,
             commit_timestamp,
+            commit_info_override,
             user_domain_metadata_additions,
             system_domain_metadata_additions,
             provided_row_tracking_high_water_mark,
@@ -1734,6 +1743,7 @@ mod tests {
         assert!(!skip_dedup_validation);
         assert!(set_transactions.is_empty());
         assert_eq!(commit_timestamp, expected_commit_timestamp);
+        assert!(commit_info_override.is_none());
         assert!(user_domain_metadata_additions.is_empty());
         assert!(system_domain_metadata_additions.is_empty());
         assert!(provided_row_tracking_high_water_mark.is_none());
@@ -3084,10 +3094,10 @@ mod tests {
 
     #[test]
     fn test_blind_append_sets_commit_info_flag() -> KernelResult<()> {
-        let commit_info = CommitInfo::new(1, None, None, None, true);
+        let commit_info = CommitInfo::new(1, None, None, None, true, None);
         assert_eq!(commit_info.is_blind_append, Some(true));
 
-        let commit_info_false = CommitInfo::new(1, None, None, None, false);
+        let commit_info_false = CommitInfo::new(1, None, None, None, false, None);
         assert_eq!(commit_info_false.is_blind_append, None);
         Ok(())
     }

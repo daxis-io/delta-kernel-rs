@@ -403,6 +403,7 @@ impl Metadata {
     ///
     /// Returns an error if there are any metadata columns in the schema.
     #[internal_api]
+    #[cfg_attr(not(feature = "internal-api"), allow(dead_code))]
     pub(crate) fn try_new(
         name: Option<String>,
         description: Option<String>,
@@ -410,6 +411,26 @@ impl Metadata {
         partition_columns: Vec<String>,
         created_time: i64,
         configuration: HashMap<String, String>,
+    ) -> KernelResult<Self> {
+        Self::try_new_with_id(
+            name,
+            description,
+            schema,
+            partition_columns,
+            created_time,
+            configuration,
+            None,
+        )
+    }
+
+    pub(crate) fn try_new_with_id(
+        name: Option<String>,
+        description: Option<String>,
+        schema: SchemaRef,
+        partition_columns: Vec<String>,
+        created_time: i64,
+        configuration: HashMap<String, String>,
+        id: Option<uuid::Uuid>,
     ) -> KernelResult<Self> {
         // Validate that the schema does not contain metadata columns
         // Note: We don't have to look for nested metadata columns because that is already validated
@@ -422,7 +443,7 @@ impl Metadata {
         }
 
         Ok(Self {
-            id: uuid::Uuid::new_v4().to_string(),
+            id: id.unwrap_or_else(uuid::Uuid::new_v4).to_string(),
             name,
             description,
             // As of Delta Lake 0.3.0, user-facing APIs only allow the creation of tables where
@@ -947,6 +968,7 @@ impl CommitInfo {
         operation: Option<String>,
         engine_info: Option<String>,
         is_blind_append: bool,
+        txn_id: Option<uuid::Uuid>,
     ) -> Self {
         Self {
             timestamp: Some(timestamp),
@@ -957,7 +979,7 @@ impl CommitInfo {
             kernel_version: Some(format!("v{KERNEL_VERSION}")),
             is_blind_append: is_blind_append.then_some(true),
             engine_info,
-            txn_id: Some(uuid::Uuid::new_v4().to_string()),
+            txn_id: Some(txn_id.unwrap_or_else(uuid::Uuid::new_v4).to_string()),
             tags: None,
             #[cfg(feature = "adaptive-metadata-in-dev")]
             data_change: None,
