@@ -1,8 +1,10 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 
 #[cfg(doc)]
 use super::Transaction;
 use crate::EngineData;
+use crate::actions::deletion_vector::DeletionVectorDescriptor;
 use crate::engine_data::FilteredEngineData;
 #[cfg(feature = "declarative-plans")]
 use crate::plans::RelationRef;
@@ -35,6 +37,8 @@ pub(crate) trait StagedDataChanges {
 #[derive(Default)]
 pub struct Imperative {
     pub(super) add_files_metadata: Vec<Arc<dyn EngineData>>,
+    // The CREATE opt-in and descriptors keyed by Add batch index.
+    pub(super) create_deletion_vectors: Option<HashMap<usize, DeletionVectorDescriptor>>,
     pub(super) remove_files_metadata: Vec<Arc<FilteredEngineData>>,
     // Matched scan files with new DV descriptors and rewritten statistics appended.
     pub(super) dv_matched_files: Vec<Arc<FilteredEngineData>>,

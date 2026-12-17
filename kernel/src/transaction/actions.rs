@@ -3,9 +3,10 @@
 use std::sync::LazyLock;
 
 use crate::KernelResult;
-use crate::actions::REMOVE_SCHEMA;
+use crate::actions::deletion_vector::DeletionVectorDescriptor;
+use crate::actions::{ADD_SCHEMA, REMOVE_SCHEMA};
 use crate::expressions::{
-    Expression, ExpressionRef, Predicate, UnaryExpressionOp, col, lit, null_lit,
+    Expression, ExpressionRef, Predicate, UnaryExpressionOp, col, column_name, lit, null_lit,
 };
 use crate::scan::log_replay::{
     BASE_ROW_ID_NAME, DEFAULT_ROW_COMMIT_VERSION_NAME, FILE_CONSTANT_VALUES_NAME,
@@ -19,12 +20,19 @@ static DATA_CHANGE_COLUMN: LazyLock<StructField> =
 
 /// Builds the projection for converting add file metadata into commit-ready Add actions.
 ///
-/// Serializes `stats` as JSON and sets `dataChange`.
+/// Serializes `stats` as JSON and sets `dataChange`. A supplied DV must already be
+/// validated for the single metadata row, with wide bounds in its statistics.
 pub(super) fn build_add_action_projection(
     input_schema: &StructType,
     data_change: bool,
+    deletion_vector: Option<DeletionVectorDescriptor>,
 ) -> KernelResult<(SchemaRef, ExpressionRef)> {
-    ProjectionStructPatchBuilder::new(input_schema)
+    let mut projection = ProjectionStructPatchBuilder::new(input_schema);
+    if let Some(descriptor) = deletion_vector {
+        let field = ADD_SCHEMA.field_at(&column_name!("deletionVector"))?;
+        projection = projection.append(field.clone(), lit(descriptor));
+    }
+    projection
         .insert_after(
             "modificationTime",
             DATA_CHANGE_COLUMN.clone(),

@@ -51,7 +51,7 @@ use crate::table_properties::{
 use crate::transaction::create_table::CreateTableTransaction;
 use crate::transaction::data_layout::DataLayout;
 use crate::transaction::{CommitOperation, CreateTable, ExecutionMode, Imperative, Transaction};
-use crate::utils::{current_time_ms, try_parse_uri};
+use crate::utils::{current_time_ms, require, try_parse_uri};
 use crate::{Engine, KernelError, KernelResult, Result, StorageHandler};
 
 /// Table features allowed to be enabled via `delta.feature.*=supported` during CREATE TABLE.
@@ -895,6 +895,37 @@ impl TransactionBuilder<CreateTable> {
             _mode: PhantomData,
         }
     }
+
+    /// Builds a fixture CREATE transaction that can stage files with deletion vectors.
+    ///
+    /// Requires deterministic CREATE metadata, `dataChange=true`, and
+    /// `delta.enableDeletionVectors=true`. The protocol must list
+    /// DeletionVectors on the reader side and DeletionVectors and Invariants on the writer side.
+    /// Requires file-action deduplication validation. At least one file must be staged through
+    /// [`Transaction::add_file_with_deletion_vector`] before committing.
+    #[cfg(all(
+        feature = "internal-api",
+        any(
+            feature = "default-engine-base",
+            all(feature = "arrow-only", feature = "arrow-expression")
+        )
+    ))]
+    pub fn build_with_staged_deletion_vectors(
+        self,
+        engine: &dyn Engine,
+        committer: Box<dyn Committer>,
+    ) -> Result<CreateTableTransaction> {
+        require!(
+            !self.common_state.skip_dedup_validation,
+            KernelError::unsupported(
+                "CREATE with staged deletion vectors requires dedup validation"
+            )
+            .into()
+        );
+        let mut txn = self.build_inner(engine, committer, true)?;
+        txn.staged_data_changes.create_deletion_vectors = Some(HashMap::new());
+        Ok(txn)
+    }
 }
 
 impl<MODE: ExecutionMode> TransactionBuilder<CreateTable, MODE> {
@@ -911,7 +942,8 @@ impl<MODE: ExecutionMode> TransactionBuilder<CreateTable, MODE> {
     /// Build requires empty reader features and allows only `invariants` as a writer feature,
     /// including the implicit invariants for non-null columns. Schema validation still rejects
     /// explicit `delta.invariants` expressions. In-commit timestamps require the writer's
-    /// actual attempt time.
+    /// actual attempt time. The fixture-only staged DV build also admits the exact enabled
+    /// DeletionVectors and Invariants protocol combination it validates.
     #[internal_api]
     pub(crate) fn with_deterministic_create_metadata(
         mut self,
@@ -1072,6 +1104,15 @@ impl<MODE: ExecutionMode> TransactionBuilder<CreateTable, MODE> {
         engine: &dyn Engine,
         committer: Box<dyn Committer>,
     ) -> Result<CreateTableTransaction<MODE>> {
+        self.build_inner(engine, committer, false)
+    }
+
+    fn build_inner(
+        self,
+        engine: &dyn Engine,
+        committer: Box<dyn Committer>,
+        stage_deletion_vectors: bool,
+    ) -> Result<CreateTableTransaction<MODE>> {
         self.common_state.validate()?;
 
         // Validate path
@@ -1163,10 +1204,33 @@ impl<MODE: ExecutionMode> TransactionBuilder<CreateTable, MODE> {
             &mut validated.writer_features,
         );
         // Create Protocol action with table features support
+        let deletion_vectors_enabled = validated.is_property_true(ENABLE_DELETION_VECTORS);
         let protocol =
             Protocol::try_new_modern(validated.reader_features, validated.writer_features)?;
         let deterministic_metadata = self.local_state.deterministic_metadata;
-        if deterministic_metadata.is_some()
+        if stage_deletion_vectors {
+            require!(
+                deterministic_metadata.is_some()
+                    && self.common_state.data_change
+                    && deletion_vectors_enabled
+                    && matches!(
+                        protocol.reader_features(),
+                        Some([TableFeature::DeletionVectors])
+                    )
+                    && matches!(
+                        protocol.writer_features(),
+                        Some(
+                            [TableFeature::DeletionVectors, TableFeature::Invariants]
+                                | [TableFeature::Invariants, TableFeature::DeletionVectors]
+                        )
+                    ),
+                KernelError::unsupported(
+                    "CREATE with staged deletion vectors requires deterministic metadata, dataChange=true, \
+                     and enabled DeletionVectors with only Invariants as an additional writer feature",
+                )
+                .into()
+            );
+        } else if deterministic_metadata.is_some()
             && (!matches!(protocol.reader_features(), Some([]))
                 || !matches!(
                     protocol.writer_features(),
