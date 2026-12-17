@@ -861,6 +861,14 @@ pub struct CreateTableBuilderState {
     /// One entry per `with_table_properties` call, in call order.
     table_properties: Vec<Vec<(String, String)>>,
     data_layout: DataLayout,
+    deterministic_metadata: Option<DeterministicCreateMetadata>,
+}
+
+struct DeterministicCreateMetadata {
+    table_id: Uuid,
+    created_time: i64,
+    commit_id: Uuid,
+    commit_timestamp: i64,
 }
 
 impl TransactionBuilder<CreateTable> {
@@ -882,6 +890,7 @@ impl TransactionBuilder<CreateTable> {
                 schema,
                 table_properties: Vec::new(),
                 data_layout: DataLayout::None,
+                deterministic_metadata: None,
             },
             _mode: PhantomData,
         }
@@ -889,6 +898,34 @@ impl TransactionBuilder<CreateTable> {
 }
 
 impl<MODE: ExecutionMode> TransactionBuilder<CreateTable, MODE> {
+    /// Supplies the table UUID and creation time, and the version-zero commit UUID and timestamp.
+    ///
+    /// Both times are in milliseconds since the Unix epoch. Use stable UUIDs from the logical
+    /// table and commit identities when recreating the same table in an independent location.
+    /// The commit timestamp applies to `commitInfo.timestamp`. The writer clock supplies the
+    /// filesystem committer's fallback time and any application transaction timestamps.
+    /// Reproducing log bytes also requires stable Add metadata and serialization order.
+    /// Repeated calls replace all four values.
+    ///
+    /// Build rejects protocols with any table features. In particular, in-commit timestamps
+    /// use the writer's actual attempt time and cannot use a replayed timestamp.
+    #[internal_api]
+    pub(crate) fn with_deterministic_create_metadata(
+        mut self,
+        table_id: Uuid,
+        created_time: i64,
+        commit_id: Uuid,
+        commit_timestamp: i64,
+    ) -> Self {
+        self.local_state.deterministic_metadata = Some(DeterministicCreateMetadata {
+            table_id,
+            created_time,
+            commit_id,
+            commit_timestamp,
+        });
+        self
+    }
+
     /// Sets table properties for the new Delta table.
     ///
     /// Custom application properties (those not starting with `delta.`) are always allowed.
@@ -1125,6 +1162,20 @@ impl<MODE: ExecutionMode> TransactionBuilder<CreateTable, MODE> {
         // Create Protocol action with table features support
         let protocol =
             Protocol::try_new_modern(validated.reader_features, validated.writer_features)?;
+        let deterministic_metadata = self.local_state.deterministic_metadata;
+        if deterministic_metadata.is_some()
+            && (protocol
+                .reader_features()
+                .is_some_and(|features| !features.is_empty())
+                || protocol
+                    .writer_features()
+                    .is_some_and(|features| !features.is_empty()))
+        {
+            return Err(KernelError::unsupported(
+                "Deterministic CREATE metadata requires a protocol with no table features",
+            )
+            .into());
+        }
 
         // Create Metadata action with filtered properties (feature signals removed)
         // Use effective_schema which includes column mapping annotations if enabled
@@ -1134,13 +1185,20 @@ impl<MODE: ExecutionMode> TransactionBuilder<CreateTable, MODE> {
             .partition_columns
             .map(|cols| cols.into_iter().map(|c| c.into_inner().remove(0)).collect())
             .unwrap_or_default();
-        let metadata = Metadata::try_new(
+        let created_time = match &deterministic_metadata {
+            Some(metadata) => metadata.created_time,
+            None => current_time_ms()?,
+        };
+        let metadata = Metadata::try_new_with_id(
             None, // name
             None, // description
             effective_schema.clone(),
             partition_columns,
-            current_time_ms()?,
+            created_time,
             validated.properties,
+            deterministic_metadata
+                .as_ref()
+                .map(|metadata| metadata.table_id),
         )?;
 
         // Build TableConfiguration directly for the new table
@@ -1161,6 +1219,7 @@ impl<MODE: ExecutionMode> TransactionBuilder<CreateTable, MODE> {
             data_layout_result.system_domain_metadata,
             data_layout_result.clustering_columns,
             self.common_state,
+            deterministic_metadata,
         )?;
         transaction.validate_domain_metadata_operations()?;
         Ok(transaction)
@@ -1173,6 +1232,7 @@ fn try_new_create_table<MODE: ExecutionMode>(
     system_domain_metadata: Vec<DomainMetadata>,
     clustering_columns: Option<Vec<ColumnName>>,
     common_state: TransactionBuilderState,
+    deterministic_metadata: Option<DeterministicCreateMetadata>,
 ) -> Result<Transaction<CreateTable, MODE>> {
     validate_iceberg_compat_if_needed(
         &effective_table_config,
@@ -1190,6 +1250,8 @@ fn try_new_create_table<MODE: ExecutionMode>(
     );
     let commit_timestamp = current_time_ms()?;
     Ok(Transaction {
+        commit_info_override: deterministic_metadata
+            .map(|metadata| (metadata.commit_timestamp, metadata.commit_id)),
         should_emit_protocol: true,
         should_emit_metadata: true,
         system_domain_metadata_additions: system_domain_metadata,

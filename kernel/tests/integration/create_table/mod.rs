@@ -15,7 +15,11 @@ mod variant;
 
 use std::sync::Arc;
 
+use delta_kernel::arrow::array::Int32Array;
+use delta_kernel::arrow::record_batch::RecordBatch;
 use delta_kernel::committer::FileSystemCommitter;
+use delta_kernel::engine::arrow_conversion::TryIntoArrow;
+use delta_kernel::parquet::arrow::ArrowWriter;
 use delta_kernel::schema::{
     ColumnMetadataKey, DataType, MetadataValue, StructField, StructType, schema_ref,
 };
@@ -29,7 +33,11 @@ use delta_kernel::transaction::data_layout::DataLayout;
 use delta_kernel::{KernelError, KernelResult};
 use rstest::rstest;
 use serde_json::Value;
-use test_utils::{assert_result_error_with_message, test_table_setup, test_table_setup_mt};
+use test_utils::{
+    assert_result_error_with_message, create_add_files_metadata, read_actions_from_commit,
+    read_scan, test_table_setup, test_table_setup_mt,
+};
+use uuid::Uuid;
 
 /// Helper to create a simple two-column schema for tests.
 /// Shared with sub-modules.
@@ -104,6 +112,93 @@ async fn test_create_simple_table() -> delta_kernel::Result<()> {
     assert!(field_names.contains(&"timestamp".to_string()));
     assert!(field_names.contains(&"properties".to_string()));
 
+    Ok(())
+}
+
+#[test]
+fn deterministic_create_metadata_reproduces_version_zero_with_data()
+-> Result<(), Box<dyn std::error::Error>> {
+    // GIVEN: One typed Parquet object and fixed identity and timestamps for the same logical table.
+    let schema = schema_ref! { nullable "id": INTEGER };
+    let batch = RecordBatch::try_new(
+        Arc::new(schema.as_ref().try_into_arrow()?),
+        vec![Arc::new(Int32Array::from(vec![Some(7), None, Some(42)]))],
+    )?;
+    let mut parquet = Vec::new();
+    let mut writer = ArrowWriter::try_new(&mut parquet, batch.schema(), None)?;
+    writer.write(&batch)?;
+    writer.close()?;
+
+    let table_id = Uuid::parse_str("910bd2ac-49b5-4b53-83a0-d7924972ac14")?;
+    let commit_id = Uuid::parse_str("bc00d5f9-1f26-480c-91ed-2f6b341b1d02")?;
+    let created_time = 1_700_000_000_000;
+    let commit_timestamp = created_time + 1;
+    let mut v0_logs = Vec::new();
+
+    for _ in 0..2 {
+        // WHEN: The same object and Add metadata are committed at independent table roots.
+        let (temp_dir, table_path, engine) = test_table_setup()?;
+        let table_url = delta_kernel::try_parse_uri(&table_path)?;
+        std::fs::write(temp_dir.path().join("data.parquet"), &parquet)?;
+        let mut txn = create_table(&table_path, schema.clone(), "Test/1.0", true)
+            .with_deterministic_create_metadata(table_id, created_time, commit_id, commit_timestamp)
+            .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
+        txn.add_files(create_add_files_metadata(
+            txn.add_files_schema(),
+            vec![(
+                "data.parquet",
+                i64::try_from(parquet.len())?,
+                created_time,
+                Some(3),
+            )],
+        )?);
+        let returned = txn.commit(engine.as_ref())?.unwrap_post_commit_snapshot();
+
+        // THEN: Both snapshot paths agree on v0 metadata and read the original typed rows.
+        let read_back = Snapshot::builder_for(table_url.clone()).build(engine.as_ref())?;
+        assert_eq!(
+            returned.table_configuration().metadata(),
+            read_back.table_configuration().metadata()
+        );
+        for snapshot in [returned, read_back] {
+            assert_eq!(snapshot.version(), 0);
+            assert_eq!(snapshot.schema(), schema);
+            let metadata = snapshot.table_configuration().metadata();
+            assert_eq!(metadata.id(), table_id.to_string());
+            assert_eq!(metadata.created_time(), Some(created_time));
+            assert_eq!(
+                snapshot.reader().get_in_commit_timestamp(engine.as_ref())?,
+                None
+            );
+            assert!(snapshot.reader().get_timestamp(engine.as_ref())? > commit_timestamp);
+            let scan = snapshot.scan_builder().build()?;
+            assert_eq!(
+                read_scan(&scan, engine.clone())?,
+                std::slice::from_ref(&batch)
+            );
+        }
+        let info = read_actions_from_commit(&table_url, 0, "commitInfo")?;
+        assert_eq!(info.len(), 1);
+        assert_eq!(info[0]["timestamp"], commit_timestamp);
+        assert_eq!(info[0]["txnId"], commit_id.to_string());
+        assert!(info[0].get("inCommitTimestamp").is_none());
+        v0_logs.push(std::fs::read(
+            temp_dir.path().join("_delta_log/00000000000000000000.json"),
+        )?);
+    }
+
+    assert_eq!(v0_logs[0], v0_logs[1]);
+    Ok(())
+}
+
+#[test]
+fn deterministic_create_metadata_rejects_in_commit_timestamps() -> delta_kernel::Result<()> {
+    let (_temp_dir, table_path, engine) = test_table_setup()?;
+    let result = create_table(&table_path, simple_schema()?, "Test/1.0", true)
+        .with_deterministic_create_metadata(Uuid::new_v4(), 0, Uuid::new_v4(), 1)
+        .with_table_properties([("delta.enableInCommitTimestamps", "true")])
+        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()));
+    assert_result_error_with_message(result, "requires a protocol with no table features");
     Ok(())
 }
 
