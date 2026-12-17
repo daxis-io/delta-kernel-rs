@@ -144,8 +144,8 @@ impl Validation for AddFileUniquenessValidation<'_> {
         getters: &[&'a dyn GetData<'a>],
     ) -> KernelResult<()> {
         let path: &str = getters[PATH].get(row, "path")?;
-        // Plain staged adds carry no deletion vector (the mandatory add-file schema has no
-        // deletionVector column), so the dv-id is always None here.
+        // CREATE DVs are attached after validation. The uniqueness check still rejects any
+        // duplicate Add path, and CREATE has no Remove actions to check for matching DV ids.
         self.uniqueness_validator.record_add(path, None /* dv_id */)
     }
 }

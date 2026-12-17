@@ -15,10 +15,15 @@ mod variant;
 
 use std::sync::Arc;
 
-use delta_kernel::arrow::array::{Int64Array, StringArray};
+use delta_kernel::actions::deletion_vector::{DeletionVectorDescriptor, DeletionVectorStorageType};
+use delta_kernel::actions::deletion_vector_writer::{
+    KernelDeletionVector, StreamingDeletionVectorWriter,
+};
+use delta_kernel::arrow::array::{ArrayRef, BooleanArray, Int64Array, StringArray, StructArray};
 use delta_kernel::arrow::record_batch::RecordBatch;
 use delta_kernel::committer::FileSystemCommitter;
 use delta_kernel::engine::arrow_conversion::TryIntoArrow;
+use delta_kernel::engine::arrow_data::EngineDataArrowExt;
 use delta_kernel::parquet::arrow::ArrowWriter;
 use delta_kernel::schema::{
     ColumnMetadataKey, DataType, MetadataValue, StructField, StructType, schema_ref,
@@ -115,9 +120,13 @@ async fn test_create_simple_table() -> delta_kernel::Result<()> {
     Ok(())
 }
 
-#[test]
-fn deterministic_create_metadata_reproduces_version_zero_with_data()
--> Result<(), Box<dyn std::error::Error>> {
+#[rstest]
+#[case::plain(None)]
+#[case::inline(Some(DeletionVectorStorageType::Inline))]
+#[case::packed_relative(Some(DeletionVectorStorageType::PersistedRelative))]
+fn deterministic_create_metadata_reproduces_version_zero_with_data(
+    #[case] storage_type: Option<DeletionVectorStorageType>,
+) -> Result<(), Box<dyn std::error::Error>> {
     // GIVEN: A non-null dimension Parquet object with fixed table and commit identities.
     let schema = schema_ref! {
         not_null "id": LONG,
@@ -143,15 +152,83 @@ fn deterministic_create_metadata_reproduces_version_zero_with_data()
     let commit_timestamp = created_time + 1;
     let mut v0_logs = Vec::new();
 
+    let mut packed_bytes = Vec::new();
+    let packed_uuid = Uuid::from_u128(0xca77);
+    let descriptor = match storage_type {
+        Some(DeletionVectorStorageType::Inline) => {
+            Some(DeletionVectorDescriptor::inline_from_positions([0])?)
+        }
+        Some(DeletionVectorStorageType::PersistedRelative) => {
+            let mut writer = StreamingDeletionVectorWriter::new(&mut packed_bytes);
+            let mut unrelated = KernelDeletionVector::new();
+            unrelated.add_deleted_row_indexes([2]);
+            writer.write_deletion_vector(unrelated)?;
+            let mut deleted = KernelDeletionVector::new();
+            deleted.add_deleted_row_indexes([0]);
+            let frame = writer.write_deletion_vector(deleted)?;
+            writer.finalize()?;
+            assert!(frame.offset > 1);
+            Some(DeletionVectorDescriptor::try_new(
+                DeletionVectorStorageType::PersistedRelative,
+                format!("dv{}", z85::encode(packed_uuid.as_bytes())),
+                Some(frame.offset),
+                frame.size_in_bytes,
+                frame.cardinality,
+            )?)
+        }
+        None => None,
+        other => panic!("unexpected test storage type {other:?}"),
+    };
+    let expected = if descriptor.is_some() {
+        batch.slice(1, 2)
+    } else {
+        batch.clone()
+    };
+
     for _ in 0..2 {
-        // WHEN: The same object and Add metadata are committed at independent table roots.
+        // WHEN: Identical objects and Add metadata are committed at independent table roots.
         let (temp_dir, table_path, engine) = test_table_setup()?;
         let table_url = delta_kernel::try_parse_uri(&table_path)?;
         std::fs::write(temp_dir.path().join("data.parquet"), &parquet)?;
-        let mut txn = create_table(&table_path, schema.clone(), "Test/1.0", true)
-            .with_deterministic_create_metadata(table_id, created_time, commit_id, commit_timestamp)
-            .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
-        txn.add_files(create_add_files_metadata(
+        if !packed_bytes.is_empty() {
+            let directory = temp_dir.path().join("dv");
+            std::fs::create_dir(&directory)?;
+            std::fs::write(
+                directory.join(format!("deletion_vector_{packed_uuid}.bin")),
+                &packed_bytes,
+            )?;
+        }
+        let builder = create_table(&table_path, schema.clone(), "Test/1.0", true)
+            .with_deterministic_create_metadata(
+                table_id,
+                created_time,
+                commit_id,
+                commit_timestamp,
+            );
+        let mut txn = if descriptor.is_some() {
+            builder
+                .with_table_properties([("delta.enableDeletionVectors", "true")])
+                .build_with_staged_deletion_vectors(
+                    engine.as_ref(),
+                    Box::new(FileSystemCommitter::new()),
+                )?
+        } else {
+            builder.build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
+        };
+        // A plain Add before the packed Add must keep its independent action and row count.
+        if !packed_bytes.is_empty() {
+            std::fs::write(temp_dir.path().join("plain.parquet"), &parquet)?;
+            txn.add_files(create_add_files_metadata(
+                txn.add_files_schema(),
+                vec![(
+                    "plain.parquet",
+                    i64::try_from(parquet.len())?,
+                    created_time,
+                    Some(3),
+                )],
+            )?);
+        }
+        let metadata = create_add_files_metadata(
             txn.add_files_schema(),
             vec![(
                 "data.parquet",
@@ -159,11 +236,22 @@ fn deterministic_create_metadata_reproduces_version_zero_with_data()
                 created_time,
                 Some(3),
             )],
-        )?);
+        )?;
+        if let Some(descriptor) = &descriptor {
+            txn.add_file_with_deletion_vector(
+                engine.as_ref(),
+                fixture_add_with_column_stats(metadata.try_into_record_batch()?)?,
+                descriptor.clone(),
+            )?;
+        } else {
+            txn.add_files(metadata);
+        }
         let returned = txn.commit(engine.as_ref())?.unwrap_post_commit_snapshot();
 
-        // THEN: Both snapshot paths agree on v0 metadata and read the original typed rows.
-        let read_back = Snapshot::builder_for(table_url.clone()).build(engine.as_ref())?;
+        // THEN: Both v0 snapshots retain the provenance and scan only the live typed rows.
+        let read_back = Snapshot::builder_for(table_url.clone())
+            .at_version(0)
+            .build(engine.as_ref())?;
         assert_eq!(
             returned.table_configuration().metadata(),
             read_back.table_configuration().metadata()
@@ -172,11 +260,21 @@ fn deterministic_create_metadata_reproduces_version_zero_with_data()
             assert_eq!(snapshot.version(), 0);
             assert_eq!(snapshot.schema(), schema);
             let config = snapshot.table_configuration();
-            assert_eq!(config.protocol().reader_features(), Some([].as_slice()));
+            let (readers, writers) = if descriptor.is_some() {
+                (
+                    vec![TableFeature::DeletionVectors],
+                    vec![TableFeature::DeletionVectors, TableFeature::Invariants],
+                )
+            } else {
+                (vec![], vec![TableFeature::Invariants])
+            };
             assert_eq!(
-                config.protocol().writer_features(),
-                Some([TableFeature::Invariants].as_slice())
+                config.protocol().reader_features(),
+                Some(readers.as_slice())
             );
+            let actual = config.protocol().writer_features().unwrap();
+            assert_eq!(actual.len(), writers.len());
+            assert!(writers.iter().all(|feature| actual.contains(feature)));
             let metadata = config.metadata();
             assert_eq!(metadata.id(), table_id.to_string());
             assert_eq!(metadata.created_time(), Some(created_time));
@@ -185,12 +283,56 @@ fn deterministic_create_metadata_reproduces_version_zero_with_data()
                 None
             );
             assert!(snapshot.reader().get_timestamp(engine.as_ref())? > commit_timestamp);
-            let scan = snapshot.scan_builder().build()?;
-            assert_eq!(
-                read_scan(&scan, engine.clone())?,
-                std::slice::from_ref(&batch)
-            );
+            let scan = snapshot.clone().scan_builder().build()?;
+            let mut files = Vec::new();
+            for metadata in scan.scan_metadata(engine.as_ref())? {
+                files = metadata?.visit_scan_files(files, Vec::push)?;
+            }
+            assert_eq!(files.len(), 1 + usize::from(!packed_bytes.is_empty()));
+            let file = files
+                .iter()
+                .find(|file| file.path == "data.parquet")
+                .unwrap();
+            assert_eq!(file.deletion_vector_descriptor(), descriptor.as_ref());
+            if let Some(descriptor) = &descriptor {
+                assert_eq!(
+                    file.deletion_vector_descriptor()
+                        .unwrap()
+                        .unique_id_for(&snapshot)?,
+                    descriptor.unique_id_for(&snapshot)?
+                );
+            }
+            let mut rows = read_scan(&scan, engine.clone())?;
+            rows.sort_by_key(RecordBatch::num_rows);
+            let expected_rows = if packed_bytes.is_empty() {
+                vec![expected.clone()]
+            } else {
+                assert!(files.iter().any(|file| file.path == "plain.parquet"
+                    && file.deletion_vector_descriptor().is_none()));
+                vec![expected.clone(), batch.clone()]
+            };
+            assert_eq!(rows, expected_rows);
         }
+        let adds = read_actions_from_commit(&table_url, 0, "add")?;
+        assert_eq!(adds.len(), 1 + usize::from(!packed_bytes.is_empty()));
+        let add = adds
+            .iter()
+            .find(|add| add["path"] == "data.parquet")
+            .unwrap();
+        let stats: Value = serde_json::from_str(add["stats"].as_str().unwrap())?;
+        assert_eq!(stats["numRecords"], 3);
+        assert_eq!(stats["tightBounds"], descriptor.is_none());
+        if let Some(descriptor) = &descriptor {
+            assert_eq!(stats["minValues"]["id"], 7);
+            assert_eq!(stats["maxValues"]["id"], 42);
+            let logged = &add["deletionVector"];
+            assert_eq!(logged["storageType"], descriptor.storage_type.to_string());
+            assert_eq!(logged["pathOrInlineDv"], descriptor.path_or_inline_dv);
+            assert_eq!(logged["offset"], serde_json::to_value(descriptor.offset)?);
+            assert_eq!(logged["sizeInBytes"], descriptor.size_in_bytes);
+            assert_eq!(logged["cardinality"], descriptor.cardinality);
+        }
+        assert!(read_actions_from_commit(&table_url, 0, "remove")?.is_empty());
         let info = read_actions_from_commit(&table_url, 0, "commitInfo")?;
         assert_eq!(info.len(), 1);
         assert_eq!(info[0]["timestamp"], commit_timestamp);
@@ -205,9 +347,47 @@ fn deterministic_create_metadata_reproduces_version_zero_with_data()
     Ok(())
 }
 
+fn fixture_add_with_column_stats(metadata: RecordBatch) -> KernelResult<RecordBatch> {
+    let id_stat = |id| -> KernelResult<ArrayRef> {
+        Ok(Arc::new(StructArray::from(RecordBatch::try_from_iter([
+            ("id", Arc::new(Int64Array::from(vec![id])) as ArrayRef),
+        ])?)))
+    };
+    let stats = Arc::new(StructArray::from(RecordBatch::try_from_iter([
+        (
+            "numRecords",
+            Arc::new(Int64Array::from(vec![3])) as ArrayRef,
+        ),
+        ("minValues", id_stat(7)?),
+        ("maxValues", id_stat(42)?),
+        (
+            "tightBounds",
+            Arc::new(BooleanArray::from(vec![true])) as ArrayRef,
+        ),
+    ])?)) as ArrayRef;
+    Ok(RecordBatch::try_from_iter(
+        metadata
+            .schema()
+            .fields()
+            .iter()
+            .zip(metadata.columns())
+            .map(|(field, column)| {
+                let name = field.name();
+                (
+                    name,
+                    if name == "stats" {
+                        stats.clone()
+                    } else {
+                        column.clone()
+                    },
+                )
+            }),
+    )?)
+}
+
 #[rstest]
 #[case::in_commit_timestamps("delta.enableInCommitTimestamps")]
-#[case::deletion_vectors("delta.enableDeletionVectors")]
+#[case::deletion_vectors_without_staged_opt_in("delta.enableDeletionVectors")]
 fn deterministic_create_metadata_rejects_additional_features(
     #[case] feature_property: &str,
 ) -> delta_kernel::Result<()> {
@@ -217,6 +397,94 @@ fn deterministic_create_metadata_rejects_additional_features(
         .with_table_properties([(feature_property, "true")])
         .build(engine.as_ref(), Box::new(FileSystemCommitter::new()));
     assert_result_error_with_message(result, "allows only the Invariants writer feature");
+    Ok(())
+}
+
+#[rstest]
+#[case::no_dv(true, &[])]
+#[case::supported_only(true, &[("delta.feature.deletionVectors", "supported")])]
+#[case::dv_and_ict(true, &[("delta.enableDeletionVectors", "true"), ("delta.enableInCommitTimestamps", "true")])]
+#[case::without_deterministic_opt_in(false, &[("delta.enableDeletionVectors", "true")])]
+fn staged_create_dv_requires_opt_in_and_vetted_protocol(
+    #[case] deterministic: bool,
+    #[case] properties: &[(&str, &str)],
+) -> delta_kernel::Result<()> {
+    let (temp_dir, table_path, engine) = test_table_setup()?;
+    let builder = create_table(&table_path, top_level_non_null_schema(), "Test/1.0", true)
+        .with_table_properties(properties.iter().copied());
+    let builder = if deterministic {
+        builder.with_deterministic_create_metadata(Uuid::new_v4(), 0, Uuid::new_v4(), 1)
+    } else {
+        builder
+    };
+    let result = builder
+        .build_with_staged_deletion_vectors(engine.as_ref(), Box::new(FileSystemCommitter::new()));
+    assert_result_error_with_message(result, "requires deterministic metadata");
+    assert!(
+        !temp_dir
+            .path()
+            .join("_delta_log/00000000000000000000.json")
+            .exists()
+    );
+    Ok(())
+}
+
+#[rstest]
+#[case::cardinality_exceeds_count(Some(3), 4, 0, "cardinality exceeds")]
+#[case::cardinality_disagrees_with_payload(Some(3), 0, 0, "cardinality")]
+#[case::position_out_of_bounds(Some(3), 1, 3, "Position")]
+#[case::incorrect_physical_count(Some(2), 1, 0, "has 3 physical rows")]
+#[case::missing_physical_count(None, 1, 0, "stats.numRecords")]
+fn staged_create_dv_rejects_invalid_rows_before_publishing(
+    #[case] num_records: Option<i64>,
+    #[case] cardinality: i64,
+    #[case] deleted_index: u64,
+    #[case] expected_error: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    // GIVEN: Three physical rows and a caller-supplied descriptor and statistics.
+    let (temp_dir, table_path, engine) = test_table_setup()?;
+    let schema = schema_ref! { not_null "id": LONG };
+    let batch = RecordBatch::try_new(
+        Arc::new(schema.as_ref().try_into_arrow()?),
+        vec![Arc::new(Int64Array::from(vec![7, 8, 42]))],
+    )?;
+    let mut file = std::fs::File::create(temp_dir.path().join("data.parquet"))?;
+    let mut writer = ArrowWriter::try_new(&mut file, batch.schema(), None)?;
+    writer.write(&batch)?;
+    writer.close()?;
+    let mut descriptor = DeletionVectorDescriptor::inline_from_positions([deleted_index])?;
+    descriptor.cardinality = cardinality;
+    let mut txn = create_table(&table_path, schema, "Test/1.0", true)
+        .with_deterministic_create_metadata(Uuid::new_v4(), 0, Uuid::new_v4(), 1)
+        .with_table_properties([("delta.enableDeletionVectors", "true")])
+        .build_with_staged_deletion_vectors(
+            engine.as_ref(),
+            Box::new(FileSystemCommitter::new()),
+        )?;
+    let metadata = create_add_files_metadata(
+        txn.add_files_schema(),
+        vec![(
+            "data.parquet",
+            i64::try_from(file.metadata()?.len())?,
+            0,
+            num_records,
+        )],
+    )?
+    .try_into_record_batch()?;
+
+    // WHEN: The caller tries to stage the invalid Add and then commit.
+    let result = txn.add_file_with_deletion_vector(engine.as_ref(), metadata, descriptor);
+    assert_result_error_with_message(result, expected_error);
+    let commit = txn.commit(engine.as_ref());
+
+    // THEN: Staging left the transaction empty, and commit publishes no version zero.
+    assert_result_error_with_message(commit, "requires at least one staged DV");
+    assert!(
+        !temp_dir
+            .path()
+            .join("_delta_log/00000000000000000000.json")
+            .exists()
+    );
     Ok(())
 }
 

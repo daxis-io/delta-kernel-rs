@@ -1,5 +1,6 @@
 //! Imperative transaction staging, action generation, and commit execution.
 
+use std::collections::HashMap;
 use std::iter;
 use std::ops::Deref;
 use std::sync::Arc;
@@ -17,6 +18,7 @@ use super::{
 };
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::actions::CheckpointAction;
+use crate::actions::deletion_vector::DeletionVectorDescriptor;
 use crate::actions::{
     CommitInfo, DomainMetadata, LOG_DOMAIN_METADATA_SCHEMA, LOG_METADATA_SCHEMA,
     LOG_PROTOCOL_SCHEMA, LOG_REMOVE_SCHEMA, LOG_TXN_SCHEMA, Metadata, Protocol, SetTransaction,
@@ -42,6 +44,14 @@ use crate::{
     KernelResultIterator, Result, RowVisitor, Version, create_row, version_as_i64,
 };
 
+#[cfg(all(
+    feature = "internal-api",
+    any(
+        feature = "default-engine-base",
+        all(feature = "arrow-only", feature = "arrow-expression")
+    )
+))]
+mod create_table;
 mod update_table;
 mod write_validation;
 
@@ -293,6 +303,16 @@ impl<STATE: 'static> Transaction<STATE, Imperative> {
     /// Validates the rows and required fields in staged addFile, removeFile, and dv updates.
     fn validate_file_actions(&self) -> KernelResult<()> {
         self.validate_append_only_semantics()?;
+        require!(
+            !self
+                .staged_data_changes
+                .create_deletion_vectors
+                .as_ref()
+                .is_some_and(HashMap::is_empty),
+            KernelError::generic(
+                "CREATE with staged deletion vectors requires at least one staged DV"
+            )
+        );
 
         // Validate protocol-required add-file statistics.
         // Note: Stats validation cannot use `StagedDataValidator` because its columns and types
@@ -508,6 +528,10 @@ impl<STATE: 'static> Transaction<STATE, Imperative> {
                 add_files_metadata.into_iter().map(Ok),
                 false, // no row tracking
                 self.data_change,
+                self.staged_data_changes
+                    .create_deletion_vectors
+                    .clone()
+                    .unwrap_or_default(),
             )?;
             Ok((Box::new(add_actions), None))
         }
@@ -556,6 +580,7 @@ impl<STATE: 'static> Transaction<STATE, Imperative> {
             extended_add_files,
             true, // row tracking
             self.data_change,
+            HashMap::new(),
         )?;
 
         // Do a dry run to eagerly compute the new high water mark so we can store it. The row
@@ -662,6 +687,7 @@ fn build_add_actions<I, T>(
     add_files_metadata: I,
     row_tracking: bool,
     data_change: bool,
+    mut deletion_vectors: HashMap<usize, DeletionVectorDescriptor>,
 ) -> KernelResult<impl KernelResultIterator<Box<dyn EngineData>> + use<I, T>>
 where
     I: KernelResultIterator<T> + 'static,
@@ -669,33 +695,41 @@ where
 {
     let evaluation_handler = engine.evaluation_handler();
     let mut last_evaluator: Option<((bool, bool), Arc<dyn ExpressionEvaluator>)> = None;
-    Ok(add_files_metadata.map(move |add_files_batch| {
-        let add_files_batch = add_files_batch?;
-        let optional_columns = (
-            add_files_batch.has_field(&column_name!(TAGS_NAME)),
-            add_files_batch.has_field(&column_name!(CLUSTERING_PROVIDER_NAME)),
-        );
-        if let Some((cached_columns, evaluator)) = &last_evaluator
-            && *cached_columns == optional_columns
-        {
-            return evaluator.evaluate(add_files_batch.deref());
-        }
-        let input_schema = add_files_schema_with(optional_columns.0, optional_columns.1);
-        let input_schema = if row_tracking {
-            with_row_tracking_cols(input_schema)?
-        } else {
-            input_schema.clone()
-        };
-        let (output_schema, adds_expr) = build_add_action_projection(&input_schema, data_change)?;
-        let adds_evaluator = evaluation_handler.new_expression_evaluator(
-            input_schema,
-            Arc::new(Expression::struct_from([adds_expr])),
-            as_log_add_schema(output_schema).into(),
-        )?;
-        let result = adds_evaluator.evaluate(add_files_batch.deref());
-        last_evaluator = Some((optional_columns, adds_evaluator));
-        result
-    }))
+    Ok(add_files_metadata
+        .enumerate()
+        .map(move |(index, add_files_batch)| {
+            let add_files_batch = add_files_batch?;
+            let deletion_vector = deletion_vectors.remove(&index);
+            let optional_columns = (
+                add_files_batch.has_field(&column_name!(TAGS_NAME)),
+                add_files_batch.has_field(&column_name!(CLUSTERING_PROVIDER_NAME)),
+            );
+            if deletion_vector.is_none()
+                && let Some((cached_columns, evaluator)) = &last_evaluator
+                && *cached_columns == optional_columns
+            {
+                return evaluator.evaluate(add_files_batch.deref());
+            }
+            let input_schema = add_files_schema_with(optional_columns.0, optional_columns.1);
+            let input_schema = if row_tracking {
+                with_row_tracking_cols(input_schema)?
+            } else {
+                input_schema.clone()
+            };
+            let cache_evaluator = deletion_vector.is_none();
+            let (output_schema, adds_expr) =
+                build_add_action_projection(&input_schema, data_change, deletion_vector)?;
+            let adds_evaluator = evaluation_handler.new_expression_evaluator(
+                input_schema,
+                Arc::new(Expression::struct_from([adds_expr])),
+                as_log_add_schema(output_schema).into(),
+            )?;
+            let result = adds_evaluator.evaluate(add_files_batch.deref());
+            if cache_evaluator {
+                last_evaluator = Some((optional_columns, adds_evaluator));
+            }
+            result
+        }))
 }
 
 #[cfg(test)]
@@ -759,7 +793,7 @@ mod tests {
         } else {
             add_files_schema.clone()
         };
-        let (schema, _) = build_add_action_projection(&input_schema, true)?;
+        let (schema, _) = build_add_action_projection(&input_schema, true, None)?;
         let field_names: Vec<_> = schema.fields().map(|f| f.name().as_str()).collect();
         let mut expected_field_names = vec![
             "path",
@@ -866,7 +900,13 @@ mod tests {
                 Ok(Box::new(ArrowEngineData::new(batch)) as Box<dyn EngineData>)
             })
             .collect::<KernelResult<Vec<_>>>()?;
-        let actions = build_add_actions(&engine, batches.into_iter().map(Ok), row_tracking, true)?;
+        let actions = build_add_actions(
+            &engine,
+            batches.into_iter().map(Ok),
+            row_tracking,
+            true,
+            HashMap::new(),
+        )?;
         assert_eq!(handler.evaluators_created.get(), 0);
         let actions = actions.collect::<KernelResult<Vec<_>>>()?;
         assert_eq!(actions.len(), optional_columns.len());

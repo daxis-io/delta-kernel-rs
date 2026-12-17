@@ -1700,6 +1700,7 @@ mod tests {
             staged_data_changes:
                 Imperative {
                     add_files_metadata,
+                    create_deletion_vectors,
                     remove_files_metadata,
                     dv_matched_files,
                     num_dv_updates,
@@ -1739,6 +1740,7 @@ mod tests {
         assert_eq!(engine_info, expected_engine_info);
         assert!(engine_commit_info.is_none());
         assert!(add_files_metadata.is_empty());
+        assert!(create_deletion_vectors.is_none());
         assert!(remove_files_metadata.is_empty());
         assert!(!skip_dedup_validation);
         assert!(set_transactions.is_empty());
