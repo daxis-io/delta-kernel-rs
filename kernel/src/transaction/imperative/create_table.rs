@@ -3,8 +3,8 @@
 use std::sync::{Arc, LazyLock};
 
 use crate::actions::deletion_vector::{
-    DeletionVectorDescriptor, DeletionVectorStorageType, DvDecodeLimits, DvFileFormat,
-    decode_inline_deletion_vector, decode_stored_deletion_vector,
+    DeletionVectorDescriptor, DeletionVectorStorageType, DvDecodeError, DvDecodeLimit,
+    DvDecodeLimits, DvFileFormat, decode_inline_deletion_vector, decode_stored_deletion_vector,
 };
 use crate::actions::{NUM_RECORDS, TIGHT_BOUNDS};
 use crate::arrow::array::{Array, ArrayRef, AsArray, BooleanArray, StructArray};
@@ -13,10 +13,16 @@ use crate::arrow::record_batch::RecordBatch;
 use crate::engine::arrow_data::ArrowEngineData;
 use crate::engine_data::{GetData, TypedGetData as _};
 use crate::expressions::{ColumnName, column_name};
+use crate::file_uri::resolve_file_uri;
+use crate::path_encoding::with_trailing_slash;
 use crate::schema::schema_ref;
 use crate::transaction::{CreateTable, Transaction};
+use crate::uri_reference::scheme_len;
 use crate::utils::require;
 use crate::{DataType, Engine, FileMeta, KernelError, KernelResult, Result, RowVisitor};
+
+// Limit one fixture DV frame without charging unrelated frames in a shared object.
+const MAX_STAGED_DV_BYTES: usize = 16 * 1024 * 1024;
 
 impl Transaction<CreateTable> {
     /// Stages one newly added Parquet file and its inline or table-relative Delta deletion vector.
@@ -24,9 +30,11 @@ impl Transaction<CreateTable> {
     /// Requires a transaction from `build_with_staged_deletion_vectors`. Supply one row in
     /// the usual add-file metadata shape, with physical `stats.numRecords` and any file stats
     /// calculated before applying deletes. Kernel sets `tightBounds=false` and checks the
-    /// Parquet row count and the DV payload. Use an Arrow engine that supports empty Parquet
-    /// projections and range reads. Keep both objects immutable from staging through commit
-    /// and supply valid file statistics and partition values.
+    /// Parquet row count and the DV payload. The opt-in allows up to 16 MiB per DV, including
+    /// the Delta header and stored frame, or the padded inline payload. Use an Arrow engine
+    /// that supports empty Parquet projections and exact range reads. Keep both objects
+    /// immutable from staging through commit. The caller must supply valid min/max and null
+    /// counts when present, as well as valid partition values.
     pub fn add_file_with_deletion_vector(
         &mut self,
         engine: &dyn Engine,
@@ -63,6 +71,32 @@ impl Transaction<CreateTable> {
         );
 
         let table_root = self.effective_table_config.table_root();
+        if descriptor.storage_type == DeletionVectorStorageType::PersistedRelative {
+            // Validate the wire path before URL normalization can hide navigation.
+            let relative = descriptor.relative_path()?;
+            require!(
+                scheme_len(&relative).is_none(),
+                KernelError::deletion_vector("Expected a table-relative DV path").into()
+            );
+            resolve_file_uri(table_root, &relative)?;
+        }
+        let stored = descriptor.stored_range(table_root)?;
+        if let Some((path, range)) = &stored {
+            require!(
+                path.as_str().starts_with(&with_trailing_slash(table_root))
+                    && path.query().is_none()
+                    && path.fragment().is_none(),
+                KernelError::deletion_vector(
+                    "DV file must be under the CREATE table root and have no query or fragment"
+                )
+                .into()
+            );
+            // A Delta header is one byte. Check the requested range before the backend buffers it.
+            require!(
+                range.end - range.start < MAX_STAGED_DV_BYTES as u64,
+                DvDecodeError::LimitExceeded(DvDecodeLimit::Bytes).into()
+            );
+        }
         let file = FileMeta {
             location: table_root.join(&row.path).map_err(KernelError::from)?,
             last_modified: row.modification_time,
@@ -87,12 +121,8 @@ impl Transaction<CreateTable> {
             .into()
         );
 
-        let limits = DvDecodeLimits::new(usize::MAX, physical_rows, physical_rows);
-        if let Some((path, frame_range)) = descriptor.stored_range(table_root)? {
-            require!(
-                path.as_str().starts_with(table_root.as_str()),
-                KernelError::deletion_vector("DV file must be under the CREATE table root").into()
-            );
+        let limits = DvDecodeLimits::new(MAX_STAGED_DV_BYTES, physical_rows, physical_rows);
+        if let Some((path, frame_range)) = stored {
             let storage = engine.storage_handler();
             let header = storage.read_small_file((
                 path.clone(),

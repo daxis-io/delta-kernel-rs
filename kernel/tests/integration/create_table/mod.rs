@@ -22,6 +22,7 @@ use delta_kernel::actions::deletion_vector_writer::{
 use delta_kernel::arrow::array::{ArrayRef, BooleanArray, Int64Array, StringArray, StructArray};
 use delta_kernel::arrow::record_batch::RecordBatch;
 use delta_kernel::committer::FileSystemCommitter;
+use delta_kernel::engine::PanicEngine;
 use delta_kernel::engine::arrow_conversion::TryIntoArrow;
 use delta_kernel::engine::arrow_data::EngineDataArrowExt;
 use delta_kernel::parquet::arrow::ArrowWriter;
@@ -325,6 +326,7 @@ fn deterministic_create_metadata_reproduces_version_zero_with_data(
         if let Some(descriptor) = &descriptor {
             assert_eq!(stats["minValues"]["id"], 7);
             assert_eq!(stats["maxValues"]["id"], 42);
+            assert_eq!(stats["nullCount"]["id"], 0);
             let logged = &add["deletionVector"];
             assert_eq!(logged["storageType"], descriptor.storage_type.to_string());
             assert_eq!(logged["pathOrInlineDv"], descriptor.path_or_inline_dv);
@@ -360,6 +362,7 @@ fn fixture_add_with_column_stats(metadata: RecordBatch) -> KernelResult<RecordBa
         ),
         ("minValues", id_stat(7)?),
         ("maxValues", id_stat(42)?),
+        ("nullCount", id_stat(0)?),
         (
             "tightBounds",
             Arc::new(BooleanArray::from(vec![true])) as ArrayRef,
@@ -383,6 +386,252 @@ fn fixture_add_with_column_stats(metadata: RecordBatch) -> KernelResult<RecordBa
                 )
             }),
     )?)
+}
+
+#[rstest]
+#[case::distinct(None)]
+#[case::dv_after_plain(Some(("plain-a.parquet", true)))]
+#[case::plain_after_dv(Some(("packed-a.parquet", false)))]
+#[case::different_dv_same_path(Some(("packed-a.parquet", true)))]
+fn staged_create_dv_mixed_batch_indexes_and_unique_paths(
+    #[case] duplicate: Option<(&str, bool)>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    // GIVEN: Two packed frames sharing an object, one inline DV, and a two-row plain Add batch.
+    let (temp_dir, table_path, engine) = test_table_setup()?;
+    let table_url = delta_kernel::try_parse_uri(&table_path)?;
+    let schema = schema_ref! { not_null "id": LONG };
+    let arrow_schema: Arc<delta_kernel::arrow::datatypes::Schema> =
+        Arc::new(schema.as_ref().try_into_arrow()?);
+    let uuid = Uuid::from_u128(0x30);
+    let encoded = format!("nested/dv%20pack{}", z85::encode(uuid.as_bytes()));
+    let mut bytes = Vec::new();
+    let mut writer = StreamingDeletionVectorWriter::new(&mut bytes);
+    let mut descriptors = Vec::new();
+    let mut ranges = Vec::new();
+    for deleted in [0, 2] {
+        let mut bitmap = KernelDeletionVector::new();
+        bitmap.add_deleted_row_indexes([deleted]);
+        let frame = writer.write_deletion_vector(bitmap)?;
+        let descriptor = DeletionVectorDescriptor::try_new(
+            DeletionVectorStorageType::PersistedRelative,
+            &encoded,
+            Some(frame.offset),
+            frame.size_in_bytes,
+            frame.cardinality,
+        )?;
+        let (url, range) = descriptor.stored_range(&table_url)?.unwrap();
+        assert_eq!(
+            url,
+            table_url.join(&format!("nested/dv%20pack/deletion_vector_{uuid}.bin"))?
+        );
+        assert_eq!(
+            range,
+            frame.offset as u64..(frame.offset as u64 + frame.size_in_bytes as u64 + 8)
+        );
+        ranges.push(range);
+        descriptors.push(descriptor);
+    }
+    writer.finalize()?;
+    assert_eq!(ranges[0].start, 1);
+    assert_eq!(ranges[0].end, ranges[1].start);
+    assert_eq!(ranges[1].end, bytes.len() as u64);
+    let dv_directory = temp_dir.path().join("nested/dv pack");
+    std::fs::create_dir_all(&dv_directory)?;
+    std::fs::write(
+        dv_directory.join(format!("deletion_vector_{uuid}.bin")),
+        bytes,
+    )?;
+    let inline = DeletionVectorDescriptor::inline_from_positions([1])?;
+    let files = [
+        ("packed-a.parquet", Some(&descriptors[0])),
+        ("plain-a.parquet", None),
+        ("plain-b.parquet", None),
+        ("inline.parquet", Some(&inline)),
+        ("packed-b.parquet", Some(&descriptors[1])),
+    ];
+    let mut metadata = Vec::new();
+    for (index, (path, _)) in files.iter().enumerate() {
+        let from = index as i64 * 10;
+        let batch = RecordBatch::try_new(
+            arrow_schema.clone(),
+            vec![Arc::new(Int64Array::from_iter_values(from..from + 3))],
+        )?;
+        let file = temp_dir.path().join(path);
+        let mut writer =
+            ArrowWriter::try_new(std::fs::File::create(&file)?, arrow_schema.clone(), None)?;
+        writer.write(&batch)?;
+        writer.close()?;
+        metadata.push((*path, i64::try_from(file.metadata()?.len())?, 0, Some(3)));
+    }
+
+    // WHEN: The staged action order interleaves plain and DV batches, and optionally repeats a
+    // path.
+    let mut txn = create_table(&table_path, schema, "Test/1.0", true)
+        .with_deterministic_create_metadata(Uuid::from_u128(1), 0, Uuid::from_u128(2), 1)
+        .with_table_properties([("delta.enableDeletionVectors", "true")])
+        .build_with_staged_deletion_vectors(
+            engine.as_ref(),
+            Box::new(FileSystemCommitter::new()),
+        )?;
+    for (start, end) in [(0, 1), (1, 3), (3, 4), (4, 5)] {
+        let rows =
+            create_add_files_metadata(txn.add_files_schema(), metadata[start..end].to_vec())?;
+        if let Some(descriptor) = files[start].1 {
+            txn.add_file_with_deletion_vector(
+                engine.as_ref(),
+                rows.try_into_record_batch()?,
+                descriptor.clone(),
+            )?;
+        } else {
+            txn.add_files(rows);
+        }
+    }
+    if let Some((path, dv)) = duplicate {
+        let row = *metadata.iter().find(|row| row.0 == path).unwrap();
+        let rows = create_add_files_metadata(txn.add_files_schema(), vec![row])?;
+        if dv {
+            txn.add_file_with_deletion_vector(
+                engine.as_ref(),
+                rows.try_into_record_batch()?,
+                inline,
+            )?;
+        } else {
+            txn.add_files(rows);
+        }
+
+        // THEN: Commit rejects the repeated path even when its DV identity differs.
+        assert_result_error_with_message(
+            txn.commit(engine.as_ref()),
+            &format!("multiple AddFile actions for path '{path}'"),
+        );
+        assert!(
+            !temp_dir
+                .path()
+                .join("_delta_log/00000000000000000000.json")
+                .exists()
+        );
+        return Ok(());
+    }
+
+    // THEN: Every v0 file has the exact descriptor for its batch and yields its own live IDs.
+    txn.commit(engine.as_ref())?.unwrap_committed();
+    let snapshot = Snapshot::builder_for(table_url)
+        .at_version(0)
+        .build(engine.as_ref())?;
+    let scan = snapshot.scan_builder().build()?;
+    let mut scanned_files = Vec::new();
+    for chunk in scan.scan_metadata(engine.as_ref())? {
+        scanned_files = chunk?.visit_scan_files(scanned_files, Vec::push)?;
+    }
+    assert_eq!(scanned_files.len(), files.len());
+    for (path, descriptor) in files {
+        let file = scanned_files.iter().find(|file| file.path == path).unwrap();
+        assert_eq!(file.deletion_vector_descriptor(), descriptor);
+    }
+    let output = read_scan(&scan, engine)?;
+    let output = delta_kernel::arrow::compute::concat_batches(&arrow_schema, &output)?;
+    let mut ids = output
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .unwrap()
+        .values()
+        .to_vec();
+    ids.sort_unstable();
+    assert_eq!(ids, [1, 2, 10, 11, 12, 20, 21, 22, 30, 32, 40, 41]);
+    Ok(())
+}
+
+#[rstest]
+#[case::no_feature(&[])]
+#[case::supported_only(&[("delta.feature.deletionVectors", "supported")])]
+#[case::enabled_without_opt_in(&[("delta.enableDeletionVectors", "true")])]
+fn ordinary_create_refuses_dv_staging_and_reads_all_rows(
+    #[case] properties: &[(&str, &str)],
+) -> Result<(), Box<dyn std::error::Error>> {
+    // GIVEN: A normal CREATE transaction and a physical file with two rows.
+    let (temp_dir, table_path, engine) = test_table_setup()?;
+    let schema = schema_ref! { not_null "id": LONG };
+    let batch = RecordBatch::try_new(
+        Arc::new(schema.as_ref().try_into_arrow()?),
+        vec![Arc::new(Int64Array::from(vec![1, 2]))],
+    )?;
+    let path = temp_dir.path().join("data.parquet");
+    let mut writer = ArrowWriter::try_new(std::fs::File::create(&path)?, batch.schema(), None)?;
+    writer.write(&batch)?;
+    writer.close()?;
+    let mut txn = create_table(&table_path, schema, "Test/1.0", true)
+        .with_table_properties(properties.iter().copied())
+        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
+    let record = create_add_files_metadata(
+        txn.add_files_schema(),
+        vec![(
+            "data.parquet",
+            i64::try_from(path.metadata()?.len())?,
+            0,
+            Some(2),
+        )],
+    )?
+    .try_into_record_batch()?;
+
+    // WHEN: DV staging is attempted before the legitimate plain Add.
+    let dv = DeletionVectorDescriptor::inline_from_positions([0])?;
+    let result = txn.add_file_with_deletion_vector(&PanicEngine, record.clone(), dv);
+    assert_result_error_with_message(result, "has not opted into staged deletion vectors");
+    txn.add_files(Box::new(
+        delta_kernel::engine::arrow_data::ArrowEngineData::new(record),
+    ));
+    let snapshot = txn.commit(engine.as_ref())?.unwrap_post_commit_snapshot();
+
+    // THEN: Rejection neither stages a duplicate nor masks the deleted position.
+    assert_eq!(snapshot.version(), 0);
+    let scan = snapshot.scan_builder().build()?;
+    assert_eq!(read_scan(&scan, engine)?, vec![batch]);
+    Ok(())
+}
+
+#[rstest]
+#[case::oversized("pack", Some(1), i32::MAX, "DV Bytes limit exceeded")]
+#[case::negative_size("pack", Some(1), -1, "size_in_bytes must be non-negative")]
+#[case::negative_offset("pack", Some(-1), 40, "offset must be non-negative")]
+#[case::header_overlap("pack", Some(0), 40, "offset overlaps the version header")]
+#[case::literal_traversal("../escape", Some(1), 40, "segment")]
+#[case::encoded_dot("nested/%2e%2e/dv", Some(1), 40, "segment")]
+#[case::encoded_separator("..%2fescape", Some(1), 40, "separate path segments")]
+#[case::encoded_backslash("..%5cescape", Some(1), 40, "separate path segments")]
+#[case::absolute_path("/escape", Some(1), 40, "must not start with '/'")]
+#[case::absolute_url("file:///escape", Some(1), 40, "table-relative DV path")]
+#[case::query("pack?other=1", Some(1), 40, "no query or fragment")]
+fn staged_create_dv_rejects_invalid_packed_descriptor_without_io(
+    #[case] prefix: &str,
+    #[case] offset: Option<i32>,
+    #[case] size_in_bytes: i32,
+    #[case] expected_error: &str,
+) -> delta_kernel::Result<()> {
+    let (_temp_dir, table_path, engine) = test_table_setup()?;
+    let schema = schema_ref! { not_null "id": LONG };
+    let mut txn = create_table(&table_path, schema, "Test/1.0", true)
+        .with_deterministic_create_metadata(Uuid::from_u128(1), 0, Uuid::from_u128(2), 1)
+        .with_table_properties([("delta.enableDeletionVectors", "true")])
+        .build_with_staged_deletion_vectors(
+            engine.as_ref(),
+            Box::new(FileSystemCommitter::new()),
+        )?;
+    let metadata = create_add_files_metadata(
+        txn.add_files_schema(),
+        vec![("unwritten.parquet", 1, 0, Some(3))],
+    )?
+    .try_into_record_batch()?;
+    let descriptor = DeletionVectorDescriptor {
+        storage_type: DeletionVectorStorageType::PersistedRelative,
+        path_or_inline_dv: format!("{prefix}{}", z85::encode(Uuid::nil().as_bytes())),
+        offset,
+        size_in_bytes,
+        cardinality: 1,
+    };
+    let result = txn.add_file_with_deletion_vector(&PanicEngine, metadata, descriptor);
+    assert_result_error_with_message(result, expected_error);
+    Ok(())
 }
 
 #[rstest]
