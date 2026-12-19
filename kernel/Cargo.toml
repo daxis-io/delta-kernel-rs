@@ -68,7 +68,7 @@ z85 = "3.0.6"
 reqwest = { version = "0.13", default-features = false, optional = true }
 # Arrow and Parquet versions require the matching object_store version.
 object_store_13 = { package = "object_store", version = "0.13.2", optional = true, features = ["aws", "azure", "gcp", "http"] }
-object_store_14 = { package = "object_store", version = "0.14.2", optional = true, features = ["aws", "azure", "gcp", "http"] }
+object_store_14 = { package = "object_store", version = "0.14.3", optional = true, features = ["aws", "azure", "gcp", "http"] }
 
 # arrow 59
 [dependencies.arrow_59]
