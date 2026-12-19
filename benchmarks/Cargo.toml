@@ -25,7 +25,6 @@ delta_kernel = { path = "../kernel", features = ["default-engine-base", "interna
 delta_kernel_default_engine = { path = "../default-engine", features = ["rustls"] }
 delta_kernel_workloads = { path = "../workloads" }
 delta-kernel-unity-catalog = { path = "../delta-kernel-unity-catalog" }
-object_store = { version = "0.12.3", features = ["aws"] }
 test_utils = { path = "../test-utils" }
 rayon = "1"
 serde = { version = "1", features = ["derive"] }
