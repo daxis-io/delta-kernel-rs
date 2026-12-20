@@ -3,7 +3,10 @@ use std::sync::Arc;
 
 use url::Url;
 
-use super::json_materialization::{check, engine, exhausted, preflight_pm};
+use super::json_materialization::{
+    check, checkpoint_reader_feature, checkpoint_writer_feature, engine, exhausted, preflight_pm,
+    protocol_admitted, ProtocolFacts,
+};
 use super::log_manifest::{checkpoint_version, commit_version};
 use super::plan_admission::JsonPlanBudget;
 use super::*;
@@ -11,6 +14,7 @@ use crate::log_segment::protocol_metadata_replay::{task_pm_from_plan_output, PmC
 use crate::log_segment::LogSegment;
 use crate::snapshot::{Snapshot, SnapshotRef};
 use crate::table_configuration::TableConfiguration;
+use crate::table_properties::ENABLE_CHANGE_DATA_FEED;
 
 /// Bounded snapshot discovery and projected protocol/metadata replay. The host supplies
 /// an independent task/evaluation identity and owns every external effect. Successful snapshots
@@ -282,27 +286,24 @@ impl SnapshotState {
         if protocol_version < 0 || protocol_version as u64 > manifest.version() {
             return Err(OperationFailure::malformed_response());
         }
-        let legacy_protocol = protocol.min_reader_version() == 1
-            && protocol.min_writer_version() <= 2
-            && protocol.reader_features().is_none_or(<[_]>::is_empty)
-            && protocol.writer_features().is_none_or(<[_]>::is_empty);
-        let checkpoint_feature_protocol = has_checkpoint
-            && protocol.min_reader_version() == 3
-            && protocol.min_writer_version() == 7
-            && protocol.reader_features().is_some_and(|features| {
+        let facts = ProtocolFacts {
+            reader: Some(protocol.min_reader_version()),
+            writer: Some(protocol.min_writer_version()),
+            has_checkpoint,
+            reader_features_empty: protocol.reader_features().is_none_or(<[_]>::is_empty),
+            writer_features_empty: protocol.writer_features().is_none_or(<[_]>::is_empty),
+            reader_features_allowed: protocol.reader_features().is_some_and(|features| {
                 features
                     .iter()
-                    .all(|feature| matches!(feature.as_ref(), "deletionVectors" | "v2Checkpoint"))
-            })
-            && protocol.writer_features().is_some_and(|features| {
-                features.iter().all(|feature| {
-                    matches!(
-                        feature.as_ref(),
-                        "deletionVectors" | "v2Checkpoint" | "appendOnly" | "invariants"
-                    )
-                })
-            });
-        if !legacy_protocol && !checkpoint_feature_protocol {
+                    .all(|feature| checkpoint_reader_feature(feature.as_ref()))
+            }),
+            writer_features_allowed: protocol.writer_features().is_some_and(|features| {
+                features
+                    .iter()
+                    .all(|feature| checkpoint_writer_feature(feature.as_ref()))
+            }),
+        };
+        if !protocol_admitted(&facts) {
             return Err(engine(crate::Error::unsupported(
                 "table protocol/features are outside JSON operation tasks",
             )));
@@ -314,6 +315,16 @@ impl SnapshotState {
         {
             return Err(engine(crate::Error::unsupported(
                 "column mapping is outside JSON operation tasks",
+            )));
+        }
+        // Writer 4 admits changeDataFeed without a feature array; refuse it when enabled.
+        if metadata
+            .configuration()
+            .get(ENABLE_CHANGE_DATA_FEED)
+            .is_some_and(|enabled| enabled.eq_ignore_ascii_case("true"))
+        {
+            return Err(engine(crate::Error::unsupported(
+                "change data feed is outside JSON operation tasks",
             )));
         }
         // Reject recursive/metadata-bearing schema materializers before entering serde's
@@ -960,6 +971,141 @@ pub(super) mod tests {
         if expected == FailureKind::Engine {
             assert!(matches!(failure.into_error(), crate::Error::MissingVersion));
         }
+    }
+
+    const PROTOCOL_REFUSAL: &str = "table protocol/features are outside JSON operation tasks";
+    const PAST_ADMISSION_GATES: &str = "Generic error: malformed task response";
+    const PLAIN_SCHEMA: &str =
+        r#"{"type":"struct","fields":[{"name":"id","type":"long","nullable":true,"metadata":{}}]}"#;
+    const GENERATED_SCHEMA: &str = r#"{"type":"struct","fields":[{"name":"id","type":"long","nullable":true,"metadata":{"delta.generationExpression":"id + 1"}}]}"#;
+    const IDENTITY_SCHEMA: &str = r#"{"type":"struct","fields":[{"name":"id","type":"long","nullable":true,"metadata":{"delta.identity.start":1}}]}"#;
+
+    fn feature_names(names: Option<&[&str]>) -> Option<Vec<crate::table_features::TableFeature>> {
+        names.map(|names| {
+            names
+                .iter()
+                .map(|name| crate::table_features::TableFeature::from(name.to_string()))
+                .collect()
+        })
+    }
+
+    /// Runs the snapshot finish gate on a version-0 table and returns the refusal message.
+    fn finish_snapshot_refusal(
+        reader: i32,
+        writer: i32,
+        reader_features: Option<&[&str]>,
+        writer_features: Option<&[&str]>,
+        schema: &str,
+        configuration: &[(&str, &str)],
+    ) -> Option<String> {
+        let limits = TaskLimits::qualification();
+        let accounting = TaskAccounting::new(limits);
+        let files = vec![FileDescriptor {
+            path: "memory:///table/_delta_log/00000000000000000000.json".to_string(),
+            size: 1,
+            modification_time: 0,
+            identity: ObjectIdentity::new([1; 32]),
+        }];
+        let manifest = crate::tasks::log_manifest::LogIdentityManifest::try_new(
+            "memory:///table/_delta_log/".to_string(),
+            files,
+            &limits,
+        )
+        .unwrap();
+        let protocol = crate::actions::Protocol::new_unchecked(
+            reader,
+            writer,
+            feature_names(reader_features),
+            feature_names(writer_features),
+        );
+        let metadata = crate::actions::Metadata::new_unchecked(
+            "table-id",
+            None,
+            None,
+            crate::actions::Format {
+                provider: "parquet".to_string(),
+                options: Default::default(),
+            },
+            schema,
+            Vec::new(),
+            None,
+            configuration
+                .iter()
+                .map(|(key, value)| (key.to_string(), value.to_string()))
+                .collect(),
+        );
+        let mut snapshot_state = state(limits, EvaluationKey::allocate(1).unwrap());
+        snapshot_state.manifest = Some(Arc::new(manifest));
+        snapshot_state.candidate = Some(PmCandidate {
+            protocol: Some((0, protocol)),
+            metadata: Some((0, metadata)),
+        });
+        snapshot_state
+            .finish_snapshot(&accounting)
+            .err()
+            .map(|failure| failure.into_error().to_string())
+    }
+
+    #[rstest]
+    #[case::legacy_writer_1(1, 1, None, None, &[], None)]
+    #[case::legacy_writer_2(1, 2, None, None, &[], None)]
+    #[case::legacy_writer_4_plain(1, 4, None, None, &[], None)]
+    #[case::legacy_writer_4_cdf_disabled(1, 4, None, None, &[("delta.enableChangeDataFeed", "false")], None)]
+    #[case::legacy_writer_4_empty_arrays(1, 4, Some(&[][..]), Some(&[][..]), &[], None)]
+    #[case::legacy_writer_5_column_mapping_none(1, 5, None, None, &[("delta.columnMapping.mode", "none")], None)]
+    #[case::legacy_writer_6_plain(1, 6, None, None, &[], None)]
+    #[case::writer_3_checkconstraints_refused(1, 3, None, None, &[], Some(PROTOCOL_REFUSAL))]
+    #[case::writer_7_without_arrays_refused(1, 7, None, None, &[], Some(PROTOCOL_REFUSAL))]
+    #[case::reader_2_refused(2, 5, None, None, &[], Some(PROTOCOL_REFUSAL))]
+    #[case::writer_4_with_change_data_feed_feature_refused(1, 4, None, Some(&["changeDataFeed"][..]), &[], Some(PROTOCOL_REFUSAL))]
+    #[case::writer_5_with_unknown_feature_refused(1, 5, None, Some(&["unknownFeature"][..]), &[], Some(PROTOCOL_REFUSAL))]
+    #[case::deletion_vectors_without_checkpoint_refused(3, 7, Some(&["deletionVectors"][..]), Some(&["deletionVectors"][..]), &[], Some(PROTOCOL_REFUSAL))]
+    fn snapshot_gate_admits_legacy_writers_and_refuses_other_protocols(
+        #[case] reader: i32,
+        #[case] writer: i32,
+        #[case] reader_features: Option<&'static [&'static str]>,
+        #[case] writer_features: Option<&'static [&'static str]>,
+        #[case] configuration: &'static [(&'static str, &'static str)],
+        #[case] refusal: Option<&'static str>,
+    ) {
+        let outcome = finish_snapshot_refusal(
+            reader,
+            writer,
+            reader_features,
+            writer_features,
+            PLAIN_SCHEMA,
+            configuration,
+        );
+        match refusal {
+            // The harness attaches no log segment, so an admitted table stops at the final
+            // segment take in `finish_snapshot`, after every protocol and metadata gate.
+            None => assert_eq!(
+                outcome.as_deref(),
+                Some(PAST_ADMISSION_GATES),
+                "expected admission"
+            ),
+            Some(needle) => {
+                let message = outcome.unwrap_or_else(|| panic!("expected refusal: {needle}"));
+                assert!(message.contains(needle), "{message}");
+            }
+        }
+    }
+
+    #[rstest]
+    #[case::change_data_feed_enabled(4, &[("delta.enableChangeDataFeed", "true")], PLAIN_SCHEMA, "change data feed is outside JSON operation tasks")]
+    #[case::change_data_feed_enabled_uppercase(4, &[("delta.enableChangeDataFeed", "TRUE")], PLAIN_SCHEMA, "change data feed is outside JSON operation tasks")]
+    #[case::generated_column(4, &[], GENERATED_SCHEMA, "JSON operation tasks require primitive fields with empty metadata")]
+    #[case::identity_column(6, &[], IDENTITY_SCHEMA, "JSON operation tasks require primitive fields with empty metadata")]
+    #[case::column_mapping_name_mode(5, &[("delta.columnMapping.mode", "name")], PLAIN_SCHEMA, "column mapping is outside JSON operation tasks")]
+    fn snapshot_gate_refuses_features_implied_by_admitted_writers(
+        #[case] writer: i32,
+        #[case] configuration: &'static [(&'static str, &'static str)],
+        #[case] schema: &'static str,
+        #[case] needle: &'static str,
+    ) {
+        let message = finish_snapshot_refusal(1, writer, None, None, schema, configuration)
+            .unwrap_or_else(|| panic!("expected refusal: {needle}"));
+        assert!(message.contains(needle), "{message}");
     }
 
     fn state(limits: TaskLimits, evaluation: EvaluationKey) -> SnapshotState {
