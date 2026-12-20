@@ -395,3 +395,5 @@ pub fn register(
     registry.register(origin, store.clone(), store);
     config.with_extension(Arc::new(registry))
 }
+
+pub use crate::projection_fixture::assert_content_identified_projection_replay;

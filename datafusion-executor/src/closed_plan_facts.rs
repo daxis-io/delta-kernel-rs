@@ -663,6 +663,7 @@ mod checkpoint_tests {
                 &[],
                 &store,
                 Some(&reader),
+                None,
             )),
         )
         .unwrap();

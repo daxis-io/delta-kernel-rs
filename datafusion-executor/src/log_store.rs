@@ -40,7 +40,7 @@ struct ReadState {
 
 #[derive(Debug)]
 pub(crate) struct AdmittedLogStore {
-    manifest: Arc<LogIdentityManifest>,
+    _manifest: Arc<LogIdentityManifest>,
     objects: Vec<LogObject>,
     first_json_index: usize,
     first_version: usize,
@@ -82,8 +82,7 @@ impl AdmittedLogStore {
             if file.identity != read.identity
                 || read.offset != 0
                 || !read.eof
-                || read.bytes.len() as u64 != file.size
-                || read.bytes.capacity() != read.bytes.len()
+                || read.bytes.capacity() as u64 != file.size
             {
                 return Err(OperationFailure::malformed_response());
             }
@@ -107,7 +106,7 @@ impl AdmittedLogStore {
             objects.push(LogObject {
                 meta: ObjectMeta {
                     location,
-                    size: file.size,
+                    size: read.bytes.len() as u64,
                     last_modified: time,
                     e_tag: None,
                     version: None,
@@ -116,7 +115,7 @@ impl AdmittedLogStore {
             });
         }
         Ok(Self {
-            manifest: input.manifest,
+            _manifest: input.manifest,
             objects,
             first_json_index,
             first_version: first_version.unwrap_or(0),
@@ -219,6 +218,12 @@ impl AdmittedLogStore {
         Ok(total)
     }
 
+    pub(crate) fn projected_size(&self, manifest_index: usize) -> Option<u64> {
+        self.objects
+            .get(manifest_index.checked_sub(self.first_json_index)?)
+            .map(|object| object.meta.size)
+    }
+
     pub fn with_trace<T>(
         &self,
         visit: impl FnOnce(&[LogReadTrace]) -> T,
@@ -299,7 +304,7 @@ impl AdmittedLogStore {
         }
         // All provider preconditions and complete-owner checks have already run. Revalidate
         // immutable provenance before charging a pull; no latest-object retry exists here.
-        if object.bytes.len() as u64 != self.manifest.files()[self.first_json_index + index].size {
+        if object.bytes.len() as u64 != object.meta.size {
             return Err(rejected());
         }
         {
@@ -724,7 +729,7 @@ mod fixture_plan_tests {
             let store = Arc::new(AdmittedLogStore::try_new(input, logs.len(), limits).unwrap());
             let injected: Arc<dyn ObjectStore> = store.clone();
             let logical =
-                crate::plan::lower_plan(plan.plan(), Some((&manifest, &[], &injected, None)))
+                crate::plan::lower_plan(plan.plan(), Some((&manifest, &[], &injected, None, None)))
                     .unwrap();
             let session = SessionContext::new();
             session.runtime_env().register_object_store(

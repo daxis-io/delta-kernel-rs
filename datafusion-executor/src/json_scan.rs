@@ -23,6 +23,7 @@ pub(crate) fn lower_scan_json(
     scan: &ScanJson,
     manifest: &LogIdentityManifest,
     store: Arc<dyn ObjectStore>,
+    projected: Option<&crate::log_store::AdmittedLogStore>,
     checkpoint_file: bool,
 ) -> Result<LogicalPlan> {
     if scan.file_constant_columns != ["version"]
@@ -88,9 +89,8 @@ pub(crate) fn lower_scan_json(
         else {
             return Err(mismatch());
         };
-        let admitted = json_files
-            .get(json_files.len() - position - 1)
-            .ok_or_else(mismatch)?;
+        let index = json_files.len() - position - 1;
+        let admitted = json_files.get(index).ok_or_else(mismatch)?;
         #[cfg(test)]
         crate::log_store::tests::note_path_comparison();
         if file.meta.location.as_str() != admitted.path
@@ -112,7 +112,12 @@ pub(crate) fn lower_scan_json(
         }
         let mut partitioned = PartitionedFile::new_from_meta(object_store::ObjectMeta {
             location,
-            size: file.meta.size,
+            size: match projected {
+                Some(store) => store
+                    .projected_size(index + if checkpoint_file { 0 } else { checkpoint_parts })
+                    .ok_or_else(mismatch)?,
+                None => file.meta.size,
+            },
             last_modified: chrono::DateTime::from_timestamp_millis(admitted.modification_time)
                 .ok_or_else(|| DataFusionError::Plan("JSON file timestamp range".into()))?,
             e_tag: None,
@@ -290,6 +295,7 @@ mod many_file_tests {
             scan(&many),
             many.log_identity_manifest().unwrap(),
             Arc::new(object_store::memory::InMemory::new()),
+            None,
             false,
         )
         .unwrap();
@@ -522,6 +528,7 @@ mod many_file_tests {
             scan,
             manifest,
             Arc::new(object_store::memory::InMemory::new()),
+            None,
             false,
         )
         .unwrap();
@@ -582,6 +589,7 @@ mod many_file_tests {
                 &scan,
                 manifest,
                 Arc::new(object_store::memory::InMemory::new()),
+                None,
                 false,
             );
             assert!(matches!(result, Err(DataFusionError::Plan(_))),

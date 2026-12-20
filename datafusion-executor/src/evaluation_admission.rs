@@ -19,6 +19,7 @@ pub(crate) struct PreparedEvaluation {
     pub page: PageEnvelope,
     pub peak: usize,
     pub input_rows: usize,
+    pub input_bytes: usize,
 }
 
 /// The initial stage needs only borrowed Kernel types. It covers conversion
@@ -194,6 +195,7 @@ pub(crate) fn prepare(
         page,
         peak,
         input_rows: rows,
+        input_bytes: bytes,
     })
 }
 
