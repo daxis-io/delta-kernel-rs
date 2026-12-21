@@ -524,8 +524,114 @@ fn format_options_equal(winner: Option<&MapItem<'_>>, base: Option<&MapItem<'_>>
     }
 }
 
+/// Leaves of the evolution evidence row: the winning Metadata, the base Metadata, the base
+/// version and the Metadata count.
+#[cfg(feature = "operation-tasks")]
+static EVOLUTION_LEAVES: LazyLock<ColumnNamesAndTypes> = LazyLock::new(|| {
+    StructType::new_unchecked([
+        StructField::nullable(METADATA_NAME, Metadata::to_schema()),
+        StructField::nullable(BASE_METADATA_NAME, Metadata::to_schema()),
+        StructField::nullable(BASE_METADATA_VERSION_NAME, DataType::LONG),
+        StructField::not_null(METADATA_COUNT_NAME, DataType::LONG),
+    ])
+    .leaves(None)
+});
+
+/// Leaves per Metadata in the evolution row: the winning and the base Metadata each have nine.
+#[cfg(feature = "operation-tasks")]
+const EVOLUTION_METADATA_LEAVES: usize = 9;
+
+/// Leaf index of `format.options` within a Metadata's leaves.
+#[cfg(feature = "operation-tasks")]
+const FORMAT_OPTIONS_LEAF: usize = 4;
+
+/// Work units charged for comparing two format-option maps, before the comparison runs. The
+/// comparison visits at most `2·b·(b+w) + (b+w)` entries for base count `b` and winner count `w`,
+/// each costing at most two comparisons of the longest key or value. Refused maps cost nothing.
+/// Overflow saturates, so the charge always fails rather than wrapping.
+#[cfg(feature = "operation-tasks")]
+fn format_options_work(winner: Option<&MapItem<'_>>, base: Option<&MapItem<'_>>) -> usize {
+    let count = |map: Option<&MapItem<'_>>| map.map_or(0, |map| map.entry_count());
+    let (winner_count, base_count) = (count(winner), count(base));
+    if winner_count != base_count || winner_count > MAX_FORMAT_OPTIONS || base_count == 0 {
+        return 0;
+    }
+    let mut longest = 0usize;
+    for map in [winner, base].into_iter().flatten() {
+        for (key, value) in map.entries() {
+            longest = longest
+                .max(key.len())
+                .max(value.map_or(0, |value| value.len()));
+        }
+    }
+    format_options_cost(base_count, winner_count, longest)
+}
+
+/// Exact cost bound for [`format_options_work`] from the counts and the longest key or value.
+/// Every step is checked: any overflow saturates to `usize::MAX`, which a WorkUnits charge always
+/// refuses, so no intermediate value wraps.
+#[cfg(feature = "operation-tasks")]
+fn format_options_cost(base_count: usize, winner_count: usize, longest: usize) -> usize {
+    let Some(entries) = base_count.checked_add(winner_count) else {
+        return usize::MAX;
+    };
+    let Some(per_visit) = longest.checked_add(1).and_then(|n| n.checked_mul(2)) else {
+        return usize::MAX;
+    };
+    base_count
+        .checked_mul(entries)
+        .and_then(|pairs| pairs.checked_mul(2))
+        .and_then(|visits| visits.checked_add(entries))
+        .and_then(|visits| visits.checked_mul(per_visit))
+        .unwrap_or(usize::MAX)
+}
+
+/// Work units the format-option comparison of a task plan output row will consume. The caller
+/// charges this before calling [`task_metadata_evolution_from_plan_output`], which performs the
+/// comparison. Rows without an evolution row cost nothing.
+#[cfg(feature = "operation-tasks")]
+pub(crate) fn task_format_options_work_from_plan_output(
+    actions: &dyn EngineData,
+) -> DeltaResult<usize> {
+    #[derive(Default)]
+    struct OptionsWorkVisitor {
+        work: usize,
+    }
+    impl RowVisitor for OptionsWorkVisitor {
+        fn selected_column_names_and_types(&self) -> (&'static [ColumnName], &'static [DataType]) {
+            EVOLUTION_LEAVES.as_ref()
+        }
+        fn visit<'a>(
+            &mut self,
+            row_count: usize,
+            getters: &[&'a dyn GetData<'a>],
+        ) -> DeltaResult<()> {
+            if getters.len() != 2 * EVOLUTION_METADATA_LEAVES + 2 {
+                return Err(Error::internal_error(format!(
+                    "Wrong number of metadata evolution getters: {}",
+                    getters.len()
+                )));
+            }
+            if row_count == 0 {
+                return Ok(());
+            }
+            let base = &getters[EVOLUTION_METADATA_LEAVES..2 * EVOLUTION_METADATA_LEAVES];
+            let winner_options =
+                getters[FORMAT_OPTIONS_LEAF].get_map(0, "metaData.format.options")?;
+            let base_options =
+                base[FORMAT_OPTIONS_LEAF].get_map(0, "base_metadata.format.options")?;
+            self.work = format_options_work(winner_options.as_ref(), base_options.as_ref());
+            Ok(())
+        }
+    }
+    let mut visitor = OptionsWorkVisitor::default();
+    visitor.visit_rows_of(actions)?;
+    Ok(visitor.work)
+}
+
 /// Reads [`MetadataEvolution`] from a task plan output row. Plans built without the evolution
-/// aggregates fail here rather than reporting an empty history.
+/// aggregates fail here rather than reporting an empty history. The format-option comparison runs
+/// here, so callers charge [`task_format_options_work_from_plan_output`] first.
 #[cfg(feature = "operation-tasks")]
 pub(crate) fn task_metadata_evolution_from_plan_output(
     actions: &dyn EngineData,
@@ -536,16 +642,7 @@ pub(crate) fn task_metadata_evolution_from_plan_output(
     }
     impl RowVisitor for EvolutionVisitor {
         fn selected_column_names_and_types(&self) -> (&'static [ColumnName], &'static [DataType]) {
-            static NAMES_AND_TYPES: LazyLock<ColumnNamesAndTypes> = LazyLock::new(|| {
-                StructType::new_unchecked([
-                    StructField::nullable(METADATA_NAME, Metadata::to_schema()),
-                    StructField::nullable(BASE_METADATA_NAME, Metadata::to_schema()),
-                    StructField::nullable(BASE_METADATA_VERSION_NAME, DataType::LONG),
-                    StructField::not_null(METADATA_COUNT_NAME, DataType::LONG),
-                ])
-                .leaves(None)
-            });
-            NAMES_AND_TYPES.as_ref()
+            EVOLUTION_LEAVES.as_ref()
         }
         fn visit<'a>(
             &mut self,
@@ -553,8 +650,7 @@ pub(crate) fn task_metadata_evolution_from_plan_output(
             getters: &[&'a dyn GetData<'a>],
         ) -> DeltaResult<()> {
             // Winner Metadata leaves, base Metadata leaves, base version, then the count.
-            const METADATA_LEAVES: usize = 9;
-            if getters.len() != 2 * METADATA_LEAVES + 2 {
+            if getters.len() != 2 * EVOLUTION_METADATA_LEAVES + 2 {
                 return Err(Error::internal_error(format!(
                     "Wrong number of metadata evolution getters: {}",
                     getters.len()
@@ -563,16 +659,18 @@ pub(crate) fn task_metadata_evolution_from_plan_output(
             if row_count == 0 {
                 return Ok(());
             }
-            let base = &getters[METADATA_LEAVES..2 * METADATA_LEAVES];
-            // Leaf 4 is `format.options`; visit_metadata_at drops it, so count it here.
-            let winner_options = getters[4].get_map(0, "metaData.format.options")?;
-            let base_options = base[4].get_map(0, "base_metadata.format.options")?;
+            let base = &getters[EVOLUTION_METADATA_LEAVES..2 * EVOLUTION_METADATA_LEAVES];
+            // visit_metadata_at drops `format.options`, so the comparison reads it here.
+            let winner_options =
+                getters[FORMAT_OPTIONS_LEAF].get_map(0, "metaData.format.options")?;
+            let base_options =
+                base[FORMAT_OPTIONS_LEAF].get_map(0, "base_metadata.format.options")?;
             self.evidence.format_options_equal =
                 format_options_equal(winner_options.as_ref(), base_options.as_ref());
             self.evidence.base = visit_metadata_at(0, base)?;
             self.evidence.base_version =
-                getters[2 * METADATA_LEAVES].get_opt(0, BASE_METADATA_VERSION_NAME)?;
-            self.evidence.metadata_count = getters[2 * METADATA_LEAVES + 1]
+                getters[2 * EVOLUTION_METADATA_LEAVES].get_opt(0, BASE_METADATA_VERSION_NAME)?;
+            self.evidence.metadata_count = getters[2 * EVOLUTION_METADATA_LEAVES + 1]
                 .get_opt(0, METADATA_COUNT_NAME)?
                 .unwrap_or(0);
             Ok(())
@@ -783,7 +881,10 @@ mod task_evolution_tests {
     use itertools::Itertools;
     use serde_json::json;
 
-    use super::{task_metadata_evolution_from_plan_output, task_pm_from_plan_output};
+    use super::{
+        format_options_cost, task_format_options_work_from_plan_output,
+        task_metadata_evolution_from_plan_output, task_pm_from_plan_output,
+    };
     use crate::engine::sync::SyncEngine;
     use crate::plans::Operation;
     use crate::{Engine, EngineData, Snapshot};
@@ -955,6 +1056,145 @@ mod task_evolution_tests {
             assert_eq!(evidence.metadata_count, 2);
             assert!(!evidence.format_options_equal);
         }
+    }
+
+    /// Format options with `count` entries whose keys share a `prefix_len`-byte prefix.
+    fn options_with_entries(count: usize, prefix_len: usize) -> serde_json::Value {
+        let mut options = serde_json::Map::new();
+        for index in 0..count {
+            options.insert(format!("{}{index:03}", "k".repeat(prefix_len)), json!("v"));
+        }
+        serde_json::Value::Object(options)
+    }
+
+    /// The first non-empty task plan output row for the latest version of `root`.
+    fn task_plan_row(root: &std::path::Path) -> Box<dyn EngineData> {
+        let engine = SyncEngine::new();
+        let url = url::Url::from_directory_path(root).unwrap();
+        let snapshot = Snapshot::builder_for(url.as_str()).build(&engine).unwrap();
+        let plan = snapshot
+            .log_segment()
+            .task_protocol_metadata_plan()
+            .unwrap();
+        let executor = engine.plan_executor().unwrap();
+        let batches: Vec<Box<dyn EngineData>> = executor
+            .execute_op(Operation::QueryPlan(plan))
+            .unwrap()
+            .into_data()
+            .unwrap()
+            .try_collect()
+            .unwrap();
+        batches.into_iter().find(|batch| !batch.is_empty()).unwrap()
+    }
+
+    #[test]
+    fn hostile_format_option_prefixes_exceed_the_task_work_budget_before_comparison() {
+        // 64 equal entries with 190-byte shared key prefixes: the comparison visits 2·64·128
+        // entries of about 200 bytes each, far beyond the qualification WorkUnits ceiling.
+        let dir = tempfile::tempdir().unwrap();
+        let options = options_with_entries(64, 190);
+        write_log(
+            dir.path(),
+            &[
+                format!(
+                    "{PROTOCOL_LINE}\n{}",
+                    metadata_with_options(options.clone())
+                ),
+                metadata_with_options(options),
+            ],
+        );
+        let row = task_plan_row(dir.path());
+
+        let work = task_format_options_work_from_plan_output(row.as_ref()).unwrap();
+
+        let limit =
+            crate::tasks::TaskLimits::qualification().limit(crate::tasks::Resource::WorkUnits);
+        assert!(
+            work > limit,
+            "work {work} must exceed the WorkUnits ceiling {limit}"
+        );
+        let accounting =
+            crate::tasks::TaskAccounting::new(crate::tasks::TaskLimits::qualification());
+        assert!(accounting
+            .charge(crate::tasks::Resource::WorkUnits, work)
+            .is_err());
+    }
+
+    #[test]
+    fn format_option_cost_is_exact_and_saturates_on_every_overflow() {
+        // 1 base and 1 winner entry: 2 entries, 4 pair visits plus 2 scans, 2 comparisons each.
+        assert_eq!(format_options_cost(1, 1, 0), 12);
+        // 64 and 64 entries of 100 bytes: 2*64*128 + 128 visits, each 2*(100+1) units.
+        assert_eq!(format_options_cost(64, 64, 100), 3_335_424);
+        assert_eq!(format_options_cost(0, 0, 100), 0);
+        // Each overflow point saturates, and no wrapped value is returned.
+        assert_eq!(format_options_cost(1, 1, usize::MAX), usize::MAX);
+        assert_eq!(format_options_cost(1, 1, usize::MAX / 2), usize::MAX);
+        assert_eq!(format_options_cost(usize::MAX, 1, 0), usize::MAX);
+        assert_eq!(format_options_cost(usize::MAX / 2, 1, 0), usize::MAX);
+        assert_eq!(
+            format_options_cost(usize::MAX / 2, usize::MAX / 2, 0),
+            usize::MAX
+        );
+        // A saturated cost is refused by every WorkUnits charge.
+        let accounting =
+            crate::tasks::TaskAccounting::new(crate::tasks::TaskLimits::qualification());
+        assert!(accounting
+            .charge(
+                crate::tasks::Resource::WorkUnits,
+                format_options_cost(usize::MAX, 1, 0)
+            )
+            .is_err());
+    }
+
+    #[test]
+    fn ordinary_stable_format_options_charge_a_small_share_of_the_work_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let options = json!({"compression": "snappy", "rowGroupSize": "128"});
+        write_log(
+            dir.path(),
+            &[
+                format!(
+                    "{PROTOCOL_LINE}\n{}",
+                    metadata_with_options(options.clone())
+                ),
+                metadata_with_options(options),
+            ],
+        );
+        let row = task_plan_row(dir.path());
+
+        let work = task_format_options_work_from_plan_output(row.as_ref()).unwrap();
+        let evidence = task_metadata_evolution_from_plan_output(row.as_ref()).unwrap();
+
+        assert!(work < 1_000, "ordinary options charged {work}");
+        assert!(evidence.format_options_equal);
+    }
+
+    #[test]
+    fn oversized_equal_format_options_are_refused_without_comparison_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let options = options_with_entries(65, 4);
+        write_log(
+            dir.path(),
+            &[
+                format!(
+                    "{PROTOCOL_LINE}\n{}",
+                    metadata_with_options(options.clone())
+                ),
+                metadata_with_options(options),
+            ],
+        );
+        let row = task_plan_row(dir.path());
+
+        assert_eq!(
+            task_format_options_work_from_plan_output(row.as_ref()).unwrap(),
+            0
+        );
+        assert!(
+            !task_metadata_evolution_from_plan_output(row.as_ref())
+                .unwrap()
+                .format_options_equal
+        );
     }
 
     #[test]

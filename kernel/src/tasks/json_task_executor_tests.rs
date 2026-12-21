@@ -398,7 +398,11 @@ async fn checkpoint_history_with_later_metadata_completes_through_original_plan(
     assert_eq!(requests, vec!["List", "EvaluationStart", "Evaluation"]);
 }
 
-fn add_line(path: &str, size: u64) -> String {
+fn add_line(path: &str) -> String {
+    add_line_with_size(path, 10)
+}
+
+fn add_line_with_size(path: &str, size: u64) -> String {
     json!({"add": {
         "path": path,
         "partitionValues": {},
@@ -455,12 +459,12 @@ async fn additive_evolution_keeps_old_data_active_with_task_regular_scan_parity(
             format!(
                 "{PROTOCOL_LINE}\n{}\n{}",
                 metadata_line(&schema(&[("id", true)])),
-                add_line("part-old.parquet", 10)
+                add_line("part-old.parquet")
             ),
             format!(
                 "{}\n{}",
                 metadata_line(&schema(&[("id", true), ("added", true)])),
-                add_line("part-new.parquet", 10)
+                add_line("part-new.parquet")
             ),
         ],
     );
@@ -482,7 +486,7 @@ async fn version_zero_scan_matches_regular_scan() {
         &[format!(
             "{PROTOCOL_LINE}\n{}\n{}",
             metadata_line(&schema(&[("id", true)])),
-            add_line("part-old.parquet", 10)
+            add_line("part-old.parquet")
         )],
     );
 
@@ -541,7 +545,7 @@ async fn pinned_and_latest_requests_match_regular_replay_over_one_evolved_histor
                 .unwrap();
         writer.write(&batch).unwrap();
         writer.close().unwrap();
-        add_line(path, std::fs::metadata(file).unwrap().len())
+        add_line_with_size(path, std::fs::metadata(file).unwrap().len())
     };
     write_log(
         dir.path(),
@@ -630,7 +634,7 @@ async fn duplicate_version_zero_metadata_is_malformed_for_pinned_and_latest_requ
                 "{PROTOCOL_LINE}\n{}\n{}\n{}",
                 metadata_line(&schema(&[("id", true)])),
                 metadata_line(&schema(&[("id", true)])),
-                add_line("part-a.parquet", 10)
+                add_line("part-a.parquet")
             ),
             metadata_line(&schema(&[("id", true), ("added", true)])),
         ],
@@ -658,7 +662,7 @@ async fn valid_version_zero_request_is_unaffected_by_the_duplicate_guard() {
             format!(
                 "{PROTOCOL_LINE}\n{}\n{}",
                 metadata_line(&schema(&[("id", true)])),
-                add_line("part-a.parquet", 10)
+                add_line("part-a.parquet")
             ),
             metadata_line(&schema(&[("id", true), ("added", true)])),
         ],
@@ -673,4 +677,109 @@ async fn valid_version_zero_request_is_unaffected_by_the_duplicate_guard() {
     assert_eq!(schema_names(&snapshot.schema()), regular_names);
     assert_eq!(task_files, regular_files);
     assert_eq!(task_files, vec!["part-a.parquet"]);
+}
+
+fn metadata_line_with_options(schema_string: &str, options: serde_json::Value) -> String {
+    json!({"metaData": {
+        "id": "table-id",
+        "format": {"provider": "parquet", "options": options},
+        "schemaString": schema_string,
+        "partitionColumns": [],
+        "configuration": {},
+        "createdTime": 0,
+    }})
+    .to_string()
+}
+
+/// Format options with `count` entries whose keys share a `prefix_len`-byte prefix.
+fn options_with_entries(count: usize, prefix_len: usize) -> serde_json::Value {
+    let mut options = serde_json::Map::new();
+    for index in 0..count {
+        options.insert(format!("{}{index:03}", "k".repeat(prefix_len)), json!("v"));
+    }
+    serde_json::Value::Object(options)
+}
+
+#[tokio::test]
+async fn stable_nonempty_format_options_complete_through_task_driver() {
+    let dir = tempfile::tempdir().unwrap();
+    let options = json!({"compression": "snappy", "rowGroupSize": "128"});
+    write_log(
+        dir.path(),
+        &[
+            format!(
+                "{PROTOCOL_LINE}\n{}\n{}",
+                metadata_line_with_options(&schema(&[("id", true)]), options.clone()),
+                add_line("part-a.parquet")
+            ),
+            format!(
+                "{}\n{}",
+                metadata_line_with_options(&schema(&[("id", true), ("added", true)]), options),
+                add_line("part-b.parquet")
+            ),
+        ],
+    );
+
+    let (outcome, _) = load_snapshot(dir.path()).await;
+    let snapshot = outcome.expect("stable nonempty format options are admitted");
+    assert_eq!(snapshot.version(), 1);
+    assert_eq!(schema_names(&snapshot.schema()), ["id", "added"]);
+    let task_files = active_paths_task(snapshot.clone()).await.unwrap();
+    let (regular_version, regular_names, regular_files) = regular_replay(dir.path(), None);
+    assert_eq!(snapshot.version(), regular_version);
+    assert_eq!(schema_names(&snapshot.schema()), regular_names);
+    assert_eq!(task_files, regular_files);
+    assert_eq!(task_files, vec!["part-a.parquet", "part-b.parquet"]);
+}
+
+#[tokio::test]
+async fn changed_format_options_are_refused_through_task_driver() {
+    let dir = tempfile::tempdir().unwrap();
+    write_log(
+        dir.path(),
+        &[
+            format!(
+                "{PROTOCOL_LINE}\n{}",
+                metadata_line_with_options(
+                    &schema(&[("id", true)]),
+                    json!({"compression": "snappy"})
+                )
+            ),
+            metadata_line_with_options(
+                &schema(&[("id", true), ("added", true)]),
+                json!({"compression": "zstd"}),
+            ),
+        ],
+    );
+
+    let (outcome, _) = load_snapshot(dir.path()).await;
+    let failure = outcome.expect_err("changed format options are refused");
+    assert!(matches!(
+        failure.into_error(),
+        crate::Error::Unsupported(message) if message.contains("metadata evolution")
+    ));
+}
+
+#[tokio::test]
+async fn hostile_format_option_prefixes_refuse_at_work_budget_through_task_driver() {
+    let dir = tempfile::tempdir().unwrap();
+    let options = options_with_entries(64, 190);
+    write_log(
+        dir.path(),
+        &[
+            format!(
+                "{PROTOCOL_LINE}\n{}",
+                metadata_line_with_options(&schema(&[("id", true)]), options.clone())
+            ),
+            metadata_line_with_options(&schema(&[("id", true), ("added", true)]), options),
+        ],
+    );
+
+    let (outcome, _) = load_snapshot(dir.path()).await;
+    let failure = outcome.expect_err("hostile option prefixes exceed the work budget");
+    assert!(
+        matches!(failure.kind(), FailureKind::ResourceExhausted(e) if e.resource == Resource::WorkUnits),
+        "{:?}",
+        failure.kind()
+    );
 }

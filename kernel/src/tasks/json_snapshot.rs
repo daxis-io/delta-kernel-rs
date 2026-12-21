@@ -12,8 +12,8 @@ use super::plan_admission::JsonPlanBudget;
 use super::*;
 use crate::actions::Metadata;
 use crate::log_segment::protocol_metadata_replay::{
-    task_metadata_evolution_from_plan_output, task_pm_from_plan_output, MetadataEvolution,
-    PmCandidate,
+    task_format_options_work_from_plan_output, task_metadata_evolution_from_plan_output,
+    task_pm_from_plan_output, MetadataEvolution, PmCandidate,
 };
 use crate::log_segment::LogSegment;
 use crate::snapshot::{Snapshot, SnapshotRef};
@@ -690,6 +690,12 @@ impl TaskState for SnapshotState {
                         Some(task_pm_from_plan_output(batch.as_ref()).map_err(engine)?);
                     // Only the JSON-only plan carries the evolution aggregates.
                     if !has_checkpoint {
+                        // The format-option comparison is quadratic in entries and runs inside the
+                        // evidence parse, so its bounded cost is charged before that parse.
+                        let options_work =
+                            task_format_options_work_from_plan_output(batch.as_ref())
+                                .map_err(engine)?;
+                        accounting.charge(Resource::WorkUnits, options_work)?;
                         self.evolution = Some(
                             task_metadata_evolution_from_plan_output(batch.as_ref())
                                 .map_err(engine)?,
