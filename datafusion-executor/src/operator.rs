@@ -16,6 +16,7 @@ use datafusion::arrow::datatypes::{
     DataType as ArrowDataType, Field as ArrowField, Schema as ArrowSchema,
 };
 use datafusion::common::{DFSchema, DataFusionError, NullEquality};
+use datafusion::functions_aggregate::count::Count;
 use datafusion::functions_aggregate::expr_fn::{count, max, min, sum};
 use datafusion::functions_aggregate::first_last::first_value_udaf;
 use datafusion::logical_expr::{
@@ -364,17 +365,37 @@ fn lower_aggregate(
         .enumerate()
         .map(|(index, agg)| {
             let expr = if metadata {
-                let KernelAgg::MaxNonNullBy(operands) = agg else {
-                    return Err(DataFusionError::Internal("closed aggregate kind".into()));
-                };
-                lower_non_null_by_scoped(
-                    &operands.value,
-                    &operands.null_sentinel,
-                    &operands.key,
-                    input_schema,
-                    false,
-                    true,
-                )?
+                // Closed metadata producers admit only the P&M aggregate kinds that
+                // `is_pm_evolution_aggregates` and the regular P&M plan validate.
+                match agg {
+                    KernelAgg::MaxNonNullBy(operands) => lower_non_null_by_scoped(
+                        &operands.value,
+                        &operands.null_sentinel,
+                        &operands.key,
+                        input_schema,
+                        false,
+                        true,
+                    )?,
+                    KernelAgg::MinNonNullBy(operands) => lower_non_null_by_scoped(
+                        &operands.value,
+                        &operands.null_sentinel,
+                        &operands.key,
+                        input_schema,
+                        true,
+                        true,
+                    )?,
+                    // Non-null metadata ids count only the metadata actions.
+                    KernelAgg::Count(value) => {
+                        datafusion::logical_expr::AggregateUDF::new_from_impl(Count::new()).call(
+                            vec![crate::utils::column_to_df_expr_scoped(
+                                value,
+                                input_schema,
+                                true,
+                            )?],
+                        )
+                    }
+                    _ => return Err(DataFusionError::Internal("closed aggregate kind".into())),
+                }
             } else {
                 lower_aggregate_function(agg, input_schema)?
             };

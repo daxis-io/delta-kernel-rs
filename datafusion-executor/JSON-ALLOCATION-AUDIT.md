@@ -10,13 +10,55 @@ in `P/provisioning/rust197-allocation-source-01`. Arrow and object_store source 
 
 ## Established framing and tape bounds
 
-`json_framing` borrows a complete admitted owner. Its lexical walk does not build strings, maps,
-lists or a token tape. It validates complete object documents, counts unknown fields, rejects
-malformed framing and limits nesting before recursion. The recursion ceiling is the lesser of
-the caller's existing SchemaDepth allowance and the existing qualification ceiling. Arrow retains
-responsibility for Unicode surrogate pairing and action field types; Kernel interprets actions.
+Whole-source validation runs after each exact, identity-checked capability read. The scanner
+compacts scanned bodies in place against the sealed JSON scan schema and preserves record order.
+A body retained solely for manifest identity is validated without compaction. The scanner validates UTF-8, escapes and surrogate pairs in omitted fields too. Arrow checks the selected
+field types and Kernel interprets the actions. Record size and depth are checked on the source.
+Tape and array estimates use the maximum record size reaching Arrow, while the host continues
+to reserve the original buffer capacities.
 
-For a batch size of one, F flattened system-schema fields, B maximum complete record bytes, and
+JSON lexical work previously charged one unit per raw byte before reads, and Arrow/DataFusion
+execution used the raw byte total in its payload estimate. Before reads, the scanner now prepays
+`sum(ceil(source_file_size / 16))` for disjoint successful 16-byte ASCII word probes. Each slow
+string iteration charges one unit for the failed or unavailable probe and its bounded scalar
+step (at most 12 source bytes for a surrogate pair). It also charges a unit per token, whitespace
+byte, digit consumed by the digit loop, and normalized separator written. Moved selected bytes
+are charged by copy length. For an unescaped projected object key the lookup allowance is
+`1 + 3 * key_bytes`. An escaped key comparison prepays each visited field candidate by one plus
+the lesser of the encoded key length and six times the candidate UTF-8 length plus six. A matched
+prefix uses at most six source bytes per candidate byte, with up to twelve for the first mismatch
+in place of a candidate character of at least one byte. Containers pay for their opening and
+closing tokens, including those omitted from the emitted JSON.
+
+The execution estimate retains its structural, file and payload terms, using compacted JSON
+bytes for the Arrow and DataFusion payload terms. This changes how much raw input can fit under
+a given work ceiling. The numeric work limit and the input, requested-read, response, partial
+record and live allocation limits remain the same. Capability identity verification covers the
+complete source on both snapshot load and scan reread. Cached scan pulls count compacted bytes.
+
+The sealed producers emit at most one commit-cover JSON leaf and one checkpoint JSON leaf.
+The checkpoint producer validates a homogeneous group of parts and selects the scan operator by
+format. The commit cover and checkpoint group are disjoint. The host rejects duplicate JSON
+classes before reading, and lowering checks every file in each leaf against its full manifest
+slice, including descriptor and version. A sidecar scan uses a Parquet checkpoint leaf.
+
+## Replay profiles used by the fixtures
+
+| Profile | WorkUnits | Task state and metadata caps (each) | Input per turn | Raw input and requested reads (each) | Caller pool |
+|---|---:|---:|---:|---:|---|
+| Kernel `TaskLimits::qualification()` | 1,000,000 | 32 MiB | 1 MiB | 256 MiB | Chosen by the caller. Generic native host cases use 64 MiB. |
+| Axon Kernel replay | 4,000,000 | 96 MiB | 8 MiB | 256 MiB | Unbounded DataFusion pool in the replay session |
+| Standalone browser-sized native projection fixture | 4,000,000 | 96 MiB | 8 MiB | 256 MiB | 128 MiB `GreedyMemoryPool` |
+
+Axon inherits the raw input and requested-read ceilings from Kernel and creates its replay
+session with DataFusion's default runtime. The standalone fixture exercises the same per-task
+limits with its own finite pool. The nine-column host fixture exhausts the generic work ceiling
+during snapshot load. Its successful replay cases use browser-sized allowances, and the generic
+host cases exercise that refusal, cancellation and identity checks with the 64 MiB pool.
+
+## Decoder tape capacity
+
+For a batch size of one, F flattened system-schema fields, B maximum record bytes reaching Arrow, and
 D observed nesting depth, `TapeDecoder::new` reserves:
 
 | Owner | Initial elements | Maximum live elements | Element bytes |

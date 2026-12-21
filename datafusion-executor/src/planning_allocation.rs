@@ -8,7 +8,8 @@ use std::sync::Arc;
 
 use datafusion::arrow::datatypes::{Field, FieldRef};
 use datafusion::common::{ColumnStatistics, ScalarValue, Statistics};
-use datafusion::logical_expr::{Expr, LogicalPlan};
+use datafusion::functions_aggregate::count::Count;
+use datafusion::logical_expr::{Expr, LogicalPlan, TypeSignature};
 use datafusion::physical_expr::equivalence::EquivalenceClass;
 use datafusion::physical_expr::expressions::{
     BinaryExpr, CaseExpr, CastExpr, Column, IsNotNullExpr, IsNullExpr, Literal, NotExpr,
@@ -241,12 +242,24 @@ pub(crate) fn preflight(
     .max()
     .unwrap();
     b.add(builtins.checked_mul(owner::<datafusion::logical_expr::ScalarUDF>() + implementation))?;
-    b.add(f.aggregates.checked_mul(2).and_then(|n| {
-        n.checked_mul(
+    let count_aggregates = usize::from(f.metadata_count);
+    b.add(f.aggregates.checked_sub(count_aggregates).and_then(|n| {
+        n.checked_mul(2)?.checked_mul(
             owner::<datafusion::logical_expr::AggregateUDF>()
                 + owner::<datafusion::functions_aggregate::first_last::FirstValue>(),
         )
     }))?;
+    if f.metadata_count {
+        // Count owns a OneOf signature with two inline alternatives.
+        b.add(
+            vec_peak(2, size_of::<TypeSignature>()).and_then(|signature| {
+                signature
+                    .checked_add(owner::<Count>())?
+                    .checked_add(owner::<datafusion::logical_expr::AggregateUDF>())?
+                    .checked_mul(2)
+            }),
+        )?;
+    }
     let retained = b.bytes;
     // Original logical expressions coexist with their lowered physical owners.
     // The per-operator builders clone expressions for schema calculation and

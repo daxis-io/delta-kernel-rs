@@ -1,6 +1,7 @@
 //! Frozen finite fixture shared by native and browser qualification.
 //! Caller-owned fixture state is constructed before opening a task. Every
 //! provider response and future is admitted before its allocation.
+use std::borrow::Cow;
 use std::mem::size_of;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -26,6 +27,7 @@ const MALFORMED: &[u8] =
     include_bytes!("../tests/data/phase_d/malformed-00000000000000000001.json");
 const SCHEMA_CHANGE: &[u8] =
     include_bytes!("../tests/data/phase_d/schema-change-00000000000000000001.json");
+const ADDITIVE: &[u8] = include_bytes!("../tests/data/phase_d/additive-00000000000000000001.json");
 include!("qualification_fixture_identities.rs");
 
 #[derive(Clone, Copy, Debug)]
@@ -34,11 +36,12 @@ pub enum LogVariant {
     MalformedLatest,
     UnsupportedFeatures,
     MetadataSchemaChange,
+    AdditiveMetadata,
 }
 #[derive(Debug)]
 struct Log {
     path: &'static str,
-    bytes: &'static [u8],
+    bytes: Cow<'static, [u8]>,
     identity: ObjectIdentity,
 }
 #[derive(Debug)]
@@ -69,6 +72,8 @@ impl FixtureStore {
             (MALFORMED, MALFORMED_IDENTITY)
         } else if matches!(variant, LogVariant::MetadataSchemaChange) {
             (SCHEMA_CHANGE, SCHEMA_CHANGE_IDENTITY)
+        } else if matches!(variant, LogVariant::AdditiveMetadata) {
+            (ADDITIVE, ADDITIVE_IDENTITY)
         } else {
             (V1, V1_IDENTITY)
         };
@@ -77,12 +82,12 @@ impl FixtureStore {
             logs: [
                 Log {
                     path: "memory:///table/_delta_log/00000000000000000000.json",
-                    bytes: zero,
+                    bytes: Cow::Borrowed(zero),
                     identity: ObjectIdentity::new(zero_id),
                 },
                 Log {
                     path: "memory:///table/_delta_log/00000000000000000001.json",
-                    bytes: one,
+                    bytes: Cow::Borrowed(one),
                     identity: ObjectIdentity::new(one_id),
                 },
             ],
@@ -100,6 +105,18 @@ impl FixtureStore {
             allocations: AtomicUsize::new(0),
         }
     }
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn with_logs(mut self, logs: [String; 2]) -> Self {
+        use sha2::{Digest, Sha256};
+
+        for (log, source) in self.logs.iter_mut().zip(logs) {
+            let bytes = source.into_bytes();
+            log.identity = ObjectIdentity::new(Sha256::digest(&bytes).into());
+            log.bytes = Cow::Owned(bytes);
+        }
+        self
+    }
+
     fn list_shape(
         &self,
         root: &str,
@@ -395,3 +412,5 @@ pub fn register(
     registry.register(origin, store.clone(), store);
     config.with_extension(Arc::new(registry))
 }
+
+pub use crate::projection_fixture::assert_content_identified_projection_replay;

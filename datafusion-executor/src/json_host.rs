@@ -12,6 +12,7 @@ use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datafusion::execution::object_store::ObjectStoreUrl;
 use datafusion::physical_plan::SendableRecordBatchStream;
 use datafusion_datasource_parquet::ParquetFileReaderFactoryResolver;
+use delta_kernel::plans::ir::nodes::Operator;
 use delta_kernel::tasks::*;
 use futures::StreamExt;
 
@@ -457,16 +458,6 @@ impl<'a> JsonTaskHost<'a> {
                     usize::MAX,
                 )
             })?;
-        let json_bytes = manifest
-            .files()
-            .iter()
-            .filter(|file| file.path.ends_with(".json"))
-            .try_fold(0usize, |n, file| {
-                usize::try_from(file.size)
-                    .ok()
-                    .and_then(|size| n.checked_add(size))
-            })
-            .ok_or_else(OperationFailure::malformed_response)?;
         let input_headers = size_of::<crate::log_input::LogInput>()
             .checked_add(
                 facts
@@ -509,12 +500,42 @@ impl<'a> JsonTaskHost<'a> {
             .and_then(|n| n.checked_add(self.fixed))
             .and_then(|n| n.checked_add(simultaneous))
             .ok_or_else(OperationFailure::malformed_response)?;
-        work.charge(json_bytes)?; // only JSON bytes enter lexical framing
+        let mut checkpoint_schema = None;
+        let mut tail_schema = None;
+        for node in &plan.plan().nodes {
+            if let Operator::ScanJson(scan) = &node.op {
+                let checkpoint = scan.files.first().is_some_and(|file| {
+                    file.meta
+                        .location
+                        .path()
+                        .rsplit('/')
+                        .next()
+                        .is_some_and(|name| name.contains(".checkpoint."))
+                });
+                let schema = if checkpoint {
+                    &mut checkpoint_schema
+                } else {
+                    &mut tail_schema
+                };
+                if schema.replace(scan.schema.as_ref()).is_some() {
+                    return Err(OperationFailure::malformed_response());
+                }
+            }
+        }
+        let charge = |units| Ok(work.charge(units)?);
         let input = crate::log_input::LogInput::load(
             manifest.clone(),
             self.storage.as_ref(),
             self.limits,
             other,
+            |checkpoint| {
+                if checkpoint {
+                    checkpoint_schema
+                } else {
+                    tail_schema
+                }
+            },
+            &charge,
         )
         .await?;
         let prepared = crate::evaluation_admission::prepare(
@@ -537,12 +558,21 @@ impl<'a> JsonTaskHost<'a> {
                 .min(self.limits.limit(Resource::MetadataAllocatedBytes)),
         )?;
         work.charge(crate::evaluation_work::planning(&facts, self.limits)?)?;
-        let store: Arc<dyn object_store::ObjectStore> = Arc::new(
-            crate::log_store::AdmittedLogStore::try_new(input, facts.json_pulls, self.limits)?,
-        );
+        let projected = Arc::new(crate::log_store::AdmittedLogStore::try_new(
+            input,
+            facts.json_pulls,
+            self.limits,
+        )?);
+        let store: Arc<dyn object_store::ObjectStore> = projected.clone();
         let logical = crate::plan::lower_plan(
             plan.plan(),
-            Some((&manifest, plan.sidecar_files(), &store, reader.as_ref())),
+            Some((
+                &manifest,
+                plan.sidecar_files(),
+                &store,
+                reader.as_ref(),
+                Some(&projected),
+            )),
         )
         .map_err(engine_error)?;
         let state =
@@ -571,13 +601,10 @@ impl<'a> JsonTaskHost<'a> {
         drop(logical);
         // Source and aggregate work is paid once before the first stream is
         // created/polled. Later pages only expose already covered output rows.
-        let decoded_input = json_bytes
-            .checked_add(parquet.map_or(0, |(_, decoded_bytes)| decoded_bytes))
-            .ok_or_else(OperationFailure::malformed_response)?;
         let execution_work = crate::evaluation_work::execution(
             &facts,
             prepared.input_rows,
-            decoded_input,
+            prepared.input_bytes,
             self.limits,
         )?;
         work.charge(execution_work)?;

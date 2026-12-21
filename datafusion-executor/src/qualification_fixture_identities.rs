@@ -6,3 +6,6 @@ const MALFORMED_IDENTITY: [u8; 32] = [123, 53, 174, 188, 104, 115, 189, 115, 121
 
 // SHA256 of the frozen schema-change v1 JSON bytes.
 const SCHEMA_CHANGE_IDENTITY: [u8; 32] = [54, 197, 172, 254, 40, 18, 174, 188, 54, 193, 41, 62, 100, 70, 249, 64, 201, 206, 180, 160, 134, 194, 132, 23, 43, 113, 199, 202, 133, 236, 37, 234];
+
+// SHA256 of the frozen additive v1 JSON bytes (base fields kept; one nullable field appended).
+const ADDITIVE_IDENTITY: [u8; 32] = [121, 119, 54, 182, 178, 75, 214, 51, 58, 210, 117, 193, 145, 68, 198, 195, 184, 14, 85, 177, 27, 14, 96, 155, 34, 234, 121, 34, 168, 132, 162, 6];

@@ -9,6 +9,12 @@ use tracing::{info, instrument};
 use url::Url;
 
 use super::LogSegment;
+#[cfg(feature = "operation-tasks")]
+use crate::actions::visitors::visit_metadata_at;
+#[cfg(feature = "declarative-plans")]
+use crate::actions::visitors::{
+    BASE_METADATA_NAME, BASE_METADATA_VERSION_NAME, METADATA_COUNT_NAME,
+};
 #[cfg(all(feature = "adaptive-metadata-in-dev", feature = "declarative-plans"))]
 use crate::actions::CHECKPOINT_ACTION_NAME;
 #[cfg(feature = "adaptive-metadata-in-dev")]
@@ -17,6 +23,8 @@ use crate::actions::{Metadata, Protocol, METADATA_FIELD, PROTOCOL_FIELD};
 #[cfg(feature = "declarative-plans")]
 use crate::actions::{METADATA_NAME, PROTOCOL_NAME};
 use crate::crc::Crc;
+#[cfg(feature = "operation-tasks")]
+use crate::engine_data::MapItem;
 use crate::engine_data::{GetData, RowVisitor, TypedGetData as _};
 use crate::log_replay::ActionsBatch;
 use crate::metrics::ProtocolMetadataSource;
@@ -29,6 +37,8 @@ use crate::plans::ir::nodes::FileType;
 use crate::plans::ir::plan::Plan;
 #[cfg(feature = "declarative-plans")]
 use crate::plans::{Operation, PlanBuilder, PlanExecutor};
+#[cfg(feature = "operation-tasks")]
+use crate::schema::ToSchema;
 use crate::schema::{
     column_name, schema_ref, ColumnName, ColumnNamesAndTypes, DataType, MetadataColumnSpec,
     StructField, StructType,
@@ -180,6 +190,18 @@ impl LogSegment {
     /// must admit all input and plan allocations before calling this helper.
     #[cfg(feature = "declarative-plans")]
     pub(crate) fn protocol_metadata_plan(&self) -> DeltaResult<Plan> {
+        self.pm_plan(false)
+    }
+
+    /// The JSON operation-task plan: the shared replay plan plus the base-metadata evidence read
+    /// by [`task_metadata_evolution_from_plan_output`].
+    #[cfg(feature = "operation-tasks")]
+    pub(crate) fn task_protocol_metadata_plan(&self) -> DeltaResult<Plan> {
+        self.pm_plan(true)
+    }
+
+    #[cfg(feature = "declarative-plans")]
+    fn pm_plan(&self, evolution: bool) -> DeltaResult<Plan> {
         #[cfg(feature = "adaptive-metadata-in-dev")]
         let versioned_schema = schema_ref! {
             (&PROTOCOL_FIELD),
@@ -232,6 +254,24 @@ impl LogSegment {
                     column_name!(CHECKPOINT_ACTION_NAME),
                     version(),
                 );
+                // Oldest Metadata, its version, and the Metadata action count bound the
+                // JSON-only evolution check; the winner alone cannot prove intermediate history.
+                let a = if evolution {
+                    a.aggregate_as(
+                        Agg::min_non_null_by(metadata(), metadata(), version()),
+                        BASE_METADATA_NAME,
+                    )
+                    .aggregate_as(
+                        Agg::min_non_null_by(version(), metadata(), version()),
+                        BASE_METADATA_VERSION_NAME,
+                    )
+                    .aggregate_as(
+                        Agg::count(metadata().join(&column_name!("id"))),
+                        METADATA_COUNT_NAME,
+                    )
+                } else {
+                    a
+                };
                 a
             })?
             .build()
@@ -431,6 +471,216 @@ pub(crate) fn task_pm_from_plan_output(actions: &dyn EngineData) -> DeltaResult<
     pm_from_data(actions, protocol_version, metadata_version)
 }
 
+/// Base-metadata evidence for JSON-only evolution: the oldest Metadata action in the bounded
+/// cover, its version, and the number of Metadata actions the cover carries.
+#[cfg(feature = "operation-tasks")]
+#[derive(Debug, Default)]
+pub(crate) struct MetadataEvolution {
+    pub(crate) base_version: Option<i64>,
+    pub(crate) base: Option<Metadata>,
+    pub(crate) metadata_count: i64,
+    /// True when the base and winning Metadata carry identical format options, compared
+    /// entry-for-entry with duplicate keys rejected. The materialized [`Metadata`] keeps only the
+    /// provider, so the comparison is made here.
+    pub(crate) format_options_equal: bool,
+}
+
+/// Upper bound on format options compared per side. Larger maps fail closed.
+#[cfg(feature = "operation-tasks")]
+const MAX_FORMAT_OPTIONS: usize = 64;
+
+/// The single value stored for `key`, or `None` when the key is absent or repeated.
+#[cfg(feature = "operation-tasks")]
+fn sole_value<'a>(
+    mut entries: impl Iterator<Item = (&'a str, Option<&'a str>)>,
+    key: &str,
+) -> Option<Option<&'a str>> {
+    let value = entries.find(|(stored, _)| *stored == key)?.1;
+    entries.all(|(stored, _)| stored != key).then_some(value)
+}
+
+/// Whether two format-option maps hold the same entries. Absent and empty maps are equal. Duplicate
+/// keys and maps above [`MAX_FORMAT_OPTIONS`] compare unequal, so the check fails closed.
+#[cfg(feature = "operation-tasks")]
+fn format_options_equal(winner: Option<&MapItem<'_>>, base: Option<&MapItem<'_>>) -> bool {
+    let count = |map: Option<&MapItem<'_>>| map.map_or(0, |map| map.entry_count());
+    let (winner_count, base_count) = (count(winner), count(base));
+    if winner_count != base_count || winner_count > MAX_FORMAT_OPTIONS {
+        return false;
+    }
+    match (winner, base) {
+        (None, None) => true,
+        (Some(winner), Some(base)) => base.entries().all(|(key, _)| {
+            match (
+                sole_value(base.entries(), key),
+                sole_value(winner.entries(), key),
+            ) {
+                (Some(base_value), Some(winner_value)) => base_value == winner_value,
+                _ => false,
+            }
+        }),
+        // Equal counts with one side absent: the absent side holds no entries.
+        _ => base_count == 0,
+    }
+}
+
+/// Leaves of the evolution evidence row: the winning Metadata, the base Metadata, the base
+/// version and the Metadata count.
+#[cfg(feature = "operation-tasks")]
+static EVOLUTION_LEAVES: LazyLock<ColumnNamesAndTypes> = LazyLock::new(|| {
+    StructType::new_unchecked([
+        StructField::nullable(METADATA_NAME, Metadata::to_schema()),
+        StructField::nullable(BASE_METADATA_NAME, Metadata::to_schema()),
+        StructField::nullable(BASE_METADATA_VERSION_NAME, DataType::LONG),
+        StructField::not_null(METADATA_COUNT_NAME, DataType::LONG),
+    ])
+    .leaves(None)
+});
+
+/// Leaves per Metadata in the evolution row: the winning and the base Metadata each have nine.
+#[cfg(feature = "operation-tasks")]
+const EVOLUTION_METADATA_LEAVES: usize = 9;
+
+/// Leaf index of `format.options` within a Metadata's leaves.
+#[cfg(feature = "operation-tasks")]
+const FORMAT_OPTIONS_LEAF: usize = 4;
+
+/// Work units charged for comparing two format-option maps, before the comparison runs. The
+/// comparison visits at most `2·b·(b+w) + (b+w)` entries for base count `b` and winner count `w`,
+/// each costing at most two comparisons of the longest key or value. Refused maps cost nothing.
+/// Overflow saturates, so the charge always fails rather than wrapping.
+#[cfg(feature = "operation-tasks")]
+fn format_options_work(winner: Option<&MapItem<'_>>, base: Option<&MapItem<'_>>) -> usize {
+    let count = |map: Option<&MapItem<'_>>| map.map_or(0, |map| map.entry_count());
+    let (winner_count, base_count) = (count(winner), count(base));
+    if winner_count != base_count || winner_count > MAX_FORMAT_OPTIONS || base_count == 0 {
+        return 0;
+    }
+    let mut longest = 0usize;
+    for map in [winner, base].into_iter().flatten() {
+        for (key, value) in map.entries() {
+            longest = longest
+                .max(key.len())
+                .max(value.map_or(0, |value| value.len()));
+        }
+    }
+    format_options_cost(base_count, winner_count, longest)
+}
+
+/// Exact cost bound for [`format_options_work`] from the counts and the longest key or value.
+/// Every step is checked: any overflow saturates to `usize::MAX`, which a WorkUnits charge always
+/// refuses, so no intermediate value wraps.
+#[cfg(feature = "operation-tasks")]
+fn format_options_cost(base_count: usize, winner_count: usize, longest: usize) -> usize {
+    let Some(entries) = base_count.checked_add(winner_count) else {
+        return usize::MAX;
+    };
+    let Some(per_visit) = longest.checked_add(1).and_then(|n| n.checked_mul(2)) else {
+        return usize::MAX;
+    };
+    base_count
+        .checked_mul(entries)
+        .and_then(|pairs| pairs.checked_mul(2))
+        .and_then(|visits| visits.checked_add(entries))
+        .and_then(|visits| visits.checked_mul(per_visit))
+        .unwrap_or(usize::MAX)
+}
+
+/// Work units the format-option comparison of a task plan output row will consume. The caller
+/// charges this before calling [`task_metadata_evolution_from_plan_output`], which performs the
+/// comparison. Rows without an evolution row cost nothing.
+#[cfg(feature = "operation-tasks")]
+pub(crate) fn task_format_options_work_from_plan_output(
+    actions: &dyn EngineData,
+) -> DeltaResult<usize> {
+    #[derive(Default)]
+    struct OptionsWorkVisitor {
+        work: usize,
+    }
+    impl RowVisitor for OptionsWorkVisitor {
+        fn selected_column_names_and_types(&self) -> (&'static [ColumnName], &'static [DataType]) {
+            EVOLUTION_LEAVES.as_ref()
+        }
+        fn visit<'a>(
+            &mut self,
+            row_count: usize,
+            getters: &[&'a dyn GetData<'a>],
+        ) -> DeltaResult<()> {
+            if getters.len() != 2 * EVOLUTION_METADATA_LEAVES + 2 {
+                return Err(Error::internal_error(format!(
+                    "Wrong number of metadata evolution getters: {}",
+                    getters.len()
+                )));
+            }
+            if row_count == 0 {
+                return Ok(());
+            }
+            let base = &getters[EVOLUTION_METADATA_LEAVES..2 * EVOLUTION_METADATA_LEAVES];
+            let winner_options =
+                getters[FORMAT_OPTIONS_LEAF].get_map(0, "metaData.format.options")?;
+            let base_options =
+                base[FORMAT_OPTIONS_LEAF].get_map(0, "base_metadata.format.options")?;
+            self.work = format_options_work(winner_options.as_ref(), base_options.as_ref());
+            Ok(())
+        }
+    }
+    let mut visitor = OptionsWorkVisitor::default();
+    visitor.visit_rows_of(actions)?;
+    Ok(visitor.work)
+}
+
+/// Reads [`MetadataEvolution`] from a task plan output row. Plans built without the evolution
+/// aggregates fail here rather than reporting an empty history. The format-option comparison runs
+/// here, so callers charge [`task_format_options_work_from_plan_output`] first.
+#[cfg(feature = "operation-tasks")]
+pub(crate) fn task_metadata_evolution_from_plan_output(
+    actions: &dyn EngineData,
+) -> DeltaResult<MetadataEvolution> {
+    #[derive(Default)]
+    struct EvolutionVisitor {
+        evidence: MetadataEvolution,
+    }
+    impl RowVisitor for EvolutionVisitor {
+        fn selected_column_names_and_types(&self) -> (&'static [ColumnName], &'static [DataType]) {
+            EVOLUTION_LEAVES.as_ref()
+        }
+        fn visit<'a>(
+            &mut self,
+            row_count: usize,
+            getters: &[&'a dyn GetData<'a>],
+        ) -> DeltaResult<()> {
+            // Winner Metadata leaves, base Metadata leaves, base version, then the count.
+            if getters.len() != 2 * EVOLUTION_METADATA_LEAVES + 2 {
+                return Err(Error::internal_error(format!(
+                    "Wrong number of metadata evolution getters: {}",
+                    getters.len()
+                )));
+            }
+            if row_count == 0 {
+                return Ok(());
+            }
+            let base = &getters[EVOLUTION_METADATA_LEAVES..2 * EVOLUTION_METADATA_LEAVES];
+            // visit_metadata_at drops `format.options`, so the comparison reads it here.
+            let winner_options =
+                getters[FORMAT_OPTIONS_LEAF].get_map(0, "metaData.format.options")?;
+            let base_options =
+                base[FORMAT_OPTIONS_LEAF].get_map(0, "base_metadata.format.options")?;
+            self.evidence.format_options_equal =
+                format_options_equal(winner_options.as_ref(), base_options.as_ref());
+            self.evidence.base = visit_metadata_at(0, base)?;
+            self.evidence.base_version =
+                getters[2 * EVOLUTION_METADATA_LEAVES].get_opt(0, BASE_METADATA_VERSION_NAME)?;
+            self.evidence.metadata_count = getters[2 * EVOLUTION_METADATA_LEAVES + 1]
+                .get_opt(0, METADATA_COUNT_NAME)?
+                .unwrap_or(0);
+            Ok(())
+        }
+    }
+    let mut visitor = EvolutionVisitor::default();
+    visitor.visit_rows_of(actions)?;
+    Ok(visitor.evidence)
+}
+
 /// The Protocol and Metadata nested in `batch`'s `checkpoint` action, at the action's own
 /// `checkpointMetadata.version`.
 fn checkpoint_pm(batch: &ActionsBatch) -> DeltaResult<Option<(i64, Protocol, Metadata)>> {
@@ -623,5 +873,421 @@ mod tests {
             result.is_err(),
             "plan failure must surface, not fall back to legacy replay"
         );
+    }
+}
+
+#[cfg(all(test, feature = "operation-tasks"))]
+mod task_evolution_tests {
+    use itertools::Itertools;
+    use serde_json::json;
+
+    use super::{
+        format_options_cost, task_format_options_work_from_plan_output,
+        task_metadata_evolution_from_plan_output, task_pm_from_plan_output,
+    };
+    use crate::engine::sync::SyncEngine;
+    use crate::plans::Operation;
+    use crate::{Engine, EngineData, Snapshot};
+
+    const PROTOCOL_LINE: &str = r#"{"protocol":{"minReaderVersion":1,"minWriterVersion":2}}"#;
+
+    fn schema(fields: &[&str]) -> String {
+        json!({
+            "type": "struct",
+            "fields": fields
+                .iter()
+                .map(|name| json!({"name": name, "type": "long", "nullable": true, "metadata": {}}))
+                .collect::<Vec<_>>(),
+        })
+        .to_string()
+    }
+
+    /// A commit's Metadata line whose schema has one long field per name in `fields`.
+    fn metadata_line(fields: &[&str]) -> String {
+        json!({"metaData": {
+            "id": "table-id",
+            "format": {"provider": "parquet", "options": {}},
+            "schemaString": schema(fields),
+            "partitionColumns": [],
+            "configuration": {},
+            "createdTime": 0,
+        }})
+        .to_string()
+    }
+
+    /// Writes one JSON commit per entry, versions counted from zero.
+    fn write_log(root: &std::path::Path, commits: &[String]) {
+        let log = root.join("_delta_log");
+        std::fs::create_dir_all(&log).unwrap();
+        for (version, body) in commits.iter().enumerate() {
+            std::fs::write(log.join(format!("{version:020}.json")), body).unwrap();
+        }
+    }
+
+    /// Runs the task P&M plan through the sync executor and reads both outputs from its row.
+    fn run_task_plan(
+        root: &std::path::Path,
+        version: Option<u64>,
+    ) -> (super::MetadataEvolution, super::PmCandidate) {
+        let engine = SyncEngine::new();
+        let url = url::Url::from_directory_path(root).unwrap();
+        let mut builder = Snapshot::builder_for(url.as_str());
+        if let Some(version) = version {
+            builder = builder.at_version(version);
+        }
+        let snapshot = builder.build(&engine).unwrap();
+        let plan = snapshot
+            .log_segment()
+            .task_protocol_metadata_plan()
+            .unwrap();
+        let executor = engine.plan_executor().unwrap();
+        let batches: Vec<Box<dyn EngineData>> = executor
+            .execute_op(Operation::QueryPlan(plan))
+            .unwrap()
+            .into_data()
+            .unwrap()
+            .try_collect()
+            .unwrap();
+        let row = batches.iter().find(|batch| !batch.is_empty()).unwrap();
+        (
+            task_metadata_evolution_from_plan_output(row.as_ref()).unwrap(),
+            task_pm_from_plan_output(row.as_ref()).unwrap(),
+        )
+    }
+
+    #[test]
+    fn task_plan_reports_one_base_and_one_winner_for_additive_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = metadata_line(&["id"]);
+        write_log(
+            dir.path(),
+            &[
+                format!("{PROTOCOL_LINE}\n{base}"),
+                metadata_line(&["id", "added_at"]),
+            ],
+        );
+
+        let (evidence, candidate) = run_task_plan(dir.path(), None);
+
+        assert_eq!(evidence.metadata_count, 2);
+        assert_eq!(evidence.base_version, Some(0));
+        let base = evidence.base.expect("version-0 metadata is the base");
+        assert_eq!(base.schema_string(), &schema(&["id"]));
+        let (winner_version, winner) = candidate.metadata.expect("winning metadata");
+        assert_eq!(winner_version, 1);
+        assert_eq!(winner.schema_string(), &schema(&["id", "added_at"]));
+    }
+
+    #[test]
+    fn task_plan_counts_every_intermediate_metadata_action() {
+        let dir = tempfile::tempdir().unwrap();
+        write_log(
+            dir.path(),
+            &[
+                format!("{PROTOCOL_LINE}\n{}", metadata_line(&["id"])),
+                metadata_line(&["id", "a"]),
+                metadata_line(&["id", "a", "b"]),
+            ],
+        );
+
+        let (evidence, candidate) = run_task_plan(dir.path(), None);
+
+        assert_eq!(evidence.metadata_count, 3);
+        assert_eq!(evidence.base_version, Some(0));
+        assert_eq!(candidate.metadata.map(|(version, _)| version), Some(2));
+    }
+
+    fn metadata_with_options(options: serde_json::Value) -> String {
+        json!({"metaData": {
+            "id": "table-id",
+            "format": {"provider": "parquet", "options": options},
+            "schemaString": schema(&["id"]),
+            "partitionColumns": [],
+            "configuration": {},
+            "createdTime": 0,
+        }})
+        .to_string()
+    }
+
+    #[test]
+    fn task_plan_accepts_equal_nonempty_format_options_as_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let options = json!({"compression": "snappy", "rowGroupSize": "128"});
+        write_log(
+            dir.path(),
+            &[
+                format!(
+                    "{PROTOCOL_LINE}\n{}",
+                    metadata_with_options(options.clone())
+                ),
+                metadata_with_options(options),
+            ],
+        );
+
+        let (evidence, _) = run_task_plan(dir.path(), None);
+
+        assert_eq!(evidence.metadata_count, 2);
+        assert!(evidence.format_options_equal);
+    }
+
+    #[test]
+    fn task_plan_rejects_changed_format_option_value_and_added_key() {
+        for (base, winner) in [
+            (
+                json!({"compression": "snappy"}),
+                json!({"compression": "zstd"}),
+            ),
+            (
+                json!({"compression": "snappy"}),
+                json!({"compression": "snappy", "rowGroupSize": "128"}),
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            write_log(
+                dir.path(),
+                &[
+                    format!("{PROTOCOL_LINE}\n{}", metadata_with_options(base)),
+                    metadata_with_options(winner),
+                ],
+            );
+
+            let (evidence, _) = run_task_plan(dir.path(), None);
+
+            assert_eq!(evidence.metadata_count, 2);
+            assert!(!evidence.format_options_equal);
+        }
+    }
+
+    /// Format options with `count` entries whose keys share a `prefix_len`-byte prefix.
+    fn options_with_entries(count: usize, prefix_len: usize) -> serde_json::Value {
+        let mut options = serde_json::Map::new();
+        for index in 0..count {
+            options.insert(format!("{}{index:03}", "k".repeat(prefix_len)), json!("v"));
+        }
+        serde_json::Value::Object(options)
+    }
+
+    /// The first non-empty task plan output row for the latest version of `root`.
+    fn task_plan_row(root: &std::path::Path) -> Box<dyn EngineData> {
+        let engine = SyncEngine::new();
+        let url = url::Url::from_directory_path(root).unwrap();
+        let snapshot = Snapshot::builder_for(url.as_str()).build(&engine).unwrap();
+        let plan = snapshot
+            .log_segment()
+            .task_protocol_metadata_plan()
+            .unwrap();
+        let executor = engine.plan_executor().unwrap();
+        let batches: Vec<Box<dyn EngineData>> = executor
+            .execute_op(Operation::QueryPlan(plan))
+            .unwrap()
+            .into_data()
+            .unwrap()
+            .try_collect()
+            .unwrap();
+        batches.into_iter().find(|batch| !batch.is_empty()).unwrap()
+    }
+
+    #[test]
+    fn hostile_format_option_prefixes_exceed_the_task_work_budget_before_comparison() {
+        // 64 equal entries with 190-byte shared key prefixes: the comparison visits 2·64·128
+        // entries of about 200 bytes each, far beyond the qualification WorkUnits ceiling.
+        let dir = tempfile::tempdir().unwrap();
+        let options = options_with_entries(64, 190);
+        write_log(
+            dir.path(),
+            &[
+                format!(
+                    "{PROTOCOL_LINE}\n{}",
+                    metadata_with_options(options.clone())
+                ),
+                metadata_with_options(options),
+            ],
+        );
+        let row = task_plan_row(dir.path());
+
+        let work = task_format_options_work_from_plan_output(row.as_ref()).unwrap();
+
+        let limit =
+            crate::tasks::TaskLimits::qualification().limit(crate::tasks::Resource::WorkUnits);
+        assert!(
+            work > limit,
+            "work {work} must exceed the WorkUnits ceiling {limit}"
+        );
+        let accounting =
+            crate::tasks::TaskAccounting::new(crate::tasks::TaskLimits::qualification());
+        assert!(accounting
+            .charge(crate::tasks::Resource::WorkUnits, work)
+            .is_err());
+    }
+
+    #[test]
+    fn format_option_cost_is_exact_and_saturates_on_every_overflow() {
+        // 1 base and 1 winner entry: 2 entries, 4 pair visits plus 2 scans, 2 comparisons each.
+        assert_eq!(format_options_cost(1, 1, 0), 12);
+        // 64 and 64 entries of 100 bytes: 2*64*128 + 128 visits, each 2*(100+1) units.
+        assert_eq!(format_options_cost(64, 64, 100), 3_335_424);
+        assert_eq!(format_options_cost(0, 0, 100), 0);
+        // Each overflow point saturates, and no wrapped value is returned.
+        assert_eq!(format_options_cost(1, 1, usize::MAX), usize::MAX);
+        assert_eq!(format_options_cost(1, 1, usize::MAX / 2), usize::MAX);
+        assert_eq!(format_options_cost(usize::MAX, 1, 0), usize::MAX);
+        assert_eq!(format_options_cost(usize::MAX / 2, 1, 0), usize::MAX);
+        assert_eq!(
+            format_options_cost(usize::MAX / 2, usize::MAX / 2, 0),
+            usize::MAX
+        );
+        // A saturated cost is refused by every WorkUnits charge.
+        let accounting =
+            crate::tasks::TaskAccounting::new(crate::tasks::TaskLimits::qualification());
+        assert!(accounting
+            .charge(
+                crate::tasks::Resource::WorkUnits,
+                format_options_cost(usize::MAX, 1, 0)
+            )
+            .is_err());
+    }
+
+    #[test]
+    fn ordinary_stable_format_options_charge_a_small_share_of_the_work_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let options = json!({"compression": "snappy", "rowGroupSize": "128"});
+        write_log(
+            dir.path(),
+            &[
+                format!(
+                    "{PROTOCOL_LINE}\n{}",
+                    metadata_with_options(options.clone())
+                ),
+                metadata_with_options(options),
+            ],
+        );
+        let row = task_plan_row(dir.path());
+
+        let work = task_format_options_work_from_plan_output(row.as_ref()).unwrap();
+        let evidence = task_metadata_evolution_from_plan_output(row.as_ref()).unwrap();
+
+        assert!(work < 1_000, "ordinary options charged {work}");
+        assert!(evidence.format_options_equal);
+    }
+
+    #[test]
+    fn oversized_equal_format_options_are_refused_without_comparison_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let options = options_with_entries(65, 4);
+        write_log(
+            dir.path(),
+            &[
+                format!(
+                    "{PROTOCOL_LINE}\n{}",
+                    metadata_with_options(options.clone())
+                ),
+                metadata_with_options(options),
+            ],
+        );
+        let row = task_plan_row(dir.path());
+
+        assert_eq!(
+            task_format_options_work_from_plan_output(row.as_ref()).unwrap(),
+            0
+        );
+        assert!(
+            !task_metadata_evolution_from_plan_output(row.as_ref())
+                .unwrap()
+                .format_options_equal
+        );
+    }
+
+    #[test]
+    fn task_plan_reports_format_option_drift_in_evidence() {
+        let dir = tempfile::tempdir().unwrap();
+        let with_options = json!({"metaData": {
+            "id": "table-id",
+            "format": {"provider": "parquet", "options": {"compression": "snappy"}},
+            "schemaString": schema(&["id"]),
+            "partitionColumns": [],
+            "configuration": {},
+            "createdTime": 0,
+        }})
+        .to_string();
+        write_log(
+            dir.path(),
+            &[
+                format!("{PROTOCOL_LINE}\n{}", metadata_line(&["id"])),
+                with_options,
+            ],
+        );
+
+        let (evidence, _) = run_task_plan(dir.path(), None);
+
+        assert_eq!(evidence.metadata_count, 2);
+        assert!(!evidence.format_options_equal);
+    }
+
+    #[test]
+    fn task_plan_counts_duplicate_version_zero_metadata_as_intermediate_action() {
+        let dir = tempfile::tempdir().unwrap();
+        write_log(
+            dir.path(),
+            &[
+                format!(
+                    "{PROTOCOL_LINE}\n{}\n{}",
+                    metadata_line(&["id"]),
+                    metadata_line(&["id"])
+                ),
+                metadata_line(&["id", "added_at"]),
+            ],
+        );
+
+        let (evidence, candidate) = run_task_plan(dir.path(), None);
+
+        assert_eq!(evidence.metadata_count, 3);
+        assert_eq!(candidate.metadata.map(|(version, _)| version), Some(1));
+    }
+
+    #[test]
+    fn json_only_task_plan_adds_evolution_aggregates_and_regular_plan_is_unchanged() {
+        use crate::plans::ir::nodes::Operator;
+        let dir = tempfile::tempdir().unwrap();
+        write_log(
+            dir.path(),
+            &[format!("{PROTOCOL_LINE}\n{}", metadata_line(&["id"]))],
+        );
+        let engine = SyncEngine::new();
+        let url = url::Url::from_directory_path(dir.path()).unwrap();
+        let snapshot = Snapshot::builder_for(url.as_str()).build(&engine).unwrap();
+        let aggregate_count = |plan: &crate::plans::ir::plan::Plan| {
+            plan.nodes
+                .iter()
+                .find_map(|node| match &node.op {
+                    Operator::Aggregate(aggregate) => Some(aggregate.aggs.len()),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let task = snapshot
+            .log_segment()
+            .task_protocol_metadata_plan()
+            .unwrap();
+        let regular = snapshot.log_segment().protocol_metadata_plan().unwrap();
+        assert_eq!(aggregate_count(&task), 7);
+        assert_eq!(aggregate_count(&regular), 4);
+    }
+
+    #[test]
+    fn task_plan_bounds_metadata_evidence_at_requested_version() {
+        let dir = tempfile::tempdir().unwrap();
+        write_log(
+            dir.path(),
+            &[
+                format!("{PROTOCOL_LINE}\n{}", metadata_line(&["id"])),
+                metadata_line(&["id", "added_at"]),
+            ],
+        );
+
+        let (evidence, candidate) = run_task_plan(dir.path(), Some(0));
+
+        assert_eq!(evidence.metadata_count, 1);
+        assert_eq!(evidence.base_version, Some(0));
+        assert_eq!(candidate.metadata.map(|(version, _)| version), Some(0));
     }
 }

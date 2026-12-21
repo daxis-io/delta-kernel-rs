@@ -13,6 +13,8 @@ mod json_scan;
 mod json_scan_allocation;
 mod json_schema_shape;
 mod json_snapshot;
+#[cfg(all(test, feature = "operation-tasks"))]
+mod json_task_executor_tests;
 mod json_url_allocation;
 mod json_visitor_allocation;
 #[cfg(all(

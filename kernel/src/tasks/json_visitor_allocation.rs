@@ -25,6 +25,43 @@ pub(super) const PM_PATHS: &[&[&str]] = &[
     &["metadata_version"],
 ];
 
+/// The evolution evidence visitor's leaves, in selection order: the winning Metadata, the base
+/// Metadata, then base_metadata_version and metadata_count. The winning Metadata is selected too,
+/// so its format options can be counted. Mirrors the visitor in `protocol_metadata_replay`.
+pub(super) const EVOLUTION_PATHS: &[&[&str]] = &[
+    &["metaData", "id"],
+    &["metaData", "name"],
+    &["metaData", "description"],
+    &["metaData", "format", "provider"],
+    &["metaData", "format", "options"],
+    &["metaData", "schemaString"],
+    &["metaData", "partitionColumns"],
+    &["metaData", "createdTime"],
+    &["metaData", "configuration"],
+    &["base_metadata", "id"],
+    &["base_metadata", "name"],
+    &["base_metadata", "description"],
+    &["base_metadata", "format", "provider"],
+    &["base_metadata", "format", "options"],
+    &["base_metadata", "schemaString"],
+    &["base_metadata", "partitionColumns"],
+    &["base_metadata", "createdTime"],
+    &["base_metadata", "configuration"],
+    &["base_metadata_version"],
+    &["metadata_count"],
+];
+
+/// Fixed owners of the JSON-only evolution batch: the regular PM preflight and the evidence
+/// parse. The evidence parse retains its visitor owners until the candidate is consumed, so both
+/// are admitted together.
+pub(super) fn pm_evolution_fixed_peak() -> Option<usize> {
+    let evidence = visitor_peak(EVOLUTION_PATHS)?
+        .checked_add(path_owners(EVOLUTION_PATHS)?)?
+        .checked_add(vector_peak::<ColumnName>(EVOLUTION_PATHS.len())?)?
+        .checked_add(vector_peak::<DataType>(EVOLUTION_PATHS.len())?)?;
+    pm_fixed_peak()?.checked_add(evidence)
+}
+
 /// Fixed schema initialization plus the largest simultaneous visitor scratch.
 /// Metadata has ten StructFields in two StructTypes, two MapTypes and one
 /// ArrayType; Protocol has four fields in one StructType and two ArrayTypes.
@@ -229,6 +266,23 @@ mod tests {
             assert_eq!(actual.as_ref(), *expected);
         }
         assert!(scan_fixed_peak().unwrap() > size_of::<StructType>());
+    }
+    #[test]
+    fn fixed_resource_paths_match_authoritative_evolution_schemas() {
+        use crate::actions::visitors::{BASE_METADATA_LEAVES, METADATA_LEAVES};
+        let names = METADATA_LEAVES
+            .as_ref()
+            .0
+            .iter()
+            .chain(BASE_METADATA_LEAVES.as_ref().0.iter());
+        for (actual, expected) in names.zip(EVOLUTION_PATHS) {
+            assert_eq!(actual.as_ref(), &expected[..expected.len()]);
+        }
+        assert_eq!(
+            METADATA_LEAVES.as_ref().0.len() + BASE_METADATA_LEAVES.as_ref().0.len(),
+            18
+        );
+        assert!(pm_evolution_fixed_peak().unwrap() > pm_fixed_peak().unwrap());
     }
     #[test]
     fn fixed_resource_paths_match_authoritative_pm_schemas() {

@@ -1,8 +1,13 @@
+use std::sync::LazyLock;
+
 use super::{
     AccountedEngineData, FailureKind, OperationFailure, Resource, ResourceExhausted, TaskLimits,
 };
+#[cfg(feature = "operation-tasks")]
+use crate::actions::visitors::BASE_METADATA_LEAVES;
+use crate::actions::visitors::METADATA_LEAVES;
 use crate::engine_data::{GetData, RowVisitor};
-use crate::schema::{ColumnName, DataType};
+use crate::schema::{ColumnName, ColumnNamesAndTypes, DataType};
 
 pub(super) fn preflight_pm(
     batch: &dyn AccountedEngineData,
@@ -13,8 +18,15 @@ pub(super) fn preflight_pm(
     if batch.len() > 1 {
         return Err(OperationFailure::malformed_response());
     }
-    let fixed = super::json_visitor_allocation::pm_fixed_peak()
-        .ok_or_else(|| exhausted(Resource::MetadataAllocatedBytes, limits))?;
+    // Checkpoint histories keep the original P&M owners; JSON-only histories also carry the
+    // evolution evidence visitor and its base-metadata owners.
+    let evolution = !has_checkpoint;
+    let fixed = if evolution {
+        super::json_visitor_allocation::pm_evolution_fixed_peak()
+    } else {
+        super::json_visitor_allocation::pm_fixed_peak()
+    }
+    .ok_or_else(|| exhausted(Resource::MetadataAllocatedBytes, limits))?;
     check(Resource::MetadataAllocatedBytes, fixed, limits)?;
     check(Resource::TaskStateBytes, fixed, limits)?;
     admit(fixed)?;
@@ -32,6 +44,7 @@ pub(super) fn preflight_pm(
     }
     let mut visitor = SchemaPreflight {
         limits,
+        leaves: &METADATA_LEAVES,
         failure: None,
         owned_bytes: 0,
     };
@@ -39,14 +52,82 @@ pub(super) fn preflight_pm(
     if let Some(failure) = visitor.failure {
         return Err(failure);
     }
+    let partial = fixed
+        .checked_add(protocol.owned_bytes)
+        .and_then(|bytes| bytes.checked_add(visitor.owned_bytes))
+        .ok_or_else(|| exhausted(Resource::MetadataAllocatedBytes, limits))?;
+    check(Resource::MetadataAllocatedBytes, partial, limits)?;
+    check(Resource::TaskStateBytes, partial, limits)?;
+    admit(partial)?;
+    // The oldest Metadata is materialized beside the winner, so it is preflighted with the same
+    // visitor over its own leaves once the winner's owners are admitted.
+    let mut base_owned_bytes = 0;
+    if evolution {
+        let mut base = SchemaPreflight {
+            limits,
+            leaves: &BASE_METADATA_LEAVES,
+            failure: None,
+            owned_bytes: 0,
+        };
+        base.visit_rows_of(batch).map_err(engine)?;
+        if let Some(failure) = base.failure {
+            return Err(failure);
+        }
+        base_owned_bytes = base.owned_bytes;
+    }
     let bytes = fixed
         .checked_add(protocol.owned_bytes)
         .and_then(|bytes| bytes.checked_add(visitor.owned_bytes))
+        .and_then(|bytes| bytes.checked_add(base_owned_bytes))
         .ok_or_else(|| exhausted(Resource::MetadataAllocatedBytes, limits))?;
     check(Resource::MetadataAllocatedBytes, bytes, limits)?;
     check(Resource::TaskStateBytes, bytes, limits)?;
     admit(bytes)?;
     Ok(bytes)
+}
+
+/// Protocol inputs to [`protocol_admitted`], shared by the preflight and the snapshot finish gate.
+pub(super) struct ProtocolFacts {
+    pub(super) reader: Option<i32>,
+    pub(super) writer: Option<i32>,
+    pub(super) has_checkpoint: bool,
+    /// The reader feature array is absent or empty.
+    pub(super) reader_features_empty: bool,
+    /// The writer feature array is absent or empty.
+    pub(super) writer_features_empty: bool,
+    /// The reader feature array is present and every entry is a checkpoint-shape feature.
+    pub(super) reader_features_allowed: bool,
+    /// The writer feature array is present and every entry is a checkpoint-shape feature.
+    pub(super) writer_features_allowed: bool,
+}
+
+/// Admits the reader-1 legacy shapes for writers 1, 2, 4, 5, and 6 without feature arrays,
+/// and the reader-3/writer-7 checkpoint-feature shape. Writer 3 (checkConstraints) is refused.
+/// Features implied by admitted legacy writers are refused by the metadata gate, not here.
+pub(super) fn protocol_admitted(facts: &ProtocolFacts) -> bool {
+    let legacy = facts.reader == Some(1)
+        && matches!(facts.writer, Some(1 | 2 | 4 | 5 | 6))
+        && facts.reader_features_empty
+        && facts.writer_features_empty;
+    let checkpoint = facts.has_checkpoint
+        && facts.reader == Some(3)
+        && facts.writer == Some(7)
+        && facts.reader_features_allowed
+        && facts.writer_features_allowed;
+    legacy || checkpoint
+}
+
+/// Reader features admitted in the checkpoint-feature shape.
+pub(super) fn checkpoint_reader_feature(name: &str) -> bool {
+    matches!(name, "deletionVectors" | "v2Checkpoint")
+}
+
+/// Writer features admitted in the checkpoint-feature shape.
+pub(super) fn checkpoint_writer_feature(name: &str) -> bool {
+    matches!(
+        name,
+        "deletionVectors" | "v2Checkpoint" | "appendOnly" | "invariants"
+    )
 }
 
 struct ProtocolPreflight<'a> {
@@ -77,26 +158,25 @@ impl RowVisitor for ProtocolPreflight<'_> {
         let writer = getters[1].get_int(0, "protocol.minWriterVersion")?;
         let reader_features = getters[2].get_list(0, "protocol.readerFeatures")?;
         let writer_features = getters[3].get_list(0, "protocol.writerFeatures")?;
-        let legacy = reader == Some(1)
-            && writer.is_some_and(|version| version <= 2)
-            && reader_features.as_ref().is_none_or(|list| list.is_empty())
-            && writer_features.as_ref().is_none_or(|list| list.is_empty());
-        let checkpoint_features = self.has_checkpoint
-            && reader == Some(3)
-            && writer == Some(7)
-            && reader_features.as_ref().is_some_and(|list| {
-                (0..list.len())
-                    .all(|index| matches!(list.value(index), "deletionVectors" | "v2Checkpoint"))
-            })
-            && writer_features.as_ref().is_some_and(|list| {
-                (0..list.len()).all(|index| {
-                    matches!(
-                        list.value(index),
-                        "deletionVectors" | "v2Checkpoint" | "appendOnly" | "invariants"
-                    )
-                })
-            });
-        if !legacy && !checkpoint_features {
+        // Feature entries are only read when the checkpoint shape could apply, so rejected
+        // legacy protocols never touch their elements.
+        let checkpoint_shape = self.has_checkpoint && reader == Some(3) && writer == Some(7);
+        let facts = ProtocolFacts {
+            reader,
+            writer,
+            has_checkpoint: self.has_checkpoint,
+            reader_features_empty: reader_features.as_ref().is_none_or(|list| list.is_empty()),
+            writer_features_empty: writer_features.as_ref().is_none_or(|list| list.is_empty()),
+            reader_features_allowed: checkpoint_shape
+                && reader_features.as_ref().is_some_and(|list| {
+                    (0..list.len()).all(|index| checkpoint_reader_feature(list.value(index)))
+                }),
+            writer_features_allowed: checkpoint_shape
+                && writer_features.as_ref().is_some_and(|list| {
+                    (0..list.len()).all(|index| checkpoint_writer_feature(list.value(index)))
+                }),
+        };
+        if !protocol_admitted(&facts) {
             self.failure = Some(engine(crate::Error::unsupported(
                 "table protocol/features are outside JSON operation tasks",
             )));
@@ -128,12 +208,14 @@ impl RowVisitor for ProtocolPreflight<'_> {
 
 struct SchemaPreflight<'a> {
     limits: &'a TaskLimits,
+    /// The Metadata leaves this visitor reads: the winner's or the base's.
+    leaves: &'static LazyLock<ColumnNamesAndTypes>,
     failure: Option<OperationFailure>,
     owned_bytes: usize,
 }
 impl RowVisitor for SchemaPreflight<'_> {
     fn selected_column_names_and_types(&self) -> (&'static [ColumnName], &'static [DataType]) {
-        crate::actions::visitors::METADATA_LEAVES.as_ref()
+        self.leaves.as_ref()
     }
     fn visit<'a>(
         &mut self,
@@ -393,6 +475,58 @@ mod tests {
         preflight.visit(1, &getters).unwrap();
         assert!(preflight.failure.is_some());
     }
+
+    #[rstest::rstest]
+    #[case::legacy_writer_1(1, 1, None, None, false, true)]
+    #[case::legacy_writer_2(1, 2, None, None, false, true)]
+    #[case::legacy_writer_4_without_arrays(1, 4, None, None, false, true)]
+    #[case::legacy_writer_4_empty_arrays(1, 4, Some(&[][..]), Some(&[][..]), false, true)]
+    #[case::legacy_writer_5_without_arrays(1, 5, None, None, false, true)]
+    #[case::legacy_writer_6_without_arrays(1, 6, None, None, false, true)]
+    #[case::writer_3_checkconstraints_refused(1, 3, None, None, false, false)]
+    #[case::writer_7_without_arrays_refused(1, 7, None, None, false, false)]
+    #[case::reader_2_refused(2, 5, None, None, false, false)]
+    #[case::legacy_writer_4_with_writer_feature_refused(1, 4, None, Some(&["changeDataFeed"][..]), false, false)]
+    #[case::legacy_writer_5_with_unknown_feature_refused(1, 5, None, Some(&["unknownFeature"][..]), false, false)]
+    #[case::legacy_reader_with_reader_feature_refused(1, 5, Some(&["columnMapping"][..]), None, false, false)]
+    #[case::checkpoint_shape_admitted(3, 7, Some(&["deletionVectors"][..]), Some(&["deletionVectors"][..]), true, true)]
+    #[case::checkpoint_shape_without_checkpoint_refused(3, 7, Some(&["deletionVectors"][..]), Some(&["deletionVectors"][..]), false, false)]
+    #[case::checkpoint_shape_with_unknown_feature_refused(3, 7, Some(&["unknownFeature"][..]), Some(&["appendOnly"][..]), true, false)]
+    fn protocol_preflight_admission_matches_shared_rule(
+        #[case] reader: i32,
+        #[case] writer: i32,
+        #[case] reader_features: Option<&'static [&'static str]>,
+        #[case] writer_features: Option<&'static [&'static str]>,
+        #[case] has_checkpoint: bool,
+        #[case] admitted: bool,
+    ) {
+        let limits = TaskLimits::qualification();
+        let reader_list = reader_features.map(FeatureList);
+        let writer_list = writer_features.map(FeatureList);
+        let reader_getter: &dyn GetData<'_> = match &reader_list {
+            Some(list) => list,
+            None => &(),
+        };
+        let writer_getter: &dyn GetData<'_> = match &writer_list {
+            Some(list) => list,
+            None => &(),
+        };
+        let getters: [&dyn GetData<'_>; 4] =
+            [&Int(reader), &Int(writer), reader_getter, writer_getter];
+        let mut preflight = ProtocolPreflight {
+            limits: &limits,
+            has_checkpoint,
+            failure: None,
+            owned_bytes: 0,
+        };
+        preflight.visit(1, &getters).unwrap();
+        assert_eq!(
+            preflight.failure.is_none(),
+            admitted,
+            "reader {reader} writer {writer} has_checkpoint {has_checkpoint}"
+        );
+    }
+
     #[rstest::rstest]
     #[case(usize::MAX, Resource::MetadataAllocatedBytes)]
     #[case(2, Resource::MetadataAllocatedBytes)]
@@ -415,6 +549,7 @@ mod tests {
         let limits = TaskLimits::qualification().with_limit(resource, 1);
         let mut preflight = SchemaPreflight {
             limits: &limits,
+            leaves: &METADATA_LEAVES,
             failure: None,
             owned_bytes: 0,
         };

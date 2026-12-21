@@ -144,7 +144,8 @@ async fn evaluate_result(
     let store = Arc::new(AdmittedLogStore::try_new(input, manifest.files().len(), limits).unwrap());
     let injected: Arc<dyn ObjectStore> = store.clone();
     let logical =
-        crate::plan::lower_plan(plan.plan(), Some((&manifest, &[], &injected, None))).unwrap();
+        crate::plan::lower_plan(plan.plan(), Some((&manifest, &[], &injected, None, None)))
+            .unwrap();
     use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
     let mut scalar_owners = Vec::new();
     let mut aggregate_owners = Vec::new();

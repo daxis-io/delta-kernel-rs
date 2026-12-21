@@ -42,6 +42,7 @@ const PLANNING_FILE_WALKS: &[&str] = &[
     "store owner longest-path fold",
     "store owner construction",
     "ScanJson descriptor lowering",
+    "projected scan size lookup",
     "physical config clone",
 ];
 const PLANNING_PATH_WALKS: &[&str] = &[
@@ -133,6 +134,9 @@ pub(crate) fn preparation(
         f.types
             .checked_mul(WALKS.len())
             .and_then(|n| n.checked_add(f.fields))
+            // JSON leaf schema selection and checkpoint suffix inspection.
+            .and_then(|n| n.checked_add(f.nodes))
+            .and_then(|n| n.checked_add(f.file_url_bytes))
             .and_then(|n| n.checked_add(f.files.checked_mul(PREPARATION_FILE_WALKS.len())?)),
         limits,
     )
@@ -208,7 +212,8 @@ pub(crate) fn execution(
     let units = (|| -> Option<usize> {
         // Complete input is consumed by the first aggregate pull. Prepay it
         // ONCE, including all possible emitted groups, not again per page.
-        // Lexical framing is prepaid separately before LogInput::load.
+        // LogInput precharges the original source walk and meters lexical slow paths.
+        // Only the compacted payload enters Arrow and the aggregate pipeline.
         const BYTE_PASSES: &[&str] = &[
             "tape unescape",
             "decoder values",

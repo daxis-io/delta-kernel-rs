@@ -38,6 +38,7 @@ pub(crate) fn lower_plan(
         &[delta_kernel::tasks::FileDescriptor],
         &Arc<dyn object_store::ObjectStore>,
         Option<&Arc<dyn datafusion_datasource_parquet::ParquetFileReaderFactory>>,
+        Option<&crate::log_store::AdmittedLogStore>,
     )>,
 ) -> Result<DFLogicalPlan, DataFusionError> {
     // A node is identified by its index, and `nodes` is topologically ordered: every input index is
@@ -66,11 +67,12 @@ pub(crate) fn lower_plan(
         let logical = match (op, json) {
             (
                 delta_kernel::plans::ir::nodes::Operator::ScanJson(scan),
-                Some((manifest, _, store, _)),
+                Some((manifest, _, store, _, projected)),
             ) if inputs.is_empty() => crate::json_scan::lower_scan_json(
                 scan,
                 manifest,
                 Arc::clone(store),
+                projected,
                 scan.files.first().is_some_and(|file| {
                     file.meta
                         .location
@@ -82,7 +84,7 @@ pub(crate) fn lower_plan(
             )?,
             (
                 delta_kernel::plans::ir::nodes::Operator::ScanParquet(scan),
-                Some((manifest, sidecars, _, reader)),
+                Some((manifest, sidecars, _, reader, _)),
             ) if inputs.is_empty() => {
                 crate::parquet_scan::lower_checkpoint_leaf(
                     scan,

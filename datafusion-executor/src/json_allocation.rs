@@ -1,4 +1,4 @@
-//! Source-derived bounds for the selected Arrow JSON tape, with batch size one.
+//! Bounds for the projected Arrow JSON tape, with batch size one.
 
 use std::mem::size_of;
 

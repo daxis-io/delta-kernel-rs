@@ -11,6 +11,30 @@ use delta_kernel::tasks::{
     AdmittedPlan, OperationFailure, Resource, ResourceExhausted, TaskLimits,
 };
 
+/// Aggregates in the JSON-only P&M plan: four max-by aggregates for protocol and metadata, then
+/// min-by for the base metadata and its version, then the metadata action count. Must match
+/// `LogSegment::pm_plan` in kernel's `protocol_metadata_replay`.
+const PM_EVOLUTION_AGGREGATES: usize = 7;
+
+/// Whether `aggs` is exactly the JSON-only P&M evolution aggregate list, operand for operand.
+fn is_pm_evolution_aggregates(aggs: &[Agg]) -> bool {
+    let protocol = ["protocol"];
+    let metadata = ["metaData"];
+    let version = ["version"];
+    let [max_protocol, max_metadata, max_protocol_version, max_metadata_version, min_metadata, min_metadata_version, count] =
+        aggs
+    else {
+        return false;
+    };
+    matches!(max_protocol, Agg::MaxNonNullBy(o) if *o.value == protocol && *o.null_sentinel == protocol && *o.key == version)
+        && matches!(max_metadata, Agg::MaxNonNullBy(o) if *o.value == metadata && *o.null_sentinel == metadata && *o.key == version)
+        && matches!(max_protocol_version, Agg::MaxNonNullBy(o) if *o.value == version && *o.null_sentinel == protocol && *o.key == version)
+        && matches!(max_metadata_version, Agg::MaxNonNullBy(o) if *o.value == version && *o.null_sentinel == metadata && *o.key == version)
+        && matches!(min_metadata, Agg::MinNonNullBy(o) if *o.value == metadata && *o.null_sentinel == metadata && *o.key == version)
+        && matches!(min_metadata_version, Agg::MinNonNullBy(o) if *o.value == version && *o.null_sentinel == metadata && *o.key == version)
+        && matches!(count, Agg::Count(value) if **value == ["metaData", "id"])
+}
+
 #[derive(Default, Debug)]
 pub(crate) struct ClosedPlanFacts {
     pub checkpoint: bool,
@@ -30,6 +54,7 @@ pub(crate) struct ClosedPlanFacts {
     pub json_pulls: usize,
     pub file_url_bytes: usize,
     pub aggregates: usize,
+    pub metadata_count: bool,
     pub grouping_keys: usize,
     pub struct_patches: usize,
     pub cases: usize,
@@ -44,7 +69,8 @@ pub(crate) struct ClosedPlanFacts {
 
 impl ClosedPlanFacts {
     pub(crate) fn inspect(
-        plan: &AdmittedPlan,
+        #[cfg(not(test))] plan: &AdmittedPlan,
+        #[cfg(test)] plan: &impl evolution_tests::PlanView,
         limits: TaskLimits,
     ) -> Result<Self, OperationFailure> {
         let manifest = plan
@@ -205,11 +231,30 @@ impl ClosedPlanFacts {
                         add(&mut facts.grouping_keys, 1, limits)?;
                         facts.path(key, limits)?;
                     }
+                    // Only the JSON-only P&M plan carries the evolution aggregates, and only in
+                    // this exact seven-aggregate shape; any other aggregate list is rejected.
+                    let evolution = aggregate.aggs.len() == PM_EVOLUTION_AGGREGATES;
+                    if evolution
+                        && (checkpoint
+                            || plan.plan().nodes.len() != 2
+                            || node.inputs.as_slice() != [0]
+                            || !aggregate.group_by.is_empty()
+                            || !is_pm_evolution_aggregates(&aggregate.aggs))
+                    {
+                        return Err(OperationFailure::malformed_response());
+                    }
                     for aggregate in &aggregate.aggs {
                         facts.step(1, limits)?;
                         add(&mut facts.aggregates, 1, limits)?;
-                        let Agg::MaxNonNullBy(operands) = aggregate else {
-                            return Err(OperationFailure::malformed_response());
+                        let operands = match aggregate {
+                            Agg::MaxNonNullBy(operands) => operands,
+                            Agg::MinNonNullBy(operands) if evolution => operands,
+                            Agg::Count(value) if evolution => {
+                                facts.metadata_count = true;
+                                facts.path(value, limits)?;
+                                continue;
+                            }
+                            _ => return Err(OperationFailure::malformed_response()),
                         };
                         for path in [&operands.value, &operands.null_sentinel, &operands.key] {
                             facts.path(path, limits)?;
@@ -565,6 +610,257 @@ fn borrowed_column_type<'a>(mut schema: &'a StructType, path: &ColumnName) -> Op
 }
 
 #[cfg(test)]
+mod evolution_tests {
+    use std::sync::Arc;
+
+    use delta_kernel::plans::ir::nodes::{Aggregate, Filter, NonNullByOperands};
+    use delta_kernel::plans::ir::plan::{Plan, PlanNode};
+    use delta_kernel::tasks::{FailureKind, FileDescriptor, LogIdentityManifest, ObjectIdentity};
+    use rstest::rstest;
+
+    use super::*;
+    use crate::json_arrays::tests::observe_allocations;
+    use crate::log_store::tests::admitted_plan;
+
+    // AdmittedPlan is immutable. These borrowed views exercise the host's inspection
+    // entry with near misses without extending the production admission API.
+    pub(crate) trait PlanView {
+        fn plan(&self) -> &Plan;
+        fn log_identity_manifest(&self) -> Option<&Arc<LogIdentityManifest>>;
+        fn sidecar_files(&self) -> &[FileDescriptor];
+    }
+
+    impl PlanView for AdmittedPlan {
+        fn plan(&self) -> &Plan {
+            self.plan()
+        }
+
+        fn log_identity_manifest(&self) -> Option<&Arc<LogIdentityManifest>> {
+            self.log_identity_manifest()
+        }
+
+        fn sidecar_files(&self) -> &[FileDescriptor] {
+            self.sidecar_files()
+        }
+    }
+
+    struct NearMiss<'a> {
+        plan: Plan,
+        source: &'a AdmittedPlan,
+    }
+
+    impl PlanView for NearMiss<'_> {
+        fn plan(&self) -> &Plan {
+            &self.plan
+        }
+
+        fn log_identity_manifest(&self) -> Option<&Arc<LogIdentityManifest>> {
+            self.source.log_identity_manifest()
+        }
+
+        fn sidecar_files(&self) -> &[FileDescriptor] {
+            self.source.sidecar_files()
+        }
+    }
+
+    fn snapshot_plan(name: &str) -> AdmittedPlan {
+        admitted_plan(vec![FileDescriptor {
+            path: format!("memory:///table/_delta_log/{name}"),
+            size: 512,
+            modification_time: 0,
+            identity: ObjectIdentity::new([0; 32]),
+        }])
+    }
+
+    fn aggregate(node: &mut PlanNode) -> &mut Aggregate {
+        let Operator::Aggregate(aggregate) = &mut node.op else {
+            panic!("expected P&M aggregate");
+        };
+        aggregate
+    }
+
+    #[test]
+    fn closed_evolution_admits_the_exact_ungrouped_plan() {
+        let plan = snapshot_plan("00000000000000000000.json");
+        let (facts, allocations) =
+            observe_allocations(|| ClosedPlanFacts::inspect(&plan, TaskLimits::qualification()));
+        assert_eq!(allocations, 0);
+        let facts = facts.unwrap();
+        assert!(!facts.checkpoint);
+        assert_eq!(facts.nodes, 2);
+        assert_eq!(facts.aggregates, 7);
+        assert_eq!(facts.grouping_keys, 0);
+        assert!(facts.metadata_count);
+    }
+
+    #[rstest]
+    #[case::checkpoint("checkpoint")]
+    #[case::node_count("node_count")]
+    #[case::input_index("input_index")]
+    #[case::extra_input("extra_input")]
+    #[case::group_by("group_by")]
+    fn closed_evolution_refuses_structural_near_misses(#[case] mutation: &str) {
+        let admitted = snapshot_plan("00000000000000000000.json");
+        let checkpoint;
+        let mut view = NearMiss {
+            plan: admitted.plan().clone(),
+            source: &admitted,
+        };
+        match mutation {
+            "checkpoint" => {
+                // Use a real JSON checkpoint leaf so the earlier operator check passes.
+                checkpoint = snapshot_plan(
+                    "00000000000000000000.checkpoint.98a25ba8-d7db-496c-b7ba-fdb90b15f52b.json",
+                );
+                let facts =
+                    ClosedPlanFacts::inspect(&checkpoint, TaskLimits::qualification()).unwrap();
+                assert!(facts.checkpoint);
+                assert_eq!(facts.nodes, 2);
+                view.plan.nodes[0] = checkpoint.plan().nodes[0].clone();
+                view.source = &checkpoint;
+            }
+            "node_count" => {
+                // Four nodes pass the outer count check. The extra filters
+                // consume the aggregate without changing its inputs.
+                for input in [1, 2] {
+                    view.plan.nodes.push(PlanNode::new(
+                        Filter {
+                            predicate: Arc::new(Predicate::TRUE),
+                        },
+                        vec![input],
+                    ));
+                }
+            }
+            "input_index" => view.plan.nodes[1].inputs[0] = 1,
+            "extra_input" => view.plan.nodes[1].inputs.push(0),
+            "group_by" => aggregate(&mut view.plan.nodes[1])
+                .group_by
+                .push(ColumnName::new(["version"])),
+            _ => unreachable!(),
+        }
+        assert_refused_before_lowering(&view);
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum OrderedCheck {
+        Value,
+        Sentinel,
+        Key,
+        Variant,
+    }
+
+    #[rstest]
+    #[case::max_protocol(0, &["metaData"], "metaData")]
+    #[case::max_metadata(1, &["protocol"], "protocol")]
+    #[case::max_protocol_version(2, &["metaData", "createdTime"], "metaData")]
+    #[case::max_metadata_version(3, &["metaData", "createdTime"], "protocol")]
+    #[case::min_metadata(4, &["protocol"], "protocol")]
+    #[case::min_metadata_version(5, &["metaData", "createdTime"], "protocol")]
+    fn closed_evolution_refuses_each_ordered_aggregate_near_miss(
+        #[case] index: usize,
+        #[case] other_value: &[&str],
+        #[case] other_sentinel: &str,
+        #[values(
+            OrderedCheck::Value,
+            OrderedCheck::Sentinel,
+            OrderedCheck::Key,
+            OrderedCheck::Variant
+        )]
+        check: OrderedCheck,
+    ) {
+        let admitted = snapshot_plan("00000000000000000000.json");
+        let Operator::Aggregate(original) = &admitted.plan().nodes[1].op else {
+            panic!("expected P&M aggregate");
+        };
+        let (was_min, before) = ordered_parts(&original.aggs[index]);
+        let mut operands = before.clone();
+        match check {
+            OrderedCheck::Value => operands.value = ColumnName::new(other_value.iter().copied()),
+            OrderedCheck::Sentinel => operands.null_sentinel = ColumnName::new([other_sentinel]),
+            OrderedCheck::Key => operands.key = ColumnName::new(["metaData", "createdTime"]),
+            OrderedCheck::Variant => {}
+        }
+        let swap = check == OrderedCheck::Variant;
+        let replacement = if was_min ^ swap {
+            Agg::MinNonNullBy(operands)
+        } else {
+            Agg::MaxNonNullBy(operands)
+        };
+        let (is_min, after) = ordered_parts(&replacement);
+        assert_eq!(is_min != was_min, swap);
+        assert_eq!(after.value != before.value, check == OrderedCheck::Value);
+        assert_eq!(
+            after.null_sentinel != before.null_sentinel,
+            check == OrderedCheck::Sentinel
+        );
+        assert_eq!(after.key != before.key, check == OrderedCheck::Key);
+        assert_aggregate_refused(&admitted, index, replacement, check != OrderedCheck::Value);
+    }
+
+    #[rstest]
+    #[case::count_path(true)]
+    #[case::count_star(false)]
+    fn closed_evolution_refuses_count_near_misses(#[case] change_path: bool) {
+        let admitted = snapshot_plan("00000000000000000000.json");
+        let Operator::Aggregate(original) = &admitted.plan().nodes[1].op else {
+            panic!("expected P&M aggregate");
+        };
+        let Agg::Count(path) = &original.aggs[6] else {
+            panic!("expected metadata count");
+        };
+        let replacement = if change_path {
+            let other = ColumnName::new(["metaData", "schemaString"]);
+            assert_ne!(*path, other);
+            Agg::Count(other)
+        } else {
+            Agg::CountStar
+        };
+        assert_aggregate_refused(&admitted, 6, replacement, true);
+    }
+
+    fn ordered_parts(agg: &Agg) -> (bool, &NonNullByOperands) {
+        match agg {
+            Agg::MinNonNullBy(operands) => (true, operands),
+            Agg::MaxNonNullBy(operands) => (false, operands),
+            _ => panic!("expected an ordered P&M aggregate"),
+        }
+    }
+
+    fn assert_aggregate_refused(
+        admitted: &AdmittedPlan,
+        index: usize,
+        replacement: Agg,
+        preserves_output: bool,
+    ) {
+        let mut view = NearMiss {
+            plan: admitted.plan().clone(),
+            source: admitted,
+        };
+        let Operator::ScanJson(scan) = &admitted.plan().nodes[0].op else {
+            panic!("expected P&M JSON source");
+        };
+        let aggregate = aggregate(&mut view.plan.nodes[1]);
+        let original_field = aggregate.schema.field_at_index(index).unwrap();
+        let rebuilt = Aggregate::ungrouped(scan.schema.clone())
+            .aggregate_as(replacement.clone(), original_field.name().as_str())
+            .build()
+            .expect("replacement must resolve against the real scan schema");
+        if preserves_output {
+            assert_eq!(rebuilt.schema.field_at_index(0).unwrap(), original_field);
+        }
+        aggregate.aggs[index] = replacement;
+        assert_refused_before_lowering(&view);
+    }
+
+    fn assert_refused_before_lowering(view: &NearMiss<'_>) {
+        let (facts, allocations) =
+            observe_allocations(|| ClosedPlanFacts::inspect(view, TaskLimits::qualification()));
+        assert_eq!(allocations, 0);
+        assert_eq!(facts.unwrap_err().kind(), FailureKind::MalformedResponse);
+    }
+}
+
+#[cfg(test)]
 mod checkpoint_tests {
     use std::sync::Arc;
 
@@ -643,6 +939,8 @@ mod checkpoint_tests {
         let facts = ClosedPlanFacts::inspect(&plan, limits).unwrap();
         assert_eq!(facts.nodes, 4);
         assert_eq!(facts.files, 3);
+        assert_eq!(facts.aggregates, 4);
+        assert!(!facts.metadata_count);
         let memory = Arc::new(object_store::memory::InMemory::new());
         for (name, bytes) in objects {
             memory
@@ -663,6 +961,7 @@ mod checkpoint_tests {
                 &[],
                 &store,
                 Some(&reader),
+                None,
             )),
         )
         .unwrap();
