@@ -477,6 +477,9 @@ pub(crate) struct MetadataEvolution {
     pub(crate) base_version: Option<i64>,
     pub(crate) base: Option<Metadata>,
     pub(crate) metadata_count: i64,
+    /// True when neither the base nor the winning Metadata carries format options. The
+    /// materialized [`Metadata`] keeps only the provider, so drift is observed here.
+    pub(crate) format_options_empty: bool,
 }
 
 /// Reads [`MetadataEvolution`] from a task plan output row. Plans built without the evolution
@@ -493,6 +496,7 @@ pub(crate) fn task_metadata_evolution_from_plan_output(
         fn selected_column_names_and_types(&self) -> (&'static [ColumnName], &'static [DataType]) {
             static NAMES_AND_TYPES: LazyLock<ColumnNamesAndTypes> = LazyLock::new(|| {
                 StructType::new_unchecked([
+                    StructField::nullable(METADATA_NAME, Metadata::to_schema()),
                     StructField::nullable(BASE_METADATA_NAME, Metadata::to_schema()),
                     StructField::nullable(BASE_METADATA_VERSION_NAME, DataType::LONG),
                     StructField::not_null(METADATA_COUNT_NAME, DataType::LONG),
@@ -506,19 +510,29 @@ pub(crate) fn task_metadata_evolution_from_plan_output(
             row_count: usize,
             getters: &[&'a dyn GetData<'a>],
         ) -> DeltaResult<()> {
-            // Nine Metadata leaves, then the base version and the count.
-            if getters.len() != 11 {
+            // Winner Metadata leaves, base Metadata leaves, base version, then the count.
+            const METADATA_LEAVES: usize = 9;
+            if getters.len() != 2 * METADATA_LEAVES + 2 {
                 return Err(Error::internal_error(format!(
                     "Wrong number of metadata evolution getters: {}",
                     getters.len()
                 )));
             }
-            if row_count > 0 {
-                self.evidence.base = visit_metadata_at(0, &getters[..9])?;
-                self.evidence.base_version = getters[9].get_opt(0, BASE_METADATA_VERSION_NAME)?;
-                self.evidence.metadata_count =
-                    getters[10].get_opt(0, METADATA_COUNT_NAME)?.unwrap_or(0);
+            if row_count == 0 {
+                return Ok(());
             }
+            let base = &getters[METADATA_LEAVES..2 * METADATA_LEAVES];
+            // Leaf 4 is `format.options`; visit_metadata_at drops it, so count it here.
+            let winner_options = getters[4].get_map(0, "metaData.format.options")?;
+            let base_options = base[4].get_map(0, "base_metadata.format.options")?;
+            self.evidence.format_options_empty = winner_options.map_or(0, |m| m.entry_count()) == 0
+                && base_options.map_or(0, |m| m.entry_count()) == 0;
+            self.evidence.base = visit_metadata_at(0, base)?;
+            self.evidence.base_version =
+                getters[2 * METADATA_LEAVES].get_opt(0, BASE_METADATA_VERSION_NAME)?;
+            self.evidence.metadata_count = getters[2 * METADATA_LEAVES + 1]
+                .get_opt(0, METADATA_COUNT_NAME)?
+                .unwrap_or(0);
             Ok(())
         }
     }
@@ -838,6 +852,82 @@ mod task_evolution_tests {
         assert_eq!(evidence.metadata_count, 3);
         assert_eq!(evidence.base_version, Some(0));
         assert_eq!(candidate.metadata.map(|(version, _)| version), Some(2));
+    }
+
+    #[test]
+    fn task_plan_reports_format_option_drift_in_evidence() {
+        let dir = tempfile::tempdir().unwrap();
+        let with_options = json!({"metaData": {
+            "id": "table-id",
+            "format": {"provider": "parquet", "options": {"compression": "snappy"}},
+            "schemaString": schema(&["id"]),
+            "partitionColumns": [],
+            "configuration": {},
+            "createdTime": 0,
+        }})
+        .to_string();
+        write_log(
+            dir.path(),
+            &[
+                format!("{PROTOCOL_LINE}\n{}", metadata_line(&["id"])),
+                with_options,
+            ],
+        );
+
+        let (evidence, _) = run_task_plan(dir.path(), None);
+
+        assert_eq!(evidence.metadata_count, 2);
+        assert!(!evidence.format_options_empty);
+    }
+
+    #[test]
+    fn task_plan_counts_duplicate_version_zero_metadata_as_intermediate_action() {
+        let dir = tempfile::tempdir().unwrap();
+        write_log(
+            dir.path(),
+            &[
+                format!(
+                    "{PROTOCOL_LINE}\n{}\n{}",
+                    metadata_line(&["id"]),
+                    metadata_line(&["id"])
+                ),
+                metadata_line(&["id", "added_at"]),
+            ],
+        );
+
+        let (evidence, candidate) = run_task_plan(dir.path(), None);
+
+        assert_eq!(evidence.metadata_count, 3);
+        assert_eq!(candidate.metadata.map(|(version, _)| version), Some(1));
+    }
+
+    #[test]
+    fn json_only_task_plan_adds_evolution_aggregates_and_regular_plan_is_unchanged() {
+        use crate::plans::ir::nodes::Operator;
+        let dir = tempfile::tempdir().unwrap();
+        write_log(
+            dir.path(),
+            &[format!("{PROTOCOL_LINE}\n{}", metadata_line(&["id"]))],
+        );
+        let engine = SyncEngine::new();
+        let url = url::Url::from_directory_path(dir.path()).unwrap();
+        let snapshot = Snapshot::builder_for(url.as_str()).build(&engine).unwrap();
+        let aggregate_count = |plan: &crate::plans::ir::plan::Plan| {
+            plan.nodes
+                .iter()
+                .find_map(|node| match &node.op {
+                    Operator::Aggregate(aggregate) => Some(aggregate.aggs.len()),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let task = snapshot
+            .log_segment()
+            .task_protocol_metadata_plan()
+            .unwrap();
+        let regular = snapshot.log_segment().protocol_metadata_plan().unwrap();
+        assert_eq!(aggregate_count(&task), 7);
+        assert_eq!(aggregate_count(&regular), 4);
     }
 
     #[test]

@@ -747,6 +747,62 @@ impl JsonPlanBudget {
         Ok(budget)
     }
 
+    /// Budget for the JSON-only evolution plan: the regular producer plus the three evolution
+    /// aggregates, their base Metadata output and their owners, against the unchanged limits.
+    pub(crate) fn preflight_evolution(
+        manifest: &super::LogIdentityManifest,
+        limits: &TaskLimits,
+    ) -> Result<Self, PlanAdmissionError> {
+        let mut budget = Self::preflight(manifest, limits)?;
+        let owners = super::json_producer_shape::evolution_owner_peak().ok_or(
+            PlanAdmissionError::ResourceExhausted(ResourceExhausted {
+                resource: Resource::TaskStateBytes,
+                limit: limits.limit(Resource::TaskStateBytes),
+                observed: usize::MAX,
+            }),
+        )?;
+        budget.backing = checked_add(budget.backing, owners, Resource::TaskStateBytes, limits)?;
+        budget.fixed_backing = checked_add(
+            budget.fixed_backing,
+            owners,
+            Resource::MetadataAllocatedBytes,
+            limits,
+        )?;
+        budget.encoded = checked_add(
+            budget.encoded,
+            super::json_producer_shape::EVOLUTION_ENCODING,
+            Resource::PlanEncodedBytes,
+            limits,
+        )?;
+        budget.work = checked_add(
+            budget.work,
+            super::json_producer_shape::evolution_work().ok_or(
+                PlanAdmissionError::ResourceExhausted(ResourceExhausted {
+                    resource: Resource::WorkUnits,
+                    limit: limits.limit(Resource::WorkUnits),
+                    observed: usize::MAX,
+                }),
+            )?,
+            Resource::WorkUnits,
+            limits,
+        )?;
+        check_limit(
+            Resource::SchemaNodes,
+            super::json_producer_shape::SCHEMA_FIELDS
+                + super::json_producer_shape::DATA_TYPES
+                + 5
+                + super::json_producer_shape::EVOLUTION_SCHEMA_FIELDS
+                + super::json_producer_shape::EVOLUTION_DATA_TYPES,
+            limits,
+        )?;
+        check_limit(
+            Resource::MetadataAllocatedBytes,
+            budget.fixed_backing,
+            limits,
+        )?;
+        Ok(budget)
+    }
+
     pub(crate) fn preflight(
         manifest: &super::LogIdentityManifest,
         limits: &TaskLimits,
@@ -855,9 +911,18 @@ impl AdmittedPlan {
         manifest: Arc<super::LogIdentityManifest>,
         limits: &TaskLimits,
     ) -> Result<Self, PlanAdmissionError> {
+        // Checkpoint histories keep the original P&M plan and its budget. Only a JSON-only
+        // history, whose whole cover is bounded, carries the evolution evidence aggregates.
+        if segment.checkpoint_version.is_none() {
+            let budget = JsonPlanBudget::preflight_evolution(&manifest, limits)?;
+            let plan = segment
+                .task_protocol_metadata_plan()
+                .map_err(|_| PlanAdmissionError::InvalidShape)?;
+            return Self::finish_json_producer(plan, manifest, budget, limits);
+        }
         let budget = JsonPlanBudget::preflight(&manifest, limits)?;
         let plan = segment
-            .task_protocol_metadata_plan()
+            .protocol_metadata_plan()
             .map_err(|_| PlanAdmissionError::InvalidShape)?;
         Self::finish_json_producer(plan, manifest, budget, limits)
     }
@@ -1054,6 +1119,48 @@ pub(super) mod json_tests {
         snapshot.log_identity_manifest = Some(manifest);
         Arc::new(snapshot)
     }
+    #[test]
+    fn json_evolution_budget_is_independent_and_exact_at_each_resource() {
+        let snapshot =
+            snapshot(StructType::try_new([StructField::nullable("id", DataType::LONG)]).unwrap());
+        let manifest = snapshot.log_identity_manifest.as_ref().unwrap();
+        let limits = TaskLimits::qualification();
+        let regular = JsonPlanBudget::preflight(manifest, &limits).unwrap();
+        let evolution = JsonPlanBudget::preflight_evolution(manifest, &limits).unwrap();
+        assert!(evolution.backing > regular.backing);
+        assert!(evolution.encoded > regular.encoded);
+        assert!(evolution.work > regular.work);
+        for (resource, observed) in [
+            (Resource::TaskStateBytes, evolution.backing),
+            (Resource::PlanEncodedBytes, evolution.encoded),
+            (Resource::WorkUnits, evolution.work),
+            (Resource::MetadataAllocatedBytes, evolution.fixed_backing),
+        ] {
+            let exact = limits.with_limit(resource, observed);
+            assert!(
+                JsonPlanBudget::preflight_evolution(manifest, &exact).is_ok(),
+                "{resource:?} at its observed value"
+            );
+            let short = limits.with_limit(resource, observed - 1);
+            let Err(PlanAdmissionError::ResourceExhausted(failure)) =
+                JsonPlanBudget::preflight_evolution(manifest, &short)
+            else {
+                panic!("{resource:?} one below its observed value must fail");
+            };
+            assert_eq!(failure.resource, resource);
+        }
+        // The regular budget at the evolution's fixed-owner ceiling still passes: the extra owners
+        // are charged only on the evolution path.
+        assert!(JsonPlanBudget::preflight(
+            manifest,
+            &limits.with_limit(
+                Resource::MetadataAllocatedBytes,
+                evolution.fixed_backing - 1,
+            )
+        )
+        .is_ok());
+    }
+
     #[test]
     fn json_task_scan_schema_scratch_rejects_before_builder() {
         let schema =

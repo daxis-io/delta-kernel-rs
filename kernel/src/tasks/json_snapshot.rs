@@ -283,7 +283,8 @@ impl SnapshotState {
         let base = evidence
             .base
             .ok_or_else(OperationFailure::malformed_response)?;
-        if base.partition_columns() != winner.partition_columns()
+        if !evidence.format_options_empty
+            || base.partition_columns() != winner.partition_columns()
             || base.format_provider() != winner.format_provider()
             || base.configuration() != winner.configuration()
         {
@@ -312,10 +313,20 @@ impl SnapshotState {
         accounting.charge(Resource::WorkUnits, work)?;
         let base_schema = base.parse_schema_for_task().map_err(engine)?;
         let winner_schema = winner.parse_schema_for_task().map_err(engine)?;
-        for field in base_schema.fields() {
-            if winner_schema.field(field.name()) != Some(field) {
-                return Err(outside());
-            }
+        // Winner fields must begin with the base fields in order, unchanged. Appended fields must
+        // be nullable: version-0 files lack them, and no default is admitted for a NOT NULL field.
+        let base_len = base_schema.num_fields();
+        if winner_schema.num_fields() < base_len
+            || base_schema
+                .fields()
+                .zip(winner_schema.fields())
+                .any(|(base_field, winner_field)| base_field != winner_field)
+            || winner_schema
+                .fields()
+                .skip(base_len)
+                .any(|field| !field.is_nullable())
+        {
+            return Err(outside());
         }
         Ok(())
     }
@@ -666,9 +677,13 @@ impl TaskState for SnapshotState {
                     accounting.charge(Resource::WorkUnits, batch.accounted_bytes()?)?;
                     self.candidate =
                         Some(task_pm_from_plan_output(batch.as_ref()).map_err(engine)?);
-                    self.evolution = Some(
-                        task_metadata_evolution_from_plan_output(batch.as_ref()).map_err(engine)?,
-                    );
+                    // Only the JSON-only plan carries the evolution aggregates.
+                    if !has_checkpoint {
+                        self.evolution = Some(
+                            task_metadata_evolution_from_plan_output(batch.as_ref())
+                                .map_err(engine)?,
+                        );
+                    }
                     self.materialized_bytes = charge;
                 }
                 self.page_index += 1;
@@ -1576,8 +1591,9 @@ pub(super) mod tests {
     #[test]
     fn json_task_incoming_page_and_materialization_must_fit_simultaneously() {
         let bytes = 100_000;
-        let materialization =
-            super::super::json_visitor_allocation::pm_fixed_peak().unwrap() + 2 * "{}".len();
+        let materialization = super::super::json_visitor_allocation::pm_evolution_fixed_peak()
+            .unwrap()
+            + 2 * "{}".len();
         let base = 1024 + size_of::<TaskMachine<SnapshotState>>();
         let page = bytes + size_of::<Box<dyn AccountedEngineData>>();
         let limit = base + materialization + page - 1;
@@ -1632,7 +1648,7 @@ pub(super) mod tests {
                 Ok(0)
             }
         }
-        let fixed = super::super::json_visitor_allocation::pm_fixed_peak().unwrap();
+        let fixed = super::super::json_visitor_allocation::pm_evolution_fixed_peak().unwrap();
         let host = fixed * 2;
         let id = TaskId::allocate().unwrap();
         let evaluation = EvaluationKey::allocate(id.get()).unwrap();
@@ -1781,6 +1797,7 @@ pub(super) mod tests {
             base_version,
             base: Some(metadata_with(&base_schema, &[], &[])),
             metadata_count,
+            format_options_empty: true,
         };
         let winner = metadata_with(&winner_schema, &[], &[]);
         let outcome = evolution_outcome(listed_through, winner_version, winner, Some(evidence));
@@ -1803,6 +1820,7 @@ pub(super) mod tests {
             base_version: Some(0),
             base: Some(metadata_with(&base, &[], &[])),
             metadata_count: 2,
+            format_options_empty: true,
         };
         let partitioned = metadata_with(&winner_schema, &["id"], &[]);
         assert!(evolution_outcome(1, 1, partitioned, Some(base_evidence()))
@@ -1810,6 +1828,79 @@ pub(super) mod tests {
         let configured = metadata_with(&winner_schema, &[], &[("delta.appendOnly", "true")]);
         assert!(evolution_outcome(1, 1, configured, Some(base_evidence()))
             .is_some_and(|message| message.contains(EVOLUTION_REFUSAL)));
+    }
+
+    fn nullable_schema(fields: &[(&str, &str, bool)]) -> String {
+        let fields: Vec<_> = fields
+            .iter()
+            .map(|(name, kind, nullable)| {
+                serde_json::json!({"name": name, "type": kind, "nullable": nullable, "metadata": {}})
+            })
+            .collect();
+        serde_json::json!({"type": "struct", "fields": fields}).to_string()
+    }
+
+    fn two_action_evidence(base_schema: &str, format_options_empty: bool) -> MetadataEvolution {
+        MetadataEvolution {
+            base_version: Some(0),
+            base: Some(metadata_with(base_schema, &[], &[])),
+            metadata_count: 2,
+            format_options_empty,
+        }
+    }
+
+    #[test]
+    fn json_metadata_evolution_refuses_non_nullable_added_field() {
+        let base = typed_schema(&[("id", "long")]);
+        let winner = metadata_with(
+            &nullable_schema(&[("id", "long", true), ("added", "long", false)]),
+            &[],
+            &[],
+        );
+        let outcome = evolution_outcome(1, 1, winner, Some(two_action_evidence(&base, true)));
+        assert!(outcome.is_some_and(|message| message.contains(EVOLUTION_REFUSAL)));
+    }
+
+    #[test]
+    fn json_metadata_evolution_refuses_reordered_base_fields() {
+        let base = typed_schema(&[("id", "long"), ("value", "long")]);
+        let winner = metadata_with(
+            &typed_schema(&[("value", "long"), ("id", "long"), ("added", "long")]),
+            &[],
+            &[],
+        );
+        let outcome = evolution_outcome(1, 1, winner, Some(two_action_evidence(&base, true)));
+        assert!(outcome.is_some_and(|message| message.contains(EVOLUTION_REFUSAL)));
+    }
+
+    #[test]
+    fn json_metadata_evolution_refuses_format_options_drift() {
+        let base = typed_schema(&[("id", "long")]);
+        let winner = metadata_with(
+            &typed_schema(&[("id", "long"), ("added", "long")]),
+            &[],
+            &[],
+        );
+        let outcome = evolution_outcome(1, 1, winner, Some(two_action_evidence(&base, false)));
+        assert!(outcome.is_some_and(|message| message.contains(EVOLUTION_REFUSAL)));
+    }
+
+    #[test]
+    fn json_metadata_evolution_refuses_duplicate_version_zero_metadata() {
+        let base = typed_schema(&[("id", "long")]);
+        let winner = metadata_with(
+            &typed_schema(&[("id", "long"), ("added", "long")]),
+            &[],
+            &[],
+        );
+        let evidence = MetadataEvolution {
+            base_version: Some(0),
+            base: Some(metadata_with(&base, &[], &[])),
+            metadata_count: 3,
+            format_options_empty: true,
+        };
+        let outcome = evolution_outcome(1, 1, winner, Some(evidence));
+        assert!(outcome.is_some_and(|message| message.contains(EVOLUTION_REFUSAL)));
     }
 
     #[test]
@@ -1826,6 +1917,7 @@ pub(super) mod tests {
             base_version: Some(0),
             base: Some(metadata_with(&typed_schema(&[("id", "long")]), &[], &[])),
             metadata_count: 2,
+            format_options_empty: true,
         };
         let outcome = evolution_outcome(1, 2, winner, Some(evidence));
         assert_eq!(outcome.as_deref(), Some(MALFORMED_RESPONSE));

@@ -282,6 +282,95 @@ pub(super) fn checkpoint_scan_extra_work() -> Option<usize> {
     schemas.checked_add(references)?.checked_add(graph)
 }
 
+// JSON-only metadata evolution adds three PM aggregate records to the four regular ones:
+// min(metaData) keyed by version, min(version) keyed by version, and count(metaData.id).
+// Their outputs are base_metadata (the ten-field Metadata struct, format included),
+// base_metadata_version and metadata_count.
+pub(super) const EVOLUTION_AGGREGATES: usize = 3;
+pub(super) const METADATA_FIELD_NAMES: &[&str] = &[
+    "id",
+    "name",
+    "description",
+    "format",
+    "provider",
+    "options",
+    "schemaString",
+    "partitionColumns",
+    "createdTime",
+    "configuration",
+];
+const fn name_bytes(names: &[&str]) -> usize {
+    let mut total = 0;
+    let mut index = 0;
+    while index < names.len() {
+        total += names[index].len();
+        index += 1;
+    }
+    total
+}
+/// Base Metadata output fields (ten struct fields) plus base_metadata_version and metadata_count.
+pub(super) const EVOLUTION_SCHEMA_FIELDS: usize = METADATA_FIELD_NAMES.len() + 2;
+/// Map key/value types for configuration and format.options (4), the partitionColumns array and
+/// its element (2), and the Metadata and format structs (2).
+pub(super) const EVOLUTION_DATA_TYPES: usize = 4 + 2 + 2;
+/// Path components across the operands: metaData, metaData, version / version, metaData, version /
+/// metaData, id.
+pub(super) const EVOLUTION_PATH_COMPONENTS: usize = 8;
+const EVOLUTION_PATH_NAME_BYTES: usize = 4 * "metaData".len() + 2 * "version".len() + "id".len();
+const EVOLUTION_ALIAS_BYTES: usize =
+    "base_metadata".len() + "base_metadata_version".len() + "metadata_count".len();
+const EVOLUTION_NAME_BYTES: usize = name_bytes(METADATA_FIELD_NAMES) + EVOLUTION_ALIAS_BYTES;
+
+/// Upper bound for the JSON-only evolution plan's additional encoded bytes: schema and aggregate
+/// records (each record is an Agg envelope, three operand names and an alias) and their names.
+pub(super) const EVOLUTION_ENCODING: usize = {
+    let field = super::plan_shape::FIELD_BOUND;
+    let schema = 4 * EVOLUTION_SCHEMA_FIELDS + 4 * EVOLUTION_DATA_TYPES;
+    let aggregates = EVOLUTION_AGGREGATES * (1 + 3 + 1) + EVOLUTION_PATH_COMPONENTS;
+    (schema + aggregates) * field + EVOLUTION_NAME_BYTES + EVOLUTION_PATH_NAME_BYTES
+};
+
+/// Extra producer heap owners for the JSON-only evolution plan: the base Metadata schema,
+/// three aggregate records with their aliases and operand names. Sums named sites, like
+/// [`fixed_owner_peak`].
+pub(super) fn evolution_owner_peak() -> Option<usize> {
+    use std::mem::size_of;
+
+    use super::json_schema_shape::{hash_peak, vector_peak};
+    use crate::expressions::ColumnName;
+    use crate::plans::ir::nodes::Agg;
+    use crate::schema::{ArrayType, MapType, StructField, StructType};
+    let fields = METADATA_FIELD_NAMES.len();
+    // Index entries for the Metadata struct, built once for the aggregate output schema and
+    // once for its leaves.
+    let index = vector_peak::<(usize, String, StructField)>(fields)?
+        .checked_add(hash_peak::<usize>(fields)?)?
+        .checked_add(hash_peak::<String>(fields)?)?
+        .checked_add(vector_peak::<StructField>(fields)?)?;
+    let schema = index
+        .checked_mul(2)?
+        .checked_add(EVOLUTION_NAME_BYTES.checked_mul(2)?)?
+        .checked_add(2 * (size_of::<StructType>() + "struct".len()))?
+        .checked_add(2 * (size_of::<MapType>() + "map".len()))?
+        .checked_add(size_of::<ArrayType>() + "array".len())?;
+    let aggregates = vector_peak::<(Agg, Option<String>)>(EVOLUTION_AGGREGATES)?
+        .checked_add(vector_peak::<Agg>(EVOLUTION_AGGREGATES)?.checked_mul(2)?)?
+        .checked_add(vector_peak::<ColumnName>(EVOLUTION_PATH_COMPONENTS)?)?
+        .checked_add(vector_peak::<String>(EVOLUTION_PATH_COMPONENTS)?)?
+        .checked_add(EVOLUTION_PATH_NAME_BYTES.checked_mul(2)?)?
+        .checked_add(EVOLUTION_ALIAS_BYTES)?;
+    schema.checked_add(aggregates)
+}
+
+/// Extra work units for the JSON-only evolution plan: a schema walk over the base Metadata output
+/// and the three aggregate operand paths, mirroring [`checkpoint_scan_extra_work`].
+pub(super) fn evolution_work() -> Option<usize> {
+    const FIELD_WORK: usize = 4 + 2 * NAME_BYTES;
+    let schema = EVOLUTION_SCHEMA_FIELDS.checked_mul(FIELD_WORK)?;
+    let operands = EVOLUTION_PATH_COMPONENTS.checked_mul(1 + 2 * NAME_BYTES)?;
+    schema.checked_add(operands)
+}
+
 /// Snapshot-only manifest validation and conversion, prepaid before either runs.
 /// The caller supplies the sum of admitted path capacities, which also bounds
 /// variable-length checkpoint names without another descriptor walk.

@@ -252,6 +252,47 @@ async fn winning_v1_metadata_schema_change_is_unsupported_before_parquet_io() {
 }
 
 #[tokio::test]
+async fn additive_metadata_evolution_completes_latest_through_closed_plan_without_parquet() {
+    // The v1 Metadata appends one nullable field to the unchanged v0 fields. The closed P&M plan
+    // carries the evolution aggregates, and the snapshot admits the additive change.
+    let store = Arc::new(FixtureStore::new(LogVariant::AdditiveMetadata));
+    let (session, pool) = caller(store.clone());
+    let origin = ObjectStoreUrl::parse("memory:///").unwrap();
+    let root = url::Url::parse("memory:///table/").unwrap();
+    let limits = TaskLimits::qualification().with_limit(Resource::ListingEntries, 1);
+    let host = JsonTaskHost::new(&session, &origin, limits).unwrap();
+    let (id, mut driver) = AsyncOperationDriver::allocate(host, limits).unwrap();
+    let evaluation = driver.allocate_evaluation().unwrap();
+    let mut load = SnapshotLoadTask::try_new(id, evaluation, &root, None, limits).unwrap();
+    let snapshot = drive(&mut load, &mut driver).await.unwrap();
+    assert_eq!(snapshot.version(), 1);
+    assert_eq!(snapshot.schema().num_fields(), 10);
+    assert!(snapshot.schema().field("promo_code").is_some());
+    drop(driver);
+    assert_eq!(pool.reserved(), 0);
+
+    // The evolved snapshot keeps the version-0 active files.
+    let host = JsonTaskHost::new(&session, &origin, limits).unwrap();
+    let (id, mut driver) = AsyncOperationDriver::allocate(host, limits).unwrap();
+    let evaluation = driver.allocate_evaluation().unwrap();
+    let mut scan = ScanMetadataTask::try_new(id, evaluation, snapshot, limits).unwrap();
+    let metadata = drive(&mut scan, &mut driver).await.unwrap();
+    let mut paths = Vec::new();
+    for batch in &metadata {
+        paths = batch
+            .visit_scan_files(paths, |paths, file| paths.push(file.path))
+            .unwrap();
+    }
+    paths.sort();
+    assert_eq!(paths, vec!["part-a.parquet", "part-b.parquet"]);
+    drop(metadata);
+    drop(driver);
+    assert_eq!(pool.reserved(), 0);
+    assert_eq!(store.ordinary_gets.load(Ordering::SeqCst), 0);
+    assert!(store.ordinary_reads.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn checkpoint_tail_scan_cancels_pending_sidecar_probe_through_registered_host() {
     use datafusion_datasource_parquet::{
         DefaultParquetFileReaderFactory, ParquetFileReaderFactory, ParquetFileReaderFactoryResolver,
