@@ -69,7 +69,8 @@ pub(crate) struct ClosedPlanFacts {
 
 impl ClosedPlanFacts {
     pub(crate) fn inspect(
-        plan: &AdmittedPlan,
+        #[cfg(not(test))] plan: &AdmittedPlan,
+        #[cfg(test)] plan: &impl evolution_tests::PlanView,
         limits: TaskLimits,
     ) -> Result<Self, OperationFailure> {
         let manifest = plan
@@ -606,6 +607,159 @@ fn borrowed_column_type<'a>(mut schema: &'a StructType, path: &ColumnName) -> Op
         schema = child;
     }
     Some(schema.field(last)?.data_type())
+}
+
+#[cfg(test)]
+mod evolution_tests {
+    use std::sync::Arc;
+
+    use delta_kernel::plans::ir::nodes::{Aggregate, Filter};
+    use delta_kernel::plans::ir::plan::{Plan, PlanNode};
+    use delta_kernel::tasks::{FailureKind, FileDescriptor, LogIdentityManifest, ObjectIdentity};
+    use rstest::rstest;
+
+    use super::*;
+    use crate::json_arrays::tests::observe_allocations;
+    use crate::log_store::tests::admitted_plan;
+
+    // AdmittedPlan is immutable. These borrowed views exercise the host's inspection
+    // entry with near misses without extending the production admission API.
+    pub(crate) trait PlanView {
+        fn plan(&self) -> &Plan;
+        fn log_identity_manifest(&self) -> Option<&Arc<LogIdentityManifest>>;
+        fn sidecar_files(&self) -> &[FileDescriptor];
+    }
+
+    impl PlanView for AdmittedPlan {
+        fn plan(&self) -> &Plan {
+            self.plan()
+        }
+
+        fn log_identity_manifest(&self) -> Option<&Arc<LogIdentityManifest>> {
+            self.log_identity_manifest()
+        }
+
+        fn sidecar_files(&self) -> &[FileDescriptor] {
+            self.sidecar_files()
+        }
+    }
+
+    struct NearMiss<'a> {
+        plan: Plan,
+        source: &'a AdmittedPlan,
+    }
+
+    impl PlanView for NearMiss<'_> {
+        fn plan(&self) -> &Plan {
+            &self.plan
+        }
+
+        fn log_identity_manifest(&self) -> Option<&Arc<LogIdentityManifest>> {
+            self.source.log_identity_manifest()
+        }
+
+        fn sidecar_files(&self) -> &[FileDescriptor] {
+            self.source.sidecar_files()
+        }
+    }
+
+    fn snapshot_plan(name: &str) -> AdmittedPlan {
+        admitted_plan(vec![FileDescriptor {
+            path: format!("memory:///table/_delta_log/{name}"),
+            size: 512,
+            modification_time: 0,
+            identity: ObjectIdentity::new([0; 32]),
+        }])
+    }
+
+    fn aggregate(node: &mut PlanNode) -> &mut Aggregate {
+        let Operator::Aggregate(aggregate) = &mut node.op else {
+            panic!("expected P&M aggregate");
+        };
+        aggregate
+    }
+
+    #[test]
+    fn closed_evolution_admits_the_exact_ungrouped_plan() {
+        let plan = snapshot_plan("00000000000000000000.json");
+        let (facts, allocations) =
+            observe_allocations(|| ClosedPlanFacts::inspect(&plan, TaskLimits::qualification()));
+        assert_eq!(allocations, 0);
+        let facts = facts.unwrap();
+        assert!(!facts.checkpoint);
+        assert_eq!(facts.nodes, 2);
+        assert_eq!(facts.aggregates, 7);
+        assert_eq!(facts.grouping_keys, 0);
+        assert!(facts.metadata_count);
+    }
+
+    #[rstest]
+    #[case::checkpoint("checkpoint")]
+    #[case::node_count("node_count")]
+    #[case::input_index("input_index")]
+    #[case::extra_input("extra_input")]
+    #[case::group_by("group_by")]
+    #[case::count_path("count_path")]
+    #[case::min_sentinel("min_sentinel")]
+    #[case::min_key("min_key")]
+    fn closed_evolution_refuses_near_misses_before_lowering(#[case] mutation: &str) {
+        let admitted = snapshot_plan("00000000000000000000.json");
+        let checkpoint;
+        let mut view = NearMiss {
+            plan: admitted.plan().clone(),
+            source: &admitted,
+        };
+        match mutation {
+            "checkpoint" => {
+                // Use a real JSON checkpoint leaf so the earlier operator check passes.
+                checkpoint = snapshot_plan(
+                    "00000000000000000000.checkpoint.98a25ba8-d7db-496c-b7ba-fdb90b15f52b.json",
+                );
+                let facts =
+                    ClosedPlanFacts::inspect(&checkpoint, TaskLimits::qualification()).unwrap();
+                assert!(facts.checkpoint);
+                assert_eq!(facts.nodes, 2);
+                view.plan.nodes[0] = checkpoint.plan().nodes[0].clone();
+                view.source = &checkpoint;
+            }
+            "node_count" => {
+                // Keep one source and use an otherwise allowed node count.
+                for _ in 0..2 {
+                    view.plan.nodes.push(PlanNode::new(
+                        Filter {
+                            predicate: Arc::new(Predicate::TRUE),
+                        },
+                        vec![0],
+                    ));
+                }
+            }
+            "input_index" => view.plan.nodes[1].inputs[0] = 1,
+            "extra_input" => view.plan.nodes[1].inputs.push(0),
+            "group_by" => aggregate(&mut view.plan.nodes[1])
+                .group_by
+                .push(ColumnName::new(["version"])),
+            "count_path" => {
+                aggregate(&mut view.plan.nodes[1]).aggs[6] =
+                    Agg::Count(ColumnName::new(["metaData", "schemaString"]));
+            }
+            "min_sentinel" | "min_key" => {
+                let Agg::MinNonNullBy(operands) = &mut aggregate(&mut view.plan.nodes[1]).aggs[4]
+                else {
+                    panic!("expected base metadata aggregate");
+                };
+                if mutation == "min_sentinel" {
+                    operands.null_sentinel = ColumnName::new(["protocol"]);
+                } else {
+                    operands.key = ColumnName::new(["protocol", "minReaderVersion"]);
+                }
+            }
+            _ => unreachable!(),
+        }
+        let (facts, allocations) =
+            observe_allocations(|| ClosedPlanFacts::inspect(&view, TaskLimits::qualification()));
+        assert_eq!(allocations, 0);
+        assert_eq!(facts.unwrap_err().kind(), FailureKind::MalformedResponse);
+    }
 }
 
 #[cfg(test)]

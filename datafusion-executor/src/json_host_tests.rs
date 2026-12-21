@@ -7,14 +7,15 @@ use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
 use datafusion::execution::object_store::ObjectStoreUrl;
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use datafusion::execution::session_state::SessionStateBuilder;
+use delta_kernel::schema::DataType;
 use delta_kernel::tasks::*;
 
 use crate::projection_fixture::browser_open_limits;
 use crate::qualification_fixture::{FixtureStore, LogVariant, V0, V1};
 use crate::JsonTaskHost;
 
-fn caller(store: Arc<FixtureStore>) -> (SessionContext, Arc<GreedyMemoryPool>) {
-    let pool = Arc::new(GreedyMemoryPool::new(128 << 20));
+fn caller(store: Arc<FixtureStore>, pool_bytes: usize) -> (SessionContext, Arc<GreedyMemoryPool>) {
+    let pool = Arc::new(GreedyMemoryPool::new(pool_bytes));
     let runtime = RuntimeEnvBuilder::new()
         .with_memory_pool(pool.clone())
         .build_arc()
@@ -61,7 +62,7 @@ async fn concrete_host_latest_and_v0_use_actual_driver_pages_and_caller_pool() {
         (Some(0), 0, vec!["part-a.parquet", "part-b.parquet"]),
     ] {
         let store = Arc::new(FixtureStore::new(LogVariant::Valid));
-        let (session, pool) = caller(store.clone());
+        let (session, pool) = caller(store.clone(), 128 << 20);
         let origin = ObjectStoreUrl::parse("memory:///").unwrap();
         let root = url::Url::parse("memory:///table/").unwrap();
         let limits = browser_open_limits().with_limit(Resource::ListingEntries, 1);
@@ -132,10 +133,39 @@ async fn concrete_host_latest_and_v0_use_actual_driver_pages_and_caller_pool() {
 }
 
 #[tokio::test]
+async fn concrete_host_generic_profile_refuses_full_fixture_at_work_limit() {
+    let store = Arc::new(FixtureStore::new(LogVariant::Valid));
+    let (session, pool) = caller(store.clone(), 64 << 20);
+    let origin = ObjectStoreUrl::parse("memory:///").unwrap();
+    let root = url::Url::parse("memory:///table/").unwrap();
+    let limits = TaskLimits::qualification().with_limit(Resource::ListingEntries, 1);
+    let host = JsonTaskHost::new(&session, &origin, limits).unwrap();
+    let (id, mut driver) = AsyncOperationDriver::allocate(host, limits).unwrap();
+    let evaluation = driver.allocate_evaluation().unwrap();
+    let mut load = SnapshotLoadTask::try_new(id, evaluation, &root, None, limits).unwrap();
+    let error = drive(&mut load, &mut driver).await.unwrap_err();
+    let FailureKind::ResourceExhausted(ResourceExhausted {
+        resource: Resource::WorkUnits,
+        limit,
+        observed,
+    }) = error.kind()
+    else {
+        panic!("expected the generic work ceiling, got {error:?}");
+    };
+    assert_eq!(limit, 1_000_000);
+    assert!(observed > limit);
+    println!("generic full fixture work: {observed} exceeds {limit}");
+    assert_eq!(store.ordinary_gets.load(Ordering::SeqCst), 0);
+    drop(driver);
+    drop(error);
+    assert_eq!(pool.reserved(), 0);
+}
+
+#[tokio::test]
 async fn concrete_host_rejects_replacement_and_releases_after_error_owner_drop() {
     let store = Arc::new(FixtureStore::new(LogVariant::Valid));
     store.replace_reads.store(true, Ordering::SeqCst);
-    let (session, pool) = caller(store.clone());
+    let (session, pool) = caller(store.clone(), 64 << 20);
     let origin = ObjectStoreUrl::parse("memory:///").unwrap();
     let limits = TaskLimits::qualification().with_limit(Resource::ListingEntries, 1);
     let host = JsonTaskHost::new(&session, &origin, limits).unwrap();
@@ -171,7 +201,7 @@ async fn concrete_host_rejects_replacement_and_releases_after_error_owner_drop()
 #[tokio::test]
 async fn concrete_host_dropped_listing_future_cancels_without_producer_allocations() {
     let store = Arc::new(FixtureStore::new(LogVariant::Valid));
-    let (session, pool) = caller(store.clone());
+    let (session, pool) = caller(store.clone(), 64 << 20);
     let origin = ObjectStoreUrl::parse("memory:///").unwrap();
     let limits = TaskLimits::qualification().with_limit(Resource::ListingEntries, 1);
     let host = JsonTaskHost::new(&session, &origin, limits).unwrap();
@@ -208,7 +238,7 @@ async fn concrete_host_dropped_listing_future_cancels_without_producer_allocatio
 #[tokio::test]
 async fn concrete_host_prepays_full_cover_and_cancels_during_projected_replay() {
     let store = Arc::new(FixtureStore::new(LogVariant::Valid));
-    let (session, pool) = caller(store.clone());
+    let (session, pool) = caller(store.clone(), 64 << 20);
     let origin = ObjectStoreUrl::parse("memory:///").unwrap();
     let root = url::Url::parse("memory:///table/").unwrap();
     let limits = TaskLimits::qualification().with_limit(Resource::ListingEntries, 1);
@@ -280,7 +310,7 @@ async fn concrete_host_prepays_full_cover_and_cancels_during_projected_replay() 
 #[tokio::test]
 async fn winning_v1_metadata_schema_change_is_unsupported_before_parquet_io() {
     let store = Arc::new(FixtureStore::new(LogVariant::MetadataSchemaChange));
-    let (session, pool) = caller(store.clone());
+    let (session, pool) = caller(store.clone(), 128 << 20);
     let origin = ObjectStoreUrl::parse("memory:///").unwrap();
     let limits = browser_open_limits().with_limit(Resource::ListingEntries, 1);
     let host = JsonTaskHost::new(&session, &origin, limits).unwrap();
@@ -323,16 +353,24 @@ async fn winning_v1_metadata_schema_change_is_unsupported_before_parquet_io() {
 }
 
 fn additive_logs(base_options: &str, winner_options: &str) -> [String; 2] {
-    let base = std::str::from_utf8(V0)
-        .unwrap()
-        .replace(r#""options":{}"#, &format!(r#""options":{base_options}"#));
-    let winner = include_str!("../tests/data/phase_d/additive-00000000000000000001.json")
-        .replace(r#""options":{}"#, &format!(r#""options":{winner_options}"#));
-    [base, winner]
+    let replace_options = |source: &str, options: &str| {
+        let marker = r#""options":{}"#;
+        assert_eq!(source.matches(marker).count(), 1);
+        source.replacen(marker, &format!(r#""options":{options}"#), 1)
+    };
+    let base = std::str::from_utf8(V0).unwrap();
+    let winner = include_str!("../tests/data/phase_d/additive-00000000000000000001.json");
+    assert_eq!(winner.lines().count(), 1);
+    assert!(winner.starts_with(r#"{"metaData":"#));
+    [
+        replace_options(base, base_options),
+        replace_options(winner, winner_options),
+    ]
 }
 
 #[rstest::rstest]
-#[case::pinned(Some(0), 0, vec!["part-a.parquet", "part-b.parquet"])]
+#[case::pinned_base(Some(0), 0, vec!["part-a.parquet", "part-b.parquet"])]
+#[case::pinned_winner(Some(1), 1, vec!["part-a.parquet", "part-c.parquet"])]
 #[case::latest(None, 1, vec!["part-a.parquet", "part-c.parquet"])]
 #[tokio::test]
 async fn projected_additive_replay_retains_equal_options_and_exact_active_files(
@@ -344,13 +382,17 @@ async fn projected_additive_replay_retains_equal_options_and_exact_active_files(
         r#"{"compression":"snappy","rowGroupSize":"128"}"#,
         r#"{"rowGroupSize":"128","compress\u0069on":"snappy"}"#,
     );
-    winner.push_str(std::str::from_utf8(V1).unwrap());
+    let remove = std::str::from_utf8(V1).unwrap();
+    assert_eq!(remove.lines().count(), 1);
+    assert!(remove.starts_with(r#"{"remove":{"path":"part-b.parquet","#));
+    winner.push_str(remove);
     winner.push_str(
         r#"{"add":{"path":"part-c.parquet","partitionValues":{},"size":3029,"modificationTime":1,"dataChange":true}}"#,
     );
     winner.push('\n');
+    assert_eq!(winner.lines().count(), 3);
     let store = Arc::new(FixtureStore::new(LogVariant::AdditiveMetadata).with_logs([base, winner]));
-    let (session, pool) = caller(store.clone());
+    let (session, pool) = caller(store.clone(), 128 << 20);
     let origin = ObjectStoreUrl::parse("memory:///").unwrap();
     let root = url::Url::parse("memory:///table/").unwrap();
     let limits = browser_open_limits().with_limit(Resource::ListingEntries, 1);
@@ -361,25 +403,28 @@ async fn projected_additive_replay_retains_equal_options_and_exact_active_files(
     let snapshot = drive(&mut load, &mut driver).await.unwrap();
     assert_eq!(snapshot.version(), expected_version);
     let mut expected_fields = vec![
-        "order_id",
-        "customer_id",
-        "order_date",
-        "customer_tier",
-        "status",
-        "amount_cents",
-        "discount_cents",
-        "is_priority",
-        "region",
+        ("order_id", &DataType::LONG, false),
+        ("customer_id", &DataType::LONG, false),
+        ("order_date", &DataType::STRING, false),
+        ("customer_tier", &DataType::STRING, false),
+        ("status", &DataType::STRING, false),
+        ("amount_cents", &DataType::LONG, false),
+        ("discount_cents", &DataType::LONG, true),
+        ("is_priority", &DataType::BOOLEAN, true),
+        ("region", &DataType::STRING, true),
     ];
     if expected_version == 1 {
-        expected_fields.push("promo_code");
-        assert!(snapshot.schema().field("promo_code").unwrap().is_nullable());
+        expected_fields.push(("promo_code", &DataType::STRING, true));
     }
     assert_eq!(
         snapshot
             .schema()
             .fields()
-            .map(|field| field.name().as_str())
+            .map(|field| (
+                field.name().as_str(),
+                field.data_type(),
+                field.is_nullable()
+            ))
             .collect::<Vec<_>>(),
         expected_fields,
     );
@@ -402,6 +447,11 @@ async fn projected_additive_replay_retains_equal_options_and_exact_active_files(
     drop(metadata);
     drop(driver);
     assert_eq!(pool.reserved(), 0);
+    assert_eq!(store.reads[0].load(Ordering::SeqCst), 2);
+    assert_eq!(
+        store.reads[1].load(Ordering::SeqCst),
+        if expected_version == 1 { 2 } else { 0 }
+    );
     assert_eq!(store.ordinary_gets.load(Ordering::SeqCst), 0);
     assert!(store.ordinary_reads.lock().unwrap().is_empty());
 }
@@ -439,7 +489,7 @@ async fn projected_additive_replay_refuses_invalid_evidence_before_data_reads(
         base.push('\n');
     }
     let store = Arc::new(FixtureStore::new(LogVariant::AdditiveMetadata).with_logs([base, winner]));
-    let (session, pool) = caller(store.clone());
+    let (session, pool) = caller(store.clone(), 128 << 20);
     let origin = ObjectStoreUrl::parse("memory:///").unwrap();
     let root = url::Url::parse("memory:///table/").unwrap();
     let limits = browser_open_limits().with_limit(Resource::ListingEntries, 1);

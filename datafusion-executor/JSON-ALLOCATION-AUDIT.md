@@ -42,6 +42,22 @@ format. The commit cover and checkpoint group are disjoint. The host rejects dup
 classes before reading, and lowering checks every file in each leaf against its full manifest
 slice, including descriptor and version. A sidecar scan uses a Parquet checkpoint leaf.
 
+## Replay profiles used by the fixtures
+
+| Profile | WorkUnits | Task state and metadata caps (each) | Input per turn | Raw input and requested reads (each) | Caller pool |
+|---|---:|---:|---:|---:|---|
+| Kernel `TaskLimits::qualification()` | 1,000,000 | 32 MiB | 1 MiB | 256 MiB | Chosen by the caller. Generic native host cases use 64 MiB. |
+| Axon Kernel replay | 4,000,000 | 96 MiB | 8 MiB | 256 MiB | Unbounded DataFusion pool in the replay session |
+| Standalone browser-sized native projection fixture | 4,000,000 | 96 MiB | 8 MiB | 256 MiB | 128 MiB `GreedyMemoryPool` |
+
+Axon inherits the raw input and requested-read ceilings from Kernel and creates its replay
+session with DataFusion's default runtime. The standalone fixture exercises the same per-task
+limits with its own finite pool. The nine-column host fixture exhausts the generic work ceiling
+during snapshot load. Its successful replay cases use browser-sized allowances, and the generic
+host cases exercise that refusal, cancellation and identity checks with the 64 MiB pool.
+
+## Decoder tape capacity
+
 For a batch size of one, F flattened system-schema fields, B maximum record bytes reaching Arrow, and
 D observed nesting depth, `TapeDecoder::new` reserves:
 

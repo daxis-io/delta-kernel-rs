@@ -176,6 +176,11 @@ pub async fn assert_content_identified_projection_replay(digest: fn(&[u8]) -> [u
         // The host leases the task ceiling. DataFusion's aggregate uses a separate reservation
         // in the same caller pool.
         let pool = Arc::new(GreedyMemoryPool::new(128 << 20));
+        #[cfg(test)]
+        assert!(matches!(
+            pool.memory_limit(),
+            datafusion::execution::memory_pool::MemoryLimit::Finite(bytes) if bytes == 128 << 20
+        ));
         let runtime = RuntimeEnvBuilder::new()
             .with_memory_pool(pool.clone())
             .build_arc()
@@ -269,5 +274,18 @@ pub async fn assert_content_identified_projection_replay(digest: fn(&[u8]) -> [u
 async fn content_identified_projection_replays_small_and_large_histories() {
     use sha2::{Digest, Sha256};
 
+    let generic = TaskLimits::qualification();
+    let browser = browser_open_limits();
+    for (resource, generic_limit, browser_limit) in [
+        (Resource::WorkUnits, 1_000_000, 4_000_000),
+        (Resource::TaskStateBytes, 32 << 20, 96 << 20),
+        (Resource::MetadataAllocatedBytes, 32 << 20, 96 << 20),
+        (Resource::TurnInputBytes, 1 << 20, 8 << 20),
+        (Resource::InputBytes, 256 << 20, 256 << 20),
+        (Resource::RequestedReadBytes, 256 << 20, 256 << 20),
+    ] {
+        assert_eq!(generic.limit(resource), generic_limit, "{resource:?}");
+        assert_eq!(browser.limit(resource), browser_limit, "{resource:?}");
+    }
     assert_content_identified_projection_replay(|bytes| Sha256::digest(bytes).into()).await;
 }
