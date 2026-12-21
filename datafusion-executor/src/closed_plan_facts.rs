@@ -11,6 +11,31 @@ use delta_kernel::tasks::{
     AdmittedPlan, OperationFailure, Resource, ResourceExhausted, TaskLimits,
 };
 
+/// Aggregates in the JSON-only P&M plan: four max-by aggregates for protocol and metadata, then
+/// min-by for the base metadata and its version, then the metadata action count. Must match
+/// `LogSegment::pm_plan` in kernel's `protocol_metadata_replay`.
+const PM_EVOLUTION_AGGREGATES: usize = 7;
+
+/// Whether `aggs` is exactly the JSON-only P&M evolution aggregate list, operand for operand.
+fn is_pm_evolution_aggregates(aggs: &[Agg]) -> bool {
+    let protocol = ColumnName::new(["protocol"]);
+    let metadata = ColumnName::new(["metaData"]);
+    let version = ColumnName::new(["version"]);
+    let metadata_id = ColumnName::new(["metaData", "id"]);
+    let [max_protocol, max_metadata, max_protocol_version, max_metadata_version, min_metadata, min_metadata_version, count] =
+        aggs
+    else {
+        return false;
+    };
+    matches!(max_protocol, Agg::MaxNonNullBy(o) if o.value == protocol && o.null_sentinel == protocol && o.key == version)
+        && matches!(max_metadata, Agg::MaxNonNullBy(o) if o.value == metadata && o.null_sentinel == metadata && o.key == version)
+        && matches!(max_protocol_version, Agg::MaxNonNullBy(o) if o.value == version && o.null_sentinel == protocol && o.key == version)
+        && matches!(max_metadata_version, Agg::MaxNonNullBy(o) if o.value == version && o.null_sentinel == metadata && o.key == version)
+        && matches!(min_metadata, Agg::MinNonNullBy(o) if o.value == metadata && o.null_sentinel == metadata && o.key == version)
+        && matches!(min_metadata_version, Agg::MinNonNullBy(o) if o.value == version && o.null_sentinel == metadata && o.key == version)
+        && matches!(count, Agg::Count(value) if *value == metadata_id)
+}
+
 #[derive(Default, Debug)]
 pub(crate) struct ClosedPlanFacts {
     pub checkpoint: bool,
@@ -205,11 +230,23 @@ impl ClosedPlanFacts {
                         add(&mut facts.grouping_keys, 1, limits)?;
                         facts.path(key, limits)?;
                     }
+                    // Only the JSON-only P&M plan carries the evolution aggregates, and only in
+                    // this exact seven-aggregate shape; any other aggregate list is rejected.
+                    let evolution = !checkpoint && aggregate.aggs.len() == PM_EVOLUTION_AGGREGATES;
+                    if evolution && !is_pm_evolution_aggregates(&aggregate.aggs) {
+                        return Err(OperationFailure::malformed_response());
+                    }
                     for aggregate in &aggregate.aggs {
                         facts.step(1, limits)?;
                         add(&mut facts.aggregates, 1, limits)?;
-                        let Agg::MaxNonNullBy(operands) = aggregate else {
-                            return Err(OperationFailure::malformed_response());
+                        let operands = match aggregate {
+                            Agg::MaxNonNullBy(operands) => operands,
+                            Agg::MinNonNullBy(operands) if evolution => operands,
+                            Agg::Count(value) if evolution => {
+                                facts.path(value, limits)?;
+                                continue;
+                            }
+                            _ => return Err(OperationFailure::malformed_response()),
                         };
                         for path in [&operands.value, &operands.null_sentinel, &operands.key] {
                             facts.path(path, limits)?;

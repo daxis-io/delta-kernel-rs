@@ -20,6 +20,21 @@ use crate::{DeltaResult, Error};
 pub(crate) static METADATA_LEAVES: LazyLock<ColumnNamesAndTypes> =
     LazyLock::new(|| Metadata::to_schema().leaves(METADATA_NAME));
 
+/// Output column of the P&M plan holding the oldest Metadata action (JSON task plans only).
+#[cfg(feature = "declarative-plans")]
+pub(crate) const BASE_METADATA_NAME: &str = "base_metadata";
+/// Output column of the P&M plan holding the oldest Metadata action's version (JSON task plans).
+#[cfg(feature = "declarative-plans")]
+pub(crate) const BASE_METADATA_VERSION_NAME: &str = "base_metadata_version";
+/// Output column of the P&M plan counting Metadata actions in the cover (JSON task plans only).
+#[cfg(feature = "declarative-plans")]
+pub(crate) const METADATA_COUNT_NAME: &str = "metadata_count";
+
+/// The Metadata leaves under the JSON task plan's [`BASE_METADATA_NAME`] column.
+#[cfg(feature = "operation-tasks")]
+pub(crate) static BASE_METADATA_LEAVES: LazyLock<ColumnNamesAndTypes> =
+    LazyLock::new(|| Metadata::to_schema().leaves(BASE_METADATA_NAME));
+
 #[derive(Default)]
 #[internal_api]
 pub(crate) struct MetadataVisitor {

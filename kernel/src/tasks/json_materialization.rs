@@ -1,8 +1,13 @@
+use std::sync::LazyLock;
+
 use super::{
     AccountedEngineData, FailureKind, OperationFailure, Resource, ResourceExhausted, TaskLimits,
 };
+#[cfg(feature = "operation-tasks")]
+use crate::actions::visitors::BASE_METADATA_LEAVES;
+use crate::actions::visitors::METADATA_LEAVES;
 use crate::engine_data::{GetData, RowVisitor};
-use crate::schema::{ColumnName, DataType};
+use crate::schema::{ColumnName, ColumnNamesAndTypes, DataType};
 
 pub(super) fn preflight_pm(
     batch: &dyn AccountedEngineData,
@@ -13,8 +18,15 @@ pub(super) fn preflight_pm(
     if batch.len() > 1 {
         return Err(OperationFailure::malformed_response());
     }
-    let fixed = super::json_visitor_allocation::pm_fixed_peak()
-        .ok_or_else(|| exhausted(Resource::MetadataAllocatedBytes, limits))?;
+    // Checkpoint histories keep the original P&M owners; JSON-only histories also carry the
+    // evolution evidence visitor and its base-metadata owners.
+    let evolution = !has_checkpoint;
+    let fixed = if evolution {
+        super::json_visitor_allocation::pm_evolution_fixed_peak()
+    } else {
+        super::json_visitor_allocation::pm_fixed_peak()
+    }
+    .ok_or_else(|| exhausted(Resource::MetadataAllocatedBytes, limits))?;
     check(Resource::MetadataAllocatedBytes, fixed, limits)?;
     check(Resource::TaskStateBytes, fixed, limits)?;
     admit(fixed)?;
@@ -32,6 +44,7 @@ pub(super) fn preflight_pm(
     }
     let mut visitor = SchemaPreflight {
         limits,
+        leaves: &METADATA_LEAVES,
         failure: None,
         owned_bytes: 0,
     };
@@ -39,9 +52,33 @@ pub(super) fn preflight_pm(
     if let Some(failure) = visitor.failure {
         return Err(failure);
     }
+    let partial = fixed
+        .checked_add(protocol.owned_bytes)
+        .and_then(|bytes| bytes.checked_add(visitor.owned_bytes))
+        .ok_or_else(|| exhausted(Resource::MetadataAllocatedBytes, limits))?;
+    check(Resource::MetadataAllocatedBytes, partial, limits)?;
+    check(Resource::TaskStateBytes, partial, limits)?;
+    admit(partial)?;
+    // The oldest Metadata is materialized beside the winner, so it is preflighted with the same
+    // visitor over its own leaves once the winner's owners are admitted.
+    let mut base_owned_bytes = 0;
+    if evolution {
+        let mut base = SchemaPreflight {
+            limits,
+            leaves: &BASE_METADATA_LEAVES,
+            failure: None,
+            owned_bytes: 0,
+        };
+        base.visit_rows_of(batch).map_err(engine)?;
+        if let Some(failure) = base.failure {
+            return Err(failure);
+        }
+        base_owned_bytes = base.owned_bytes;
+    }
     let bytes = fixed
         .checked_add(protocol.owned_bytes)
         .and_then(|bytes| bytes.checked_add(visitor.owned_bytes))
+        .and_then(|bytes| bytes.checked_add(base_owned_bytes))
         .ok_or_else(|| exhausted(Resource::MetadataAllocatedBytes, limits))?;
     check(Resource::MetadataAllocatedBytes, bytes, limits)?;
     check(Resource::TaskStateBytes, bytes, limits)?;
@@ -171,12 +208,14 @@ impl RowVisitor for ProtocolPreflight<'_> {
 
 struct SchemaPreflight<'a> {
     limits: &'a TaskLimits,
+    /// The Metadata leaves this visitor reads: the winner's or the base's.
+    leaves: &'static LazyLock<ColumnNamesAndTypes>,
     failure: Option<OperationFailure>,
     owned_bytes: usize,
 }
 impl RowVisitor for SchemaPreflight<'_> {
     fn selected_column_names_and_types(&self) -> (&'static [ColumnName], &'static [DataType]) {
-        crate::actions::visitors::METADATA_LEAVES.as_ref()
+        self.leaves.as_ref()
     }
     fn visit<'a>(
         &mut self,
@@ -510,6 +549,7 @@ mod tests {
         let limits = TaskLimits::qualification().with_limit(resource, 1);
         let mut preflight = SchemaPreflight {
             limits: &limits,
+            leaves: &METADATA_LEAVES,
             failure: None,
             owned_bytes: 0,
         };
