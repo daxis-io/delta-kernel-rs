@@ -261,7 +261,12 @@ impl SnapshotState {
 
     /// Admits a JSON-only Metadata that replaces the version-0 schema when the bounded history
     /// proves the change is additive: exactly one base and one winning Metadata action, with the
-    /// same partitioning, format and configuration, and every base field kept unchanged.
+    /// same partitioning, format provider, configuration and format options, and every base field
+    /// kept as an ordered prefix of the winner.
+    ///
+    /// Equal format options are admitted because normal replay never reads them: the visitor
+    /// drops `format.options` and `Metadata::try_new` writes an empty map. Unequal or oversized
+    /// options are refused, because their equality cannot be proven within the bound.
     fn admit_json_metadata_evolution(
         &self,
         accounting: &TaskAccounting,
@@ -283,7 +288,7 @@ impl SnapshotState {
         let base = evidence
             .base
             .ok_or_else(OperationFailure::malformed_response)?;
-        if !evidence.format_options_empty
+        if !evidence.format_options_equal
             || base.partition_columns() != winner.partition_columns()
             || base.format_provider() != winner.format_provider()
             || base.configuration() != winner.configuration()
@@ -1797,7 +1802,7 @@ pub(super) mod tests {
             base_version,
             base: Some(metadata_with(&base_schema, &[], &[])),
             metadata_count,
-            format_options_empty: true,
+            format_options_equal: true,
         };
         let winner = metadata_with(&winner_schema, &[], &[]);
         let outcome = evolution_outcome(listed_through, winner_version, winner, Some(evidence));
@@ -1820,7 +1825,7 @@ pub(super) mod tests {
             base_version: Some(0),
             base: Some(metadata_with(&base, &[], &[])),
             metadata_count: 2,
-            format_options_empty: true,
+            format_options_equal: true,
         };
         let partitioned = metadata_with(&winner_schema, &["id"], &[]);
         assert!(evolution_outcome(1, 1, partitioned, Some(base_evidence()))
@@ -1840,12 +1845,12 @@ pub(super) mod tests {
         serde_json::json!({"type": "struct", "fields": fields}).to_string()
     }
 
-    fn two_action_evidence(base_schema: &str, format_options_empty: bool) -> MetadataEvolution {
+    fn two_action_evidence(base_schema: &str, format_options_equal: bool) -> MetadataEvolution {
         MetadataEvolution {
             base_version: Some(0),
             base: Some(metadata_with(base_schema, &[], &[])),
             metadata_count: 2,
-            format_options_empty,
+            format_options_equal,
         }
     }
 
@@ -1897,7 +1902,7 @@ pub(super) mod tests {
             base_version: Some(0),
             base: Some(metadata_with(&base, &[], &[])),
             metadata_count: 3,
-            format_options_empty: true,
+            format_options_equal: true,
         };
         let outcome = evolution_outcome(1, 1, winner, Some(evidence));
         assert!(outcome.is_some_and(|message| message.contains(EVOLUTION_REFUSAL)));
@@ -1917,7 +1922,7 @@ pub(super) mod tests {
             base_version: Some(0),
             base: Some(metadata_with(&typed_schema(&[("id", "long")]), &[], &[])),
             metadata_count: 2,
-            format_options_empty: true,
+            format_options_equal: true,
         };
         let outcome = evolution_outcome(1, 2, winner, Some(evidence));
         assert_eq!(outcome.as_deref(), Some(MALFORMED_RESPONSE));

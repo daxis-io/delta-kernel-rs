@@ -260,6 +260,14 @@ async fn drive<T: OperationTask>(
 async fn load_snapshot(
     root: &std::path::Path,
 ) -> (Result<SnapshotRef, OperationFailure>, Vec<&'static str>) {
+    load_snapshot_at(root, None).await
+}
+
+/// Loads the snapshot of `root` at `version` (or the latest when `None`) through the task.
+async fn load_snapshot_at(
+    root: &std::path::Path,
+    version: Option<u64>,
+) -> (Result<SnapshotRef, OperationFailure>, Vec<&'static str>) {
     let table_root = Url::from_directory_path(root).unwrap();
     let requests = Arc::new(Mutex::new(Vec::new()));
     let (id, mut driver) = AsyncOperationDriver::allocate(
@@ -272,7 +280,7 @@ async fn load_snapshot(
         id,
         evaluation,
         &table_root,
-        None,
+        version,
         TaskLimits::qualification(),
     )
     .unwrap();
@@ -480,4 +488,122 @@ async fn version_zero_scan_matches_regular_scan() {
 
     assert_eq!(task_paths, active_paths_regular(dir.path()));
     assert_eq!(task_paths, vec!["part-old.parquet"]);
+}
+
+fn remove_line(path: &str) -> String {
+    json!({"remove": {"path": path, "deletionTimestamp": 0, "dataChange": true}}).to_string()
+}
+
+fn schema_names(schema: &crate::schema::StructType) -> Vec<String> {
+    schema
+        .fields()
+        .map(|field| field.name().to_string())
+        .collect()
+}
+
+/// Version, ordered schema names and sorted active files from the regular, non-task replay.
+fn regular_replay(root: &std::path::Path, version: Option<u64>) -> (u64, Vec<String>, Vec<String>) {
+    let engine = SyncEngine::new();
+    let url = Url::from_directory_path(root).unwrap();
+    let mut builder = Snapshot::builder_for(url.as_str());
+    if let Some(version) = version {
+        builder = builder.at_version(version);
+    }
+    let snapshot = builder.build(&engine).unwrap();
+    let names = schema_names(&snapshot.schema());
+    let scan = snapshot.clone().scan_builder().build().unwrap();
+    let mut paths = Vec::new();
+    for metadata in scan.scan_metadata(&engine).unwrap() {
+        paths = metadata
+            .unwrap()
+            .visit_scan_files(paths, |paths, file| paths.push(file.path))
+            .unwrap();
+    }
+    paths.sort();
+    (snapshot.version(), names, paths)
+}
+
+#[tokio::test]
+async fn pinned_and_latest_requests_match_regular_replay_over_one_evolved_history() {
+    let dir = tempfile::tempdir().unwrap();
+    write_log(
+        dir.path(),
+        &[
+            format!(
+                "{PROTOCOL_LINE}\n{}\n{}\n{}",
+                metadata_line(&schema(&[("id", true)])),
+                add_line("part-a.parquet"),
+                add_line("part-b.parquet")
+            ),
+            format!(
+                "{}\n{}\n{}",
+                metadata_line(&schema(&[("id", true), ("added", true)])),
+                remove_line("part-b.parquet"),
+                add_line("part-c.parquet")
+            ),
+        ],
+    );
+
+    for (version, expected_version, expected_names, expected_files) in [
+        (
+            Some(0),
+            0,
+            vec!["id"],
+            vec!["part-a.parquet", "part-b.parquet"],
+        ),
+        (
+            None,
+            1,
+            vec!["id", "added"],
+            vec!["part-a.parquet", "part-c.parquet"],
+        ),
+    ] {
+        let (outcome, _) = load_snapshot_at(dir.path(), version).await;
+        let snapshot = outcome.expect("snapshot completes");
+        let task_files = active_paths_task(snapshot.clone()).await.unwrap();
+        let (regular_version, regular_names, regular_files) = regular_replay(dir.path(), version);
+
+        assert_eq!(snapshot.version(), expected_version);
+        assert_eq!(snapshot.version(), regular_version);
+        assert_eq!(schema_names(&snapshot.schema()), expected_names);
+        assert_eq!(schema_names(&snapshot.schema()), regular_names);
+        assert_eq!(task_files, expected_files);
+        assert_eq!(task_files, regular_files);
+    }
+}
+
+#[tokio::test]
+async fn duplicate_version_zero_metadata_is_admitted_for_pinned_v0_and_refused_for_latest() {
+    let dir = tempfile::tempdir().unwrap();
+    write_log(
+        dir.path(),
+        &[
+            format!(
+                "{PROTOCOL_LINE}\n{}\n{}\n{}",
+                metadata_line(&schema(&[("id", true)])),
+                metadata_line(&schema(&[("id", true)])),
+                add_line("part-a.parquet")
+            ),
+            metadata_line(&schema(&[("id", true), ("added", true)])),
+        ],
+    );
+
+    // Version 0 is pinned, so the bounded history holds the duplicate pair and nothing else.
+    let (pinned, _) = load_snapshot_at(dir.path(), Some(0)).await;
+    let snapshot = pinned.expect("pinned version-0 duplicate metadata completes");
+    assert_eq!(snapshot.version(), 0);
+    let task_files = active_paths_task(snapshot.clone()).await.unwrap();
+    let (regular_version, regular_names, regular_files) = regular_replay(dir.path(), Some(0));
+    assert_eq!(snapshot.version(), regular_version);
+    assert_eq!(schema_names(&snapshot.schema()), regular_names);
+    assert_eq!(task_files, regular_files);
+    assert_eq!(task_files, vec!["part-a.parquet"]);
+
+    // The latest history has three Metadata actions, which the bounded evidence refuses.
+    let (latest, _) = load_snapshot(dir.path()).await;
+    let failure = latest.expect_err("three metadata actions are an unsupported limit");
+    assert!(matches!(
+        failure.into_error(),
+        crate::Error::Unsupported(message) if message.contains("metadata evolution")
+    ));
 }

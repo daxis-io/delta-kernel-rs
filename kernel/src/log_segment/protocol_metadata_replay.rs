@@ -23,6 +23,8 @@ use crate::actions::{Metadata, Protocol, METADATA_FIELD, PROTOCOL_FIELD};
 #[cfg(feature = "declarative-plans")]
 use crate::actions::{METADATA_NAME, PROTOCOL_NAME};
 use crate::crc::Crc;
+#[cfg(feature = "operation-tasks")]
+use crate::engine_data::MapItem;
 use crate::engine_data::{GetData, RowVisitor, TypedGetData as _};
 use crate::log_replay::ActionsBatch;
 use crate::metrics::ProtocolMetadataSource;
@@ -477,9 +479,49 @@ pub(crate) struct MetadataEvolution {
     pub(crate) base_version: Option<i64>,
     pub(crate) base: Option<Metadata>,
     pub(crate) metadata_count: i64,
-    /// True when neither the base nor the winning Metadata carries format options. The
-    /// materialized [`Metadata`] keeps only the provider, so drift is observed here.
-    pub(crate) format_options_empty: bool,
+    /// True when the base and winning Metadata carry identical format options, compared
+    /// entry-for-entry with duplicate keys rejected. The materialized [`Metadata`] keeps only the
+    /// provider, so the comparison is made here.
+    pub(crate) format_options_equal: bool,
+}
+
+/// Upper bound on format options compared per side. Larger maps fail closed.
+#[cfg(feature = "operation-tasks")]
+const MAX_FORMAT_OPTIONS: usize = 64;
+
+/// The single value stored for `key`, or `None` when the key is absent or repeated.
+#[cfg(feature = "operation-tasks")]
+fn sole_value<'a>(
+    mut entries: impl Iterator<Item = (&'a str, Option<&'a str>)>,
+    key: &str,
+) -> Option<Option<&'a str>> {
+    let value = entries.find(|(stored, _)| *stored == key)?.1;
+    entries.all(|(stored, _)| stored != key).then_some(value)
+}
+
+/// Whether two format-option maps hold the same entries. Absent and empty maps are equal. Duplicate
+/// keys and maps above [`MAX_FORMAT_OPTIONS`] compare unequal, so the check fails closed.
+#[cfg(feature = "operation-tasks")]
+fn format_options_equal(winner: Option<&MapItem<'_>>, base: Option<&MapItem<'_>>) -> bool {
+    let count = |map: Option<&MapItem<'_>>| map.map_or(0, |map| map.entry_count());
+    let (winner_count, base_count) = (count(winner), count(base));
+    if winner_count != base_count || winner_count > MAX_FORMAT_OPTIONS {
+        return false;
+    }
+    match (winner, base) {
+        (None, None) => true,
+        (Some(winner), Some(base)) => base.entries().all(|(key, _)| {
+            match (
+                sole_value(base.entries(), key),
+                sole_value(winner.entries(), key),
+            ) {
+                (Some(base_value), Some(winner_value)) => base_value == winner_value,
+                _ => false,
+            }
+        }),
+        // Equal counts with one side absent: the absent side holds no entries.
+        _ => base_count == 0,
+    }
 }
 
 /// Reads [`MetadataEvolution`] from a task plan output row. Plans built without the evolution
@@ -525,8 +567,8 @@ pub(crate) fn task_metadata_evolution_from_plan_output(
             // Leaf 4 is `format.options`; visit_metadata_at drops it, so count it here.
             let winner_options = getters[4].get_map(0, "metaData.format.options")?;
             let base_options = base[4].get_map(0, "base_metadata.format.options")?;
-            self.evidence.format_options_empty = winner_options.map_or(0, |m| m.entry_count()) == 0
-                && base_options.map_or(0, |m| m.entry_count()) == 0;
+            self.evidence.format_options_equal =
+                format_options_equal(winner_options.as_ref(), base_options.as_ref());
             self.evidence.base = visit_metadata_at(0, base)?;
             self.evidence.base_version =
                 getters[2 * METADATA_LEAVES].get_opt(0, BASE_METADATA_VERSION_NAME)?;
@@ -854,6 +896,67 @@ mod task_evolution_tests {
         assert_eq!(candidate.metadata.map(|(version, _)| version), Some(2));
     }
 
+    fn metadata_with_options(options: serde_json::Value) -> String {
+        json!({"metaData": {
+            "id": "table-id",
+            "format": {"provider": "parquet", "options": options},
+            "schemaString": schema(&["id"]),
+            "partitionColumns": [],
+            "configuration": {},
+            "createdTime": 0,
+        }})
+        .to_string()
+    }
+
+    #[test]
+    fn task_plan_accepts_equal_nonempty_format_options_as_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let options = json!({"compression": "snappy", "rowGroupSize": "128"});
+        write_log(
+            dir.path(),
+            &[
+                format!(
+                    "{PROTOCOL_LINE}\n{}",
+                    metadata_with_options(options.clone())
+                ),
+                metadata_with_options(options),
+            ],
+        );
+
+        let (evidence, _) = run_task_plan(dir.path(), None);
+
+        assert_eq!(evidence.metadata_count, 2);
+        assert!(evidence.format_options_equal);
+    }
+
+    #[test]
+    fn task_plan_rejects_changed_format_option_value_and_added_key() {
+        for (base, winner) in [
+            (
+                json!({"compression": "snappy"}),
+                json!({"compression": "zstd"}),
+            ),
+            (
+                json!({"compression": "snappy"}),
+                json!({"compression": "snappy", "rowGroupSize": "128"}),
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            write_log(
+                dir.path(),
+                &[
+                    format!("{PROTOCOL_LINE}\n{}", metadata_with_options(base)),
+                    metadata_with_options(winner),
+                ],
+            );
+
+            let (evidence, _) = run_task_plan(dir.path(), None);
+
+            assert_eq!(evidence.metadata_count, 2);
+            assert!(!evidence.format_options_equal);
+        }
+    }
+
     #[test]
     fn task_plan_reports_format_option_drift_in_evidence() {
         let dir = tempfile::tempdir().unwrap();
@@ -877,7 +980,7 @@ mod task_evolution_tests {
         let (evidence, _) = run_task_plan(dir.path(), None);
 
         assert_eq!(evidence.metadata_count, 2);
-        assert!(!evidence.format_options_empty);
+        assert!(!evidence.format_options_equal);
     }
 
     #[test]

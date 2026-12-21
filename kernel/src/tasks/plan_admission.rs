@@ -1212,6 +1212,43 @@ pub(super) mod json_tests {
     }
 
     #[test]
+    fn json_only_evolution_plan_wire_fits_admitted_budget_and_modelled_increment() {
+        use crate::plans::ir::nodes::Operator;
+
+        let snapshot =
+            snapshot(StructType::try_new([StructField::nullable("id", DataType::LONG)]).unwrap());
+        let limits = TaskLimits::qualification();
+        let manifest = snapshot.log_identity_manifest.as_ref().unwrap();
+        let evolution =
+            AdmittedPlan::try_snapshot_json(snapshot.log_segment(), manifest.clone(), &limits)
+                .unwrap();
+        let aggregates = evolution
+            .plan
+            .nodes
+            .iter()
+            .find_map(|node| match &node.op {
+                Operator::Aggregate(aggregate) => Some(aggregate.aggs.len()),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(aggregates, 7);
+        let wire = crate::plans::proto::plan::Plan::from(evolution.plan());
+        assert!(wire.encoded_len() <= evolution.shape.encoded_bytes());
+
+        // The regular plan is the same producer without the three evolution aggregates, so the
+        // difference is exactly the evolution term the budget charges.
+        let regular = snapshot.log_segment().protocol_metadata_plan().unwrap();
+        let regular_wire = crate::plans::proto::plan::Plan::from(&regular);
+        let increment = wire.encoded_len() - regular_wire.encoded_len();
+        assert!(increment > 0);
+        assert!(
+            increment <= super::super::json_producer_shape::EVOLUTION_ENCODING,
+            "evolution wire increment {increment} exceeds modelled {}",
+            super::super::json_producer_shape::EVOLUTION_ENCODING
+        );
+    }
+
+    #[test]
     fn checkpoint_pm_uses_the_canonical_parquet_and_tail_plan_with_admitted_encoding() {
         use crate::plans::ir::nodes::Operator;
 
