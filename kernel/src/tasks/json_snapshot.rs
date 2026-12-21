@@ -362,6 +362,12 @@ impl SnapshotState {
         if metadata_version < 0 || metadata_version as u64 > manifest.version() {
             return Err(OperationFailure::malformed_response());
         }
+        // A version holds at most one Metadata action (Delta protocol, Delta Log Entries). With the
+        // winner at version 0, the bounded count is exact, so any duplicate is malformed. Normal
+        // replay breaks such a tie by batch order, which is not a defined choice.
+        if metadata_version == 0 && evolution.as_ref().is_some_and(|e| e.metadata_count > 1) {
+            return Err(OperationFailure::malformed_response());
+        }
         if protocol_version < 0 || protocol_version as u64 > manifest.version() {
             return Err(OperationFailure::malformed_response());
         }
@@ -1888,6 +1894,19 @@ pub(super) mod tests {
         );
         let outcome = evolution_outcome(1, 1, winner, Some(two_action_evidence(&base, false)));
         assert!(outcome.is_some_and(|message| message.contains(EVOLUTION_REFUSAL)));
+    }
+
+    #[test]
+    fn json_metadata_duplicate_version_zero_metadata_is_malformed_without_a_winner_above_zero() {
+        let base = typed_schema(&[("id", "long")]);
+        let evidence = MetadataEvolution {
+            base_version: Some(0),
+            base: Some(metadata_with(&base, &[], &[])),
+            metadata_count: 2,
+            format_options_equal: true,
+        };
+        let outcome = evolution_outcome(0, 0, metadata_with(&base, &[], &[]), Some(evidence));
+        assert_eq!(outcome.as_deref(), Some(MALFORMED_RESPONSE));
     }
 
     #[test]

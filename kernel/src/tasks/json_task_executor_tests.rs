@@ -573,7 +573,9 @@ async fn pinned_and_latest_requests_match_regular_replay_over_one_evolved_histor
 }
 
 #[tokio::test]
-async fn duplicate_version_zero_metadata_is_admitted_for_pinned_v0_and_refused_for_latest() {
+async fn duplicate_version_zero_metadata_is_malformed_for_pinned_and_latest_requests() {
+    // A version holds at most one Metadata action, so the duplicate pair is malformed for the
+    // pinned version-0 request as well as for latest, where it also meets a third action.
     let dir = tempfile::tempdir().unwrap();
     write_log(
         dir.path(),
@@ -588,9 +590,36 @@ async fn duplicate_version_zero_metadata_is_admitted_for_pinned_v0_and_refused_f
         ],
     );
 
-    // Version 0 is pinned, so the bounded history holds the duplicate pair and nothing else.
     let (pinned, _) = load_snapshot_at(dir.path(), Some(0)).await;
-    let snapshot = pinned.expect("pinned version-0 duplicate metadata completes");
+    let failure = pinned.expect_err("duplicate version-0 metadata is malformed");
+    assert_eq!(failure.kind(), FailureKind::MalformedResponse);
+
+    let (latest, _) = load_snapshot(dir.path()).await;
+    let failure = latest.expect_err("duplicate version-0 metadata is refused for latest");
+    assert!(matches!(
+        failure.into_error(),
+        crate::Error::Unsupported(message) if message.contains("metadata evolution")
+    ));
+}
+
+#[tokio::test]
+async fn valid_version_zero_request_is_unaffected_by_the_duplicate_guard() {
+    // The same history without the duplicate still replays version 0 through the task.
+    let dir = tempfile::tempdir().unwrap();
+    write_log(
+        dir.path(),
+        &[
+            format!(
+                "{PROTOCOL_LINE}\n{}\n{}",
+                metadata_line(&schema(&[("id", true)])),
+                add_line("part-a.parquet")
+            ),
+            metadata_line(&schema(&[("id", true), ("added", true)])),
+        ],
+    );
+
+    let (pinned, _) = load_snapshot_at(dir.path(), Some(0)).await;
+    let snapshot = pinned.expect("valid pinned version 0 completes");
     assert_eq!(snapshot.version(), 0);
     let task_files = active_paths_task(snapshot.clone()).await.unwrap();
     let (regular_version, regular_names, regular_files) = regular_replay(dir.path(), Some(0));
@@ -598,12 +627,4 @@ async fn duplicate_version_zero_metadata_is_admitted_for_pinned_v0_and_refused_f
     assert_eq!(schema_names(&snapshot.schema()), regular_names);
     assert_eq!(task_files, regular_files);
     assert_eq!(task_files, vec!["part-a.parquet"]);
-
-    // The latest history has three Metadata actions, which the bounded evidence refuses.
-    let (latest, _) = load_snapshot(dir.path()).await;
-    let failure = latest.expect_err("three metadata actions are an unsupported limit");
-    assert!(matches!(
-        failure.into_error(),
-        crate::Error::Unsupported(message) if message.contains("metadata evolution")
-    ));
 }
