@@ -613,7 +613,7 @@ fn borrowed_column_type<'a>(mut schema: &'a StructType, path: &ColumnName) -> Op
 mod evolution_tests {
     use std::sync::Arc;
 
-    use delta_kernel::plans::ir::nodes::{Aggregate, Filter};
+    use delta_kernel::plans::ir::nodes::{Aggregate, Filter, NonNullByOperands};
     use delta_kernel::plans::ir::plan::{Plan, PlanNode};
     use delta_kernel::tasks::{FailureKind, FileDescriptor, LogIdentityManifest, ObjectIdentity};
     use rstest::rstest;
@@ -699,10 +699,7 @@ mod evolution_tests {
     #[case::input_index("input_index")]
     #[case::extra_input("extra_input")]
     #[case::group_by("group_by")]
-    #[case::count_path("count_path")]
-    #[case::min_sentinel("min_sentinel")]
-    #[case::min_key("min_key")]
-    fn closed_evolution_refuses_near_misses_before_lowering(#[case] mutation: &str) {
+    fn closed_evolution_refuses_structural_near_misses(#[case] mutation: &str) {
         let admitted = snapshot_plan("00000000000000000000.json");
         let checkpoint;
         let mut view = NearMiss {
@@ -723,13 +720,14 @@ mod evolution_tests {
                 view.source = &checkpoint;
             }
             "node_count" => {
-                // Keep one source and use an otherwise allowed node count.
-                for _ in 0..2 {
+                // Four nodes pass the outer count check. The extra filters
+                // consume the aggregate without changing its inputs.
+                for input in [1, 2] {
                     view.plan.nodes.push(PlanNode::new(
                         Filter {
                             predicate: Arc::new(Predicate::TRUE),
                         },
-                        vec![0],
+                        vec![input],
                     ));
                 }
             }
@@ -738,25 +736,125 @@ mod evolution_tests {
             "group_by" => aggregate(&mut view.plan.nodes[1])
                 .group_by
                 .push(ColumnName::new(["version"])),
-            "count_path" => {
-                aggregate(&mut view.plan.nodes[1]).aggs[6] =
-                    Agg::Count(ColumnName::new(["metaData", "schemaString"]));
-            }
-            "min_sentinel" | "min_key" => {
-                let Agg::MinNonNullBy(operands) = &mut aggregate(&mut view.plan.nodes[1]).aggs[4]
-                else {
-                    panic!("expected base metadata aggregate");
-                };
-                if mutation == "min_sentinel" {
-                    operands.null_sentinel = ColumnName::new(["protocol"]);
-                } else {
-                    operands.key = ColumnName::new(["protocol", "minReaderVersion"]);
-                }
-            }
             _ => unreachable!(),
         }
+        assert_refused_before_lowering(&view);
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum OrderedCheck {
+        Value,
+        Sentinel,
+        Key,
+        Variant,
+    }
+
+    #[rstest]
+    #[case::max_protocol(0, &["metaData"], "metaData")]
+    #[case::max_metadata(1, &["protocol"], "protocol")]
+    #[case::max_protocol_version(2, &["metaData", "createdTime"], "metaData")]
+    #[case::max_metadata_version(3, &["metaData", "createdTime"], "protocol")]
+    #[case::min_metadata(4, &["protocol"], "protocol")]
+    #[case::min_metadata_version(5, &["metaData", "createdTime"], "protocol")]
+    fn closed_evolution_refuses_each_ordered_aggregate_near_miss(
+        #[case] index: usize,
+        #[case] other_value: &[&str],
+        #[case] other_sentinel: &str,
+        #[values(
+            OrderedCheck::Value,
+            OrderedCheck::Sentinel,
+            OrderedCheck::Key,
+            OrderedCheck::Variant
+        )]
+        check: OrderedCheck,
+    ) {
+        let admitted = snapshot_plan("00000000000000000000.json");
+        let Operator::Aggregate(original) = &admitted.plan().nodes[1].op else {
+            panic!("expected P&M aggregate");
+        };
+        let (was_min, before) = ordered_parts(&original.aggs[index]);
+        let mut operands = before.clone();
+        match check {
+            OrderedCheck::Value => operands.value = ColumnName::new(other_value.iter().copied()),
+            OrderedCheck::Sentinel => operands.null_sentinel = ColumnName::new([other_sentinel]),
+            OrderedCheck::Key => operands.key = ColumnName::new(["metaData", "createdTime"]),
+            OrderedCheck::Variant => {}
+        }
+        let swap = check == OrderedCheck::Variant;
+        let replacement = if was_min ^ swap {
+            Agg::MinNonNullBy(operands)
+        } else {
+            Agg::MaxNonNullBy(operands)
+        };
+        let (is_min, after) = ordered_parts(&replacement);
+        assert_eq!(is_min != was_min, swap);
+        assert_eq!(after.value != before.value, check == OrderedCheck::Value);
+        assert_eq!(
+            after.null_sentinel != before.null_sentinel,
+            check == OrderedCheck::Sentinel
+        );
+        assert_eq!(after.key != before.key, check == OrderedCheck::Key);
+        assert_aggregate_refused(&admitted, index, replacement, check != OrderedCheck::Value);
+    }
+
+    #[rstest]
+    #[case::count_path(true)]
+    #[case::count_star(false)]
+    fn closed_evolution_refuses_count_near_misses(#[case] change_path: bool) {
+        let admitted = snapshot_plan("00000000000000000000.json");
+        let Operator::Aggregate(original) = &admitted.plan().nodes[1].op else {
+            panic!("expected P&M aggregate");
+        };
+        let Agg::Count(path) = &original.aggs[6] else {
+            panic!("expected metadata count");
+        };
+        let replacement = if change_path {
+            let other = ColumnName::new(["metaData", "schemaString"]);
+            assert_ne!(*path, other);
+            Agg::Count(other)
+        } else {
+            Agg::CountStar
+        };
+        assert_aggregate_refused(&admitted, 6, replacement, true);
+    }
+
+    fn ordered_parts(agg: &Agg) -> (bool, &NonNullByOperands) {
+        match agg {
+            Agg::MinNonNullBy(operands) => (true, operands),
+            Agg::MaxNonNullBy(operands) => (false, operands),
+            _ => panic!("expected an ordered P&M aggregate"),
+        }
+    }
+
+    fn assert_aggregate_refused(
+        admitted: &AdmittedPlan,
+        index: usize,
+        replacement: Agg,
+        preserves_output: bool,
+    ) {
+        let mut view = NearMiss {
+            plan: admitted.plan().clone(),
+            source: admitted,
+        };
+        let Operator::ScanJson(scan) = &admitted.plan().nodes[0].op else {
+            panic!("expected P&M JSON source");
+        };
+        let aggregate = aggregate(&mut view.plan.nodes[1]);
+        let original_field = aggregate.schema.field_at_index(index).unwrap();
+        let rebuilt = Aggregate::ungrouped(scan.schema.clone())
+            .aggregate_as(replacement.clone(), original_field.name().as_str())
+            .build()
+            .expect("replacement must resolve against the real scan schema");
+        if preserves_output {
+            assert_eq!(rebuilt.schema.field_at_index(0).unwrap(), original_field);
+        }
+        aggregate.aggs[index] = replacement;
+        assert_refused_before_lowering(&view);
+    }
+
+    fn assert_refused_before_lowering(view: &NearMiss<'_>) {
         let (facts, allocations) =
-            observe_allocations(|| ClosedPlanFacts::inspect(&view, TaskLimits::qualification()));
+            observe_allocations(|| ClosedPlanFacts::inspect(view, TaskLimits::qualification()));
         assert_eq!(allocations, 0);
         assert_eq!(facts.unwrap_err().kind(), FailureKind::MalformedResponse);
     }
