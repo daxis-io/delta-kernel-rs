@@ -564,12 +564,25 @@ fn format_options_work(winner: Option<&MapItem<'_>>, base: Option<&MapItem<'_>>)
                 .max(value.map_or(0, |value| value.len()));
         }
     }
-    let entries = base_count + winner_count;
+    format_options_cost(base_count, winner_count, longest)
+}
+
+/// Exact cost bound for [`format_options_work`] from the counts and the longest key or value.
+/// Every step is checked: any overflow saturates to `usize::MAX`, which a WorkUnits charge always
+/// refuses, so no intermediate value wraps.
+#[cfg(feature = "operation-tasks")]
+fn format_options_cost(base_count: usize, winner_count: usize, longest: usize) -> usize {
+    let Some(entries) = base_count.checked_add(winner_count) else {
+        return usize::MAX;
+    };
+    let Some(per_visit) = longest.checked_add(1).and_then(|n| n.checked_mul(2)) else {
+        return usize::MAX;
+    };
     base_count
         .checked_mul(entries)
         .and_then(|pairs| pairs.checked_mul(2))
         .and_then(|visits| visits.checked_add(entries))
-        .and_then(|visits| visits.checked_mul(2 * (longest + 1)))
+        .and_then(|visits| visits.checked_mul(per_visit))
         .unwrap_or(usize::MAX)
 }
 
@@ -869,8 +882,8 @@ mod task_evolution_tests {
     use serde_json::json;
 
     use super::{
-        task_format_options_work_from_plan_output, task_metadata_evolution_from_plan_output,
-        task_pm_from_plan_output,
+        format_options_cost, task_format_options_work_from_plan_output,
+        task_metadata_evolution_from_plan_output, task_pm_from_plan_output,
     };
     use crate::engine::sync::SyncEngine;
     use crate::plans::Operation;
@@ -1104,6 +1117,33 @@ mod task_evolution_tests {
             crate::tasks::TaskAccounting::new(crate::tasks::TaskLimits::qualification());
         assert!(accounting
             .charge(crate::tasks::Resource::WorkUnits, work)
+            .is_err());
+    }
+
+    #[test]
+    fn format_option_cost_is_exact_and_saturates_on_every_overflow() {
+        // 1 base and 1 winner entry: 2 entries, 4 pair visits plus 2 scans, 2 comparisons each.
+        assert_eq!(format_options_cost(1, 1, 0), 12);
+        // 64 and 64 entries of 100 bytes: 2*64*128 + 128 visits, each 2*(100+1) units.
+        assert_eq!(format_options_cost(64, 64, 100), 3_335_424);
+        assert_eq!(format_options_cost(0, 0, 100), 0);
+        // Each overflow point saturates, and no wrapped value is returned.
+        assert_eq!(format_options_cost(1, 1, usize::MAX), usize::MAX);
+        assert_eq!(format_options_cost(1, 1, usize::MAX / 2), usize::MAX);
+        assert_eq!(format_options_cost(usize::MAX, 1, 0), usize::MAX);
+        assert_eq!(format_options_cost(usize::MAX / 2, 1, 0), usize::MAX);
+        assert_eq!(
+            format_options_cost(usize::MAX / 2, usize::MAX / 2, 0),
+            usize::MAX
+        );
+        // A saturated cost is refused by every WorkUnits charge.
+        let accounting =
+            crate::tasks::TaskAccounting::new(crate::tasks::TaskLimits::qualification());
+        assert!(accounting
+            .charge(
+                crate::tasks::Resource::WorkUnits,
+                format_options_cost(usize::MAX, 1, 0)
+            )
             .is_err());
     }
 
