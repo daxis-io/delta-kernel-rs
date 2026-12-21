@@ -10,7 +10,11 @@ use super::json_materialization::{
 use super::log_manifest::{checkpoint_version, commit_version};
 use super::plan_admission::JsonPlanBudget;
 use super::*;
-use crate::log_segment::protocol_metadata_replay::{task_pm_from_plan_output, PmCandidate};
+use crate::actions::Metadata;
+use crate::log_segment::protocol_metadata_replay::{
+    task_metadata_evolution_from_plan_output, task_pm_from_plan_output, MetadataEvolution,
+    PmCandidate,
+};
 use crate::log_segment::LogSegment;
 use crate::snapshot::{Snapshot, SnapshotRef};
 use crate::table_configuration::TableConfiguration;
@@ -98,6 +102,7 @@ impl SnapshotLoadTask {
             page: None,
             page_index: 0,
             candidate: None,
+            evolution: None,
             materialized_bytes: 0,
             host_retained_bytes: 0,
             evaluation_done: false,
@@ -173,6 +178,7 @@ struct SnapshotState {
     page: Option<EvaluationPage>,
     page_index: usize,
     candidate: Option<PmCandidate>,
+    evolution: Option<MetadataEvolution>,
     materialized_bytes: usize,
     host_retained_bytes: usize,
     evaluation_done: bool,
@@ -253,6 +259,67 @@ impl SnapshotState {
         Ok(())
     }
 
+    /// Admits a JSON-only Metadata that replaces the version-0 schema when the bounded history
+    /// proves the change is additive: exactly one base and one winning Metadata action, with the
+    /// same partitioning, format and configuration, and every base field kept unchanged.
+    fn admit_json_metadata_evolution(
+        &self,
+        accounting: &TaskAccounting,
+        evidence: Option<MetadataEvolution>,
+        winner: &Metadata,
+        winner_shape: &super::json_schema_shape::PrimitiveSchemaShape,
+    ) -> Result<(), OperationFailure> {
+        let outside = || {
+            engine(crate::Error::unsupported(
+                "metadata evolution is outside JSON operation tasks",
+            ))
+        };
+        let evidence = evidence.ok_or_else(OperationFailure::malformed_response)?;
+        // Discovery lists the JSON history from version 0, so two Metadata actions leave no
+        // unseen intermediate state. Any other count is refused.
+        if evidence.metadata_count != 2 || evidence.base_version != Some(0) {
+            return Err(outside());
+        }
+        let base = evidence
+            .base
+            .ok_or_else(OperationFailure::malformed_response)?;
+        if base.partition_columns() != winner.partition_columns()
+            || base.format_provider() != winner.format_provider()
+            || base.configuration() != winner.configuration()
+        {
+            return Err(outside());
+        }
+        let base_shape = super::json_schema_shape::PrimitiveSchemaShape::inspect(
+            base.schema_string(),
+            &self.limits,
+            |scratch| self.admit_extra(accounting, scratch),
+        )?;
+        let exhausted_metadata = || exhausted(Resource::MetadataAllocatedBytes, &self.limits);
+        let materialized = base_shape
+            .materialization_bytes(base.schema_string().len())
+            .and_then(|base_bytes| {
+                winner_shape
+                    .materialization_bytes(winner.schema_string().len())?
+                    .checked_add(base_bytes)
+            })
+            .ok_or_else(exhausted_metadata)?;
+        check(Resource::MetadataAllocatedBytes, materialized, &self.limits)?;
+        self.admit_extra(accounting, materialized)?;
+        let work = base_shape
+            .fields
+            .checked_mul(3)
+            .ok_or_else(|| exhausted(Resource::WorkUnits, &self.limits))?;
+        accounting.charge(Resource::WorkUnits, work)?;
+        let base_schema = base.parse_schema_for_task().map_err(engine)?;
+        let winner_schema = winner.parse_schema_for_task().map_err(engine)?;
+        for field in base_schema.fields() {
+            if winner_schema.field(field.name()) != Some(field) {
+                return Err(outside());
+            }
+        }
+        Ok(())
+    }
+
     fn finish_snapshot(
         &mut self,
         accounting: &TaskAccounting,
@@ -261,6 +328,7 @@ impl SnapshotState {
             .candidate
             .take()
             .ok_or_else(|| engine(crate::Error::MissingMetadataAndProtocol))?;
+        let evolution = self.evolution.take();
         let (metadata_version, metadata) = candidate
             .metadata
             .ok_or_else(|| engine(crate::Error::MissingMetadata))?;
@@ -277,11 +345,6 @@ impl SnapshotState {
             .is_some_and(|segment| segment.checkpoint_version.is_some());
         if metadata_version < 0 || metadata_version as u64 > manifest.version() {
             return Err(OperationFailure::malformed_response());
-        }
-        if !has_checkpoint && metadata_version != 0 {
-            return Err(engine(crate::Error::unsupported(
-                "metadata evolution is outside JSON operation tasks",
-            )));
         }
         if protocol_version < 0 || protocol_version as u64 > manifest.version() {
             return Err(OperationFailure::malformed_response());
@@ -334,6 +397,9 @@ impl SnapshotState {
             &self.limits,
             |scratch| self.admit_extra(accounting, scratch),
         )?;
+        if !has_checkpoint && metadata_version != 0 {
+            self.admit_json_metadata_evolution(accounting, evolution, &metadata, &shape)?;
+        }
         if !metadata.partition_columns().is_empty() {
             let initial = shape
                 .fields
@@ -600,6 +666,9 @@ impl TaskState for SnapshotState {
                     accounting.charge(Resource::WorkUnits, batch.accounted_bytes()?)?;
                     self.candidate =
                         Some(task_pm_from_plan_output(batch.as_ref()).map_err(engine)?);
+                    self.evolution = Some(
+                        task_metadata_evolution_from_plan_output(batch.as_ref()).map_err(engine)?,
+                    );
                     self.materialized_bytes = charge;
                 }
                 self.page_index += 1;
@@ -1131,6 +1200,7 @@ pub(super) mod tests {
             page: None,
             page_index: 0,
             candidate: None,
+            evolution: None,
             materialized_bytes: 0,
             host_retained_bytes: 0,
             evaluation_done: false,
@@ -1577,7 +1647,7 @@ pub(super) mod tests {
                 state.limits = TaskLimits::qualification().with_limit(resource, limit);
                 let accounting = TaskAccounting::new(state.limits);
                 let visits = Arc::new(AtomicUsize::new(0));
-                // Even an empty batch runs both selected column-map/getter
+                // Even an empty batch runs the protocol, winning-metadata and base-metadata
                 // visitors. No dynamic action strings need materialization.
                 let batch = EmptyPage {
                     visits: visits.clone(),
@@ -1591,12 +1661,176 @@ pub(super) mod tests {
                     assert_eq!(visits.load(Ordering::SeqCst), 0);
                 }
                 if expected {
-                    assert_eq!(visits.load(Ordering::SeqCst), 2);
+                    assert_eq!(visits.load(Ordering::SeqCst), 3);
                 }
                 drop(batch);
             }
         }
     }
+    const EVOLUTION_REFUSAL: &str = "metadata evolution is outside JSON operation tasks";
+    const MALFORMED_RESPONSE: &str = "Generic error: malformed task response";
+
+    fn typed_schema(fields: &[(&str, &str)]) -> String {
+        let fields: Vec<_> = fields
+            .iter()
+            .map(|(name, kind)| {
+                serde_json::json!({"name": name, "type": kind, "nullable": true, "metadata": {}})
+            })
+            .collect();
+        serde_json::json!({"type": "struct", "fields": fields}).to_string()
+    }
+
+    fn commit_file(version: u64) -> FileDescriptor {
+        FileDescriptor {
+            path: format!("memory:///table/_delta_log/{version:020}.json"),
+            size: 1,
+            modification_time: 0,
+            identity: ObjectIdentity::new([version as u8 + 1; 32]),
+        }
+    }
+
+    fn metadata_with(
+        schema: &str,
+        partitions: &[&str],
+        configuration: &[(&str, &str)],
+    ) -> Metadata {
+        Metadata::new_unchecked(
+            "table-id",
+            None,
+            None,
+            crate::actions::Format {
+                provider: "parquet".to_string(),
+                options: Default::default(),
+            },
+            schema,
+            partitions.iter().map(|name| name.to_string()).collect(),
+            None,
+            configuration
+                .iter()
+                .map(|(key, value)| (key.to_string(), value.to_string()))
+                .collect(),
+        )
+    }
+
+    /// Runs the finish gate on a JSON-only history listed through `listed_through` with the
+    /// winning Metadata at `winner_version`. Returns the refusal, or the post-gate sentinel.
+    fn evolution_outcome(
+        listed_through: u64,
+        winner_version: i64,
+        winner: Metadata,
+        evidence: Option<MetadataEvolution>,
+    ) -> Option<String> {
+        let limits = TaskLimits::qualification();
+        let accounting = TaskAccounting::new(limits);
+        let files: Vec<_> = (0..=listed_through).map(commit_file).collect();
+        let manifest = crate::tasks::log_manifest::LogIdentityManifest::try_new(
+            "memory:///table/_delta_log/".to_string(),
+            files,
+            &limits,
+        )
+        .unwrap();
+        let protocol = crate::actions::Protocol::new_unchecked(1, 2, None, None);
+        let mut snapshot_state = state(limits, EvaluationKey::allocate(1).unwrap());
+        snapshot_state.manifest = Some(Arc::new(manifest));
+        snapshot_state.evolution = evidence;
+        snapshot_state.candidate = Some(PmCandidate {
+            protocol: Some((0, protocol)),
+            metadata: Some((winner_version, winner)),
+        });
+        snapshot_state
+            .finish_snapshot(&accounting)
+            .err()
+            .map(|failure| failure.into_error().to_string())
+    }
+
+    #[rstest]
+    #[case::exact_version_zero_metadata(
+        0, 0, typed_schema(&[("id", "long")]),
+        1, Some(0), typed_schema(&[("id", "long")]), None
+    )]
+    #[case::additive_winner_admitted(
+        1, 1, typed_schema(&[("id", "long"), ("added", "long")]),
+        2, Some(0), typed_schema(&[("id", "long")]), None
+    )]
+    #[case::non_additive_dropped_field_refused(
+        1, 1, typed_schema(&[("added", "long")]),
+        2, Some(0), typed_schema(&[("id", "long"), ("value", "long")]), Some(EVOLUTION_REFUSAL)
+    )]
+    #[case::retyped_base_field_refused(
+        1, 1, typed_schema(&[("id", "string")]),
+        2, Some(0), typed_schema(&[("id", "long")]), Some(EVOLUTION_REFUSAL)
+    )]
+    #[case::intermediate_metadata_refused(
+        2, 2, typed_schema(&[("id", "long"), ("a", "long"), ("b", "long")]),
+        3, Some(0), typed_schema(&[("id", "long")]), Some(EVOLUTION_REFUSAL)
+    )]
+    #[case::base_not_at_version_zero_refused(
+        1, 1, typed_schema(&[("id", "long"), ("added", "long")]),
+        2, Some(1), typed_schema(&[("id", "long")]), Some(EVOLUTION_REFUSAL)
+    )]
+    fn json_metadata_evolution_admits_only_provable_additive_history(
+        #[case] listed_through: u64,
+        #[case] winner_version: i64,
+        #[case] winner_schema: String,
+        #[case] metadata_count: i64,
+        #[case] base_version: Option<i64>,
+        #[case] base_schema: String,
+        #[case] refusal: Option<&'static str>,
+    ) {
+        let evidence = MetadataEvolution {
+            base_version,
+            base: Some(metadata_with(&base_schema, &[], &[])),
+            metadata_count,
+        };
+        let winner = metadata_with(&winner_schema, &[], &[]);
+        let outcome = evolution_outcome(listed_through, winner_version, winner, Some(evidence));
+        match refusal {
+            Some(refusal) => assert!(
+                outcome
+                    .as_deref()
+                    .is_some_and(|message| message.contains(refusal)),
+                "{outcome:?}"
+            ),
+            None => assert_eq!(outcome.as_deref(), Some(PAST_ADMISSION_GATES)),
+        }
+    }
+
+    #[test]
+    fn json_metadata_evolution_refuses_partition_or_configuration_change() {
+        let base = typed_schema(&[("id", "long")]);
+        let winner_schema = typed_schema(&[("id", "long"), ("added", "long")]);
+        let base_evidence = || MetadataEvolution {
+            base_version: Some(0),
+            base: Some(metadata_with(&base, &[], &[])),
+            metadata_count: 2,
+        };
+        let partitioned = metadata_with(&winner_schema, &["id"], &[]);
+        assert!(evolution_outcome(1, 1, partitioned, Some(base_evidence()))
+            .is_some_and(|message| message.contains(EVOLUTION_REFUSAL)));
+        let configured = metadata_with(&winner_schema, &[], &[("delta.appendOnly", "true")]);
+        assert!(evolution_outcome(1, 1, configured, Some(base_evidence()))
+            .is_some_and(|message| message.contains(EVOLUTION_REFUSAL)));
+    }
+
+    #[test]
+    fn json_metadata_evolution_without_evidence_is_malformed() {
+        let winner = metadata_with(&typed_schema(&[("id", "long")]), &[], &[]);
+        let outcome = evolution_outcome(1, 1, winner, None);
+        assert_eq!(outcome.as_deref(), Some(MALFORMED_RESPONSE));
+    }
+
+    #[test]
+    fn json_metadata_winner_beyond_listed_history_is_malformed() {
+        let winner = metadata_with(&typed_schema(&[("id", "long")]), &[], &[]);
+        let evidence = MetadataEvolution {
+            base_version: Some(0),
+            base: Some(metadata_with(&typed_schema(&[("id", "long")]), &[], &[])),
+            metadata_count: 2,
+        };
+        let outcome = evolution_outcome(1, 2, winner, Some(evidence));
+        assert_eq!(outcome.as_deref(), Some(MALFORMED_RESPONSE));
+    }
+
     fn rejected_page(limits: TaskLimits, schema: &str, bytes: usize, resource: Option<Resource>) {
         let id = TaskId::allocate().unwrap();
         let evaluation = EvaluationKey::allocate(id.get()).unwrap();

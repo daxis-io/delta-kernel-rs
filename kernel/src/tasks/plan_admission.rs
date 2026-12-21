@@ -857,7 +857,7 @@ impl AdmittedPlan {
     ) -> Result<Self, PlanAdmissionError> {
         let budget = JsonPlanBudget::preflight(&manifest, limits)?;
         let plan = segment
-            .protocol_metadata_plan()
+            .task_protocol_metadata_plan()
             .map_err(|_| PlanAdmissionError::InvalidShape)?;
         Self::finish_json_producer(plan, manifest, budget, limits)
     }

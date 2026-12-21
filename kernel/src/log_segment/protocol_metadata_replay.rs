@@ -9,6 +9,12 @@ use tracing::{info, instrument};
 use url::Url;
 
 use super::LogSegment;
+#[cfg(feature = "operation-tasks")]
+use crate::actions::visitors::visit_metadata_at;
+#[cfg(feature = "declarative-plans")]
+use crate::actions::visitors::{
+    BASE_METADATA_NAME, BASE_METADATA_VERSION_NAME, METADATA_COUNT_NAME,
+};
 #[cfg(all(feature = "adaptive-metadata-in-dev", feature = "declarative-plans"))]
 use crate::actions::CHECKPOINT_ACTION_NAME;
 #[cfg(feature = "adaptive-metadata-in-dev")]
@@ -29,6 +35,8 @@ use crate::plans::ir::nodes::FileType;
 use crate::plans::ir::plan::Plan;
 #[cfg(feature = "declarative-plans")]
 use crate::plans::{Operation, PlanBuilder, PlanExecutor};
+#[cfg(feature = "operation-tasks")]
+use crate::schema::ToSchema;
 use crate::schema::{
     column_name, schema_ref, ColumnName, ColumnNamesAndTypes, DataType, MetadataColumnSpec,
     StructField, StructType,
@@ -180,6 +188,18 @@ impl LogSegment {
     /// must admit all input and plan allocations before calling this helper.
     #[cfg(feature = "declarative-plans")]
     pub(crate) fn protocol_metadata_plan(&self) -> DeltaResult<Plan> {
+        self.pm_plan(false)
+    }
+
+    /// The JSON operation-task plan: the shared replay plan plus the base-metadata evidence read
+    /// by [`task_metadata_evolution_from_plan_output`].
+    #[cfg(feature = "operation-tasks")]
+    pub(crate) fn task_protocol_metadata_plan(&self) -> DeltaResult<Plan> {
+        self.pm_plan(true)
+    }
+
+    #[cfg(feature = "declarative-plans")]
+    fn pm_plan(&self, evolution: bool) -> DeltaResult<Plan> {
         #[cfg(feature = "adaptive-metadata-in-dev")]
         let versioned_schema = schema_ref! {
             (&PROTOCOL_FIELD),
@@ -232,6 +252,24 @@ impl LogSegment {
                     column_name!(CHECKPOINT_ACTION_NAME),
                     version(),
                 );
+                // Oldest Metadata, its version, and the Metadata action count bound the
+                // JSON-only evolution check; the winner alone cannot prove intermediate history.
+                let a = if evolution {
+                    a.aggregate_as(
+                        Agg::min_non_null_by(metadata(), metadata(), version()),
+                        BASE_METADATA_NAME,
+                    )
+                    .aggregate_as(
+                        Agg::min_non_null_by(version(), metadata(), version()),
+                        BASE_METADATA_VERSION_NAME,
+                    )
+                    .aggregate_as(
+                        Agg::count(metadata().join(&column_name!("id"))),
+                        METADATA_COUNT_NAME,
+                    )
+                } else {
+                    a
+                };
                 a
             })?
             .build()
@@ -431,6 +469,64 @@ pub(crate) fn task_pm_from_plan_output(actions: &dyn EngineData) -> DeltaResult<
     pm_from_data(actions, protocol_version, metadata_version)
 }
 
+/// Base-metadata evidence for JSON-only evolution: the oldest Metadata action in the bounded
+/// cover, its version, and the number of Metadata actions the cover carries.
+#[cfg(feature = "operation-tasks")]
+#[derive(Debug, Default)]
+pub(crate) struct MetadataEvolution {
+    pub(crate) base_version: Option<i64>,
+    pub(crate) base: Option<Metadata>,
+    pub(crate) metadata_count: i64,
+}
+
+/// Reads [`MetadataEvolution`] from a task plan output row. Plans built without the evolution
+/// aggregates fail here rather than reporting an empty history.
+#[cfg(feature = "operation-tasks")]
+pub(crate) fn task_metadata_evolution_from_plan_output(
+    actions: &dyn EngineData,
+) -> DeltaResult<MetadataEvolution> {
+    #[derive(Default)]
+    struct EvolutionVisitor {
+        evidence: MetadataEvolution,
+    }
+    impl RowVisitor for EvolutionVisitor {
+        fn selected_column_names_and_types(&self) -> (&'static [ColumnName], &'static [DataType]) {
+            static NAMES_AND_TYPES: LazyLock<ColumnNamesAndTypes> = LazyLock::new(|| {
+                StructType::new_unchecked([
+                    StructField::nullable(BASE_METADATA_NAME, Metadata::to_schema()),
+                    StructField::nullable(BASE_METADATA_VERSION_NAME, DataType::LONG),
+                    StructField::not_null(METADATA_COUNT_NAME, DataType::LONG),
+                ])
+                .leaves(None)
+            });
+            NAMES_AND_TYPES.as_ref()
+        }
+        fn visit<'a>(
+            &mut self,
+            row_count: usize,
+            getters: &[&'a dyn GetData<'a>],
+        ) -> DeltaResult<()> {
+            // Nine Metadata leaves, then the base version and the count.
+            if getters.len() != 11 {
+                return Err(Error::internal_error(format!(
+                    "Wrong number of metadata evolution getters: {}",
+                    getters.len()
+                )));
+            }
+            if row_count > 0 {
+                self.evidence.base = visit_metadata_at(0, &getters[..9])?;
+                self.evidence.base_version = getters[9].get_opt(0, BASE_METADATA_VERSION_NAME)?;
+                self.evidence.metadata_count =
+                    getters[10].get_opt(0, METADATA_COUNT_NAME)?.unwrap_or(0);
+            }
+            Ok(())
+        }
+    }
+    let mut visitor = EvolutionVisitor::default();
+    visitor.visit_rows_of(actions)?;
+    Ok(visitor.evidence)
+}
+
 /// The Protocol and Metadata nested in `batch`'s `checkpoint` action, at the action's own
 /// `checkpointMetadata.version`.
 fn checkpoint_pm(batch: &ActionsBatch) -> DeltaResult<Option<(i64, Protocol, Metadata)>> {
@@ -623,5 +719,142 @@ mod tests {
             result.is_err(),
             "plan failure must surface, not fall back to legacy replay"
         );
+    }
+}
+
+#[cfg(all(test, feature = "operation-tasks"))]
+mod task_evolution_tests {
+    use itertools::Itertools;
+    use serde_json::json;
+
+    use super::{task_metadata_evolution_from_plan_output, task_pm_from_plan_output};
+    use crate::engine::sync::SyncEngine;
+    use crate::plans::Operation;
+    use crate::{Engine, EngineData, Snapshot};
+
+    const PROTOCOL_LINE: &str = r#"{"protocol":{"minReaderVersion":1,"minWriterVersion":2}}"#;
+
+    fn schema(fields: &[&str]) -> String {
+        json!({
+            "type": "struct",
+            "fields": fields
+                .iter()
+                .map(|name| json!({"name": name, "type": "long", "nullable": true, "metadata": {}}))
+                .collect::<Vec<_>>(),
+        })
+        .to_string()
+    }
+
+    /// A commit's Metadata line whose schema has one long field per name in `fields`.
+    fn metadata_line(fields: &[&str]) -> String {
+        json!({"metaData": {
+            "id": "table-id",
+            "format": {"provider": "parquet", "options": {}},
+            "schemaString": schema(fields),
+            "partitionColumns": [],
+            "configuration": {},
+            "createdTime": 0,
+        }})
+        .to_string()
+    }
+
+    /// Writes one JSON commit per entry, versions counted from zero.
+    fn write_log(root: &std::path::Path, commits: &[String]) {
+        let log = root.join("_delta_log");
+        std::fs::create_dir_all(&log).unwrap();
+        for (version, body) in commits.iter().enumerate() {
+            std::fs::write(log.join(format!("{version:020}.json")), body).unwrap();
+        }
+    }
+
+    /// Runs the task P&M plan through the sync executor and reads both outputs from its row.
+    fn run_task_plan(
+        root: &std::path::Path,
+        version: Option<u64>,
+    ) -> (super::MetadataEvolution, super::PmCandidate) {
+        let engine = SyncEngine::new();
+        let url = url::Url::from_directory_path(root).unwrap();
+        let mut builder = Snapshot::builder_for(url.as_str());
+        if let Some(version) = version {
+            builder = builder.at_version(version);
+        }
+        let snapshot = builder.build(&engine).unwrap();
+        let plan = snapshot
+            .log_segment()
+            .task_protocol_metadata_plan()
+            .unwrap();
+        let executor = engine.plan_executor().unwrap();
+        let batches: Vec<Box<dyn EngineData>> = executor
+            .execute_op(Operation::QueryPlan(plan))
+            .unwrap()
+            .into_data()
+            .unwrap()
+            .try_collect()
+            .unwrap();
+        let row = batches.iter().find(|batch| !batch.is_empty()).unwrap();
+        (
+            task_metadata_evolution_from_plan_output(row.as_ref()).unwrap(),
+            task_pm_from_plan_output(row.as_ref()).unwrap(),
+        )
+    }
+
+    #[test]
+    fn task_plan_reports_one_base_and_one_winner_for_additive_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = metadata_line(&["id"]);
+        write_log(
+            dir.path(),
+            &[
+                format!("{PROTOCOL_LINE}\n{base}"),
+                metadata_line(&["id", "added_at"]),
+            ],
+        );
+
+        let (evidence, candidate) = run_task_plan(dir.path(), None);
+
+        assert_eq!(evidence.metadata_count, 2);
+        assert_eq!(evidence.base_version, Some(0));
+        let base = evidence.base.expect("version-0 metadata is the base");
+        assert_eq!(base.schema_string(), &schema(&["id"]));
+        let (winner_version, winner) = candidate.metadata.expect("winning metadata");
+        assert_eq!(winner_version, 1);
+        assert_eq!(winner.schema_string(), &schema(&["id", "added_at"]));
+    }
+
+    #[test]
+    fn task_plan_counts_every_intermediate_metadata_action() {
+        let dir = tempfile::tempdir().unwrap();
+        write_log(
+            dir.path(),
+            &[
+                format!("{PROTOCOL_LINE}\n{}", metadata_line(&["id"])),
+                metadata_line(&["id", "a"]),
+                metadata_line(&["id", "a", "b"]),
+            ],
+        );
+
+        let (evidence, candidate) = run_task_plan(dir.path(), None);
+
+        assert_eq!(evidence.metadata_count, 3);
+        assert_eq!(evidence.base_version, Some(0));
+        assert_eq!(candidate.metadata.map(|(version, _)| version), Some(2));
+    }
+
+    #[test]
+    fn task_plan_bounds_metadata_evidence_at_requested_version() {
+        let dir = tempfile::tempdir().unwrap();
+        write_log(
+            dir.path(),
+            &[
+                format!("{PROTOCOL_LINE}\n{}", metadata_line(&["id"])),
+                metadata_line(&["id", "added_at"]),
+            ],
+        );
+
+        let (evidence, candidate) = run_task_plan(dir.path(), Some(0));
+
+        assert_eq!(evidence.metadata_count, 1);
+        assert_eq!(evidence.base_version, Some(0));
+        assert_eq!(candidate.metadata.map(|(version, _)| version), Some(0));
     }
 }
