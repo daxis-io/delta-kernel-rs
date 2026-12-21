@@ -205,6 +205,78 @@ async fn concrete_host_dropped_listing_future_cancels_without_producer_allocatio
 }
 
 #[tokio::test]
+async fn concrete_host_prepays_full_cover_and_cancels_during_projected_replay() {
+    let store = Arc::new(FixtureStore::new(LogVariant::Valid));
+    let (session, pool) = caller(store.clone());
+    let origin = ObjectStoreUrl::parse("memory:///").unwrap();
+    let root = url::Url::parse("memory:///table/").unwrap();
+    let limits = TaskLimits::qualification().with_limit(Resource::ListingEntries, 1);
+    let host = JsonTaskHost::new(&session, &origin, limits).unwrap();
+    let (id, mut driver) = AsyncOperationDriver::allocate(host, limits).unwrap();
+    let mut load = SnapshotLoadTask::try_new(
+        id,
+        driver.allocate_evaluation().unwrap(),
+        &root,
+        None,
+        limits,
+    )
+    .unwrap();
+    let cpu = CpuSlice::new(1024, 1 << 20, 256).unwrap();
+    let mut step = load.start(cpu).unwrap();
+    let request = loop {
+        step = match step {
+            TaskStep::Yield => load.progress(cpu).unwrap(),
+            TaskStep::Execute(request) => {
+                if matches!(request.operation, TaskRequestV1::EvaluationStart { .. }) {
+                    break request;
+                }
+                let key = driver.dispatch(request).unwrap();
+                driver
+                    .complete_effect(load.pending_work().unwrap())
+                    .await
+                    .unwrap();
+                load.resume(key, driver.take_response(key).unwrap(), cpu)
+                    .unwrap()
+            }
+            _ => panic!("evaluation request expected"),
+        };
+    };
+    let TaskRequestV1::EvaluationStart { plan, .. } = &request.operation else {
+        unreachable!()
+    };
+    let used = |load: &SnapshotLoadTask| load.accounting().usage(Resource::WorkUnits).consumed();
+    let facts = crate::closed_plan_facts::ClosedPlanFacts::inspect(plan, limits).unwrap();
+    let prepaid = used(&load)
+        + plan.json_host_inspection_work(&limits).unwrap()
+        + crate::evaluation_work::preparation(&facts, limits).unwrap()
+        + crate::qualification_fixture::V0.len().div_ceil(16)
+        + crate::qualification_fixture::V1.len().div_ceil(16);
+    let allocations = store.allocations.load(Ordering::SeqCst);
+    let key = driver.dispatch(request).unwrap();
+    {
+        let mut completion = Box::pin(driver.complete_effect(load.pending_work().unwrap()));
+        assert!(futures::poll!(completion.as_mut()).is_pending());
+        assert_eq!(used(&load), prepaid);
+        assert_eq!(store.reads[0].load(Ordering::SeqCst), 1);
+        assert_eq!(store.allocations.load(Ordering::SeqCst), allocations);
+        assert!(futures::poll!(completion.as_mut()).is_pending());
+        assert!(used(&load) > prepaid);
+        assert_eq!(store.reads[1].load(Ordering::SeqCst), 1);
+        assert_eq!(store.pending.load(Ordering::SeqCst), 1);
+    }
+    let charged = used(&load);
+    driver.cancel(Some(key)).unwrap();
+    load.cancel(CancelReason::Caller);
+    assert_eq!(used(&load), charged);
+    assert_eq!(store.pending.load(Ordering::SeqCst), 0);
+    assert_eq!(store.cancellations.load(Ordering::SeqCst), 1);
+    assert_eq!(store.allocations.load(Ordering::SeqCst), allocations + 1);
+    assert_eq!(store.ordinary_gets.load(Ordering::SeqCst), 0);
+    assert_eq!(driver.evaluation_usage().rows(), 0);
+    assert_eq!(pool.reserved(), 0);
+}
+
+#[tokio::test]
 async fn winning_v1_metadata_schema_change_is_unsupported_before_parquet_io() {
     // A minimal changed v1 schema reaches Kernel rejection within the unchanged
     // qualification work profile; the larger old fixture exhausted it first.

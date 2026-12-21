@@ -84,6 +84,7 @@ fn parse(
         parser.space()?;
         if matches!(keep, Keep::Object(..)) && parser.pos > end {
             // There is room for a separator without extending the source buffer.
+            (parser.charge)(1)?;
             parser.bytes[parser.written] = b'\n';
             parser.written += 1;
         }
@@ -220,8 +221,9 @@ impl Parser<'_> {
                         let field = if escaped {
                             let mut found = None;
                             for field in schema.fields() {
-                                // Each candidate can consume at most six encoded bytes per
-                                // decoded byte, plus one mismatching character.
+                                // Each matched character costs at most six encoded bytes per
+                                // UTF-8 byte. A mismatch can consume a 12-byte surrogate pair
+                                // in place of the candidate's next (at least one-byte) character.
                                 (self.charge)(1 + name.len().min((field.name().len() + 1) * 6))?;
                                 if escaped_key_eq(name, field.name())? {
                                     found = Some(field);
@@ -450,7 +452,8 @@ fn check(resource: Resource, observed: usize, limits: TaskLimits) -> Result<(), 
 
 #[cfg(test)]
 mod tests {
-    use delta_kernel::tasks::FailureKind;
+    use delta_kernel::schema::StructField;
+    use delta_kernel::tasks::{FailureKind, TaskAccounting};
 
     use super::*;
 
@@ -490,8 +493,6 @@ mod tests {
         }
     }
     fn projection_schema() -> StructType {
-        use delta_kernel::schema::StructField;
-
         let add = StructType::try_new([StructField::nullable("path", DataType::STRING)]).unwrap();
         StructType::try_new([StructField::nullable("add", add)]).unwrap()
     }
@@ -571,5 +572,82 @@ mod tests {
             assert!(matches!(error.kind(), FailureKind::ResourceExhausted(e) if
                 e.resource == resource && e.limit == cap - 1 && e.observed == cap));
         }
+    }
+    fn check_projection_work(
+        source: &[u8],
+        schema: &StructType,
+        output: &[u8],
+        tokens: usize,
+        scanner_work: usize,
+    ) {
+        let work = word_work(source.len()) + scanner_work;
+        for limit in [work - 1, work] {
+            let limits = TaskLimits::qualification().with_limit(Resource::WorkUnits, limit);
+            let accounting = TaskAccounting::new(limits);
+            let charge = |units| Ok(accounting.charge(Resource::WorkUnits, units)?);
+            charge(word_work(source.len())).unwrap();
+            let mut bytes = source.to_vec();
+            let result = project(&mut bytes, Some(schema), limits, &charge);
+            if limit == work {
+                assert_eq!(result.unwrap().tokens, tokens);
+                assert_eq!(bytes, output);
+                assert_eq!(accounting.usage(Resource::WorkUnits).consumed(), work);
+            } else {
+                assert!(
+                    matches!(result.unwrap_err().kind(), FailureKind::ResourceExhausted(e)
+                    if e.resource == Resource::WorkUnits && e.observed == work)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn projection_work_prepays_ascii_words_and_charges_the_normalized_separator() {
+        let source = format!("{{\"ignored\":\"{}\"}}\r\n{{}}", "x".repeat(4096));
+        // Four tokens in the first object and two in the second, nine scalar string
+        // steps, a 22-unit key lookup, three moved bytes, two whitespace reads, one write.
+        check_projection_work(
+            source.as_bytes(),
+            &projection_schema(),
+            b"{}\n{}",
+            6,
+            6 + 9 + 22 + 3 + 2 + 1,
+        );
+    }
+
+    #[test]
+    fn projection_work_prepays_escaped_key_hits_and_full_prefix_mismatches() {
+        let schema = StructType::try_new([
+            StructField::nullable("ada", DataType::STRING),
+            StructField::nullable("add", DataType::STRING),
+        ])
+        .unwrap();
+        let hit = br#"{"\u0061dd":null}"#;
+        // Four tokens, four scalar string steps, and two lookups of eight bytes plus dispatch.
+        check_projection_work(hit, &schema, hit, 4, 4 + 4 + 2 * 9);
+        let miss = br#"{"\u0061\u0064\uD834\uDD1E":null}"#;
+        // Both candidates compare a two-character prefix then decode the 12-byte mismatch.
+        check_projection_work(miss, &schema, b"{}", 4, 4 + 4 + 2 * 25 + 1);
+    }
+
+    #[test]
+    fn projection_work_counts_all_tokens_at_depth_even_when_nothing_is_selected() {
+        let depth = TaskLimits::qualification().limit(Resource::SchemaDepth) - 1;
+        let entries = 256;
+        let source = format!(
+            "{{\"ignored\":{}{}0{}}}",
+            "[".repeat(depth),
+            "0,".repeat(entries - 1),
+            "]".repeat(depth)
+        );
+        let tokens = 3 + 2 * depth + entries;
+        // Eight scalar key steps, a 22-unit lookup and one moved closing brace.
+        check_projection_work(
+            source.as_bytes(),
+            &projection_schema(),
+            b"{}",
+            tokens,
+            tokens + 8 + 22 + 1,
+        );
     }
 }

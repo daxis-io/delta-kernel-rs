@@ -48,7 +48,7 @@ impl AdmittedJsonLogStorage for ContentLogs {
                     .unwrap()
                     + 1
             });
-            let end = (start + entries.min(7)).min(self.files.len());
+            let end = (start + entries).min(self.files.len());
             let files = &self.files[start..end];
             assert!(
                 files
@@ -57,7 +57,7 @@ impl AdmittedJsonLogStorage for ContentLogs {
                     .sum::<usize>()
                     <= descriptor_bytes
             );
-            let last = (end < self.files.len()).then(|| files.last().unwrap().path.as_str());
+            let last = (files.len() == entries).then(|| files.last().unwrap().path.as_str());
             assert!(last.is_none_or(|path| 2 * path.len() <= continuation_bytes));
             Ok(AdmittedListingPage {
                 files: files
@@ -169,7 +169,9 @@ pub async fn assert_content_identified_projection_replay(digest: fn(&[u8]) -> [u
             .with_limit(Resource::TaskStateBytes, 96 << 20)
             .with_limit(Resource::MetadataAllocatedBytes, 96 << 20)
             .with_limit(Resource::WorkUnits, 4_000_000);
-        let pool = Arc::new(GreedyMemoryPool::new(96 << 20));
+        // The host leases the task ceiling. DataFusion's aggregate uses a separate reservation
+        // in the same caller pool.
+        let pool = Arc::new(GreedyMemoryPool::new(128 << 20));
         let runtime = RuntimeEnvBuilder::new()
             .with_memory_pool(pool.clone())
             .build_arc()
@@ -251,6 +253,10 @@ pub async fn assert_content_identified_projection_replay(digest: fn(&[u8]) -> [u
             .err()
             .expect("same-size replacement must fail");
         assert_eq!(error.kind(), FailureKind::MalformedResponse);
+        assert_eq!(logs.read_bytes.load(Ordering::Relaxed), 3 * total);
+        drop(error);
+        drop(driver);
+        assert_eq!(pool.reserved(), 0);
     }
 }
 
