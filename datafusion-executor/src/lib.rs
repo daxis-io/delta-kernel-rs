@@ -93,6 +93,9 @@ pub use json_host::{JsonHostAdmissionError, JsonTaskHost};
 #[cfg(any(test, feature = "qualification-fixture"))]
 pub mod qualification_fixture;
 
+#[cfg(any(test, feature = "qualification-fixture"))]
+mod projection_fixture;
+
 #[cfg(test)]
 mod json_host_tests;
 

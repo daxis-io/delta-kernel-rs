@@ -1,6 +1,6 @@
 //! End-to-end JSON operation-task runs through the real `AsyncOperationDriver`. The host lists a
 //! local `_delta_log` and executes admitted P&M plans with the sync plan executor, so the snapshot
-//! state machine runs to completion without a datafusion or parquet dependency.
+//! state machine runs to completion. The data read oracle uses the sync Parquet reader.
 
 use std::collections::VecDeque;
 use std::future::Future;
@@ -11,9 +11,12 @@ use serde_json::json;
 use url::Url;
 
 use super::*;
+use crate::arrow::array::{Array, ArrayRef, Int64Array, RecordBatch};
+use crate::engine::arrow_data::ArrowEngineData;
 use crate::engine::sync::SyncEngine;
 use crate::engine_data::RowVisitor;
 use crate::expressions::{ArrayData, ColumnName};
+use crate::parquet::arrow::ArrowWriter;
 use crate::plans::Operation;
 use crate::schema::SchemaRef;
 use crate::snapshot::{Snapshot, SnapshotRef};
@@ -395,11 +398,11 @@ async fn checkpoint_history_with_later_metadata_completes_through_original_plan(
     assert_eq!(requests, vec!["List", "EvaluationStart", "Evaluation"]);
 }
 
-fn add_line(path: &str) -> String {
+fn add_line(path: &str, size: u64) -> String {
     json!({"add": {
         "path": path,
         "partitionValues": {},
-        "size": 10,
+        "size": size,
         "modificationTime": 0,
         "dataChange": true,
     }})
@@ -452,12 +455,12 @@ async fn additive_evolution_keeps_old_data_active_with_task_regular_scan_parity(
             format!(
                 "{PROTOCOL_LINE}\n{}\n{}",
                 metadata_line(&schema(&[("id", true)])),
-                add_line("part-old.parquet")
+                add_line("part-old.parquet", 10)
             ),
             format!(
                 "{}\n{}",
                 metadata_line(&schema(&[("id", true), ("added", true)])),
-                add_line("part-new.parquet")
+                add_line("part-new.parquet", 10)
             ),
         ],
     );
@@ -479,7 +482,7 @@ async fn version_zero_scan_matches_regular_scan() {
         &[format!(
             "{PROTOCOL_LINE}\n{}\n{}",
             metadata_line(&schema(&[("id", true)])),
-            add_line("part-old.parquet")
+            add_line("part-old.parquet", 10)
         )],
     );
 
@@ -526,36 +529,52 @@ fn regular_replay(root: &std::path::Path, version: Option<u64>) -> (u64, Vec<Str
 #[tokio::test]
 async fn pinned_and_latest_requests_match_regular_replay_over_one_evolved_history() {
     let dir = tempfile::tempdir().unwrap();
+    let write_data = |path, id: i64, added: Option<i64>| {
+        let mut columns = vec![("id", Arc::new(Int64Array::from(vec![id])) as ArrayRef)];
+        if let Some(value) = added {
+            columns.push(("added", Arc::new(Int64Array::from(vec![value]))));
+        }
+        let batch = RecordBatch::try_from_iter(columns).unwrap();
+        let file = dir.path().join(path);
+        let mut writer =
+            ArrowWriter::try_new(std::fs::File::create(&file).unwrap(), batch.schema(), None)
+                .unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        add_line(path, std::fs::metadata(file).unwrap().len())
+    };
     write_log(
         dir.path(),
         &[
             format!(
                 "{PROTOCOL_LINE}\n{}\n{}\n{}",
                 metadata_line(&schema(&[("id", true)])),
-                add_line("part-a.parquet"),
-                add_line("part-b.parquet")
+                write_data("part-a.parquet", 1, None),
+                write_data("part-b.parquet", 2, None)
             ),
             format!(
                 "{}\n{}\n{}",
                 metadata_line(&schema(&[("id", true), ("added", true)])),
                 remove_line("part-b.parquet"),
-                add_line("part-c.parquet")
+                write_data("part-c.parquet", 3, Some(30))
             ),
         ],
     );
 
-    for (version, expected_version, expected_names, expected_files) in [
+    for (version, expected_version, expected_names, expected_files, expected_rows) in [
         (
             Some(0),
             0,
             vec!["id"],
             vec!["part-a.parquet", "part-b.parquet"],
+            vec![(1, None), (2, None)],
         ),
         (
             None,
             1,
             vec!["id", "added"],
             vec!["part-a.parquet", "part-c.parquet"],
+            vec![(1, None), (3, Some(30))],
         ),
     ] {
         let (outcome, _) = load_snapshot_at(dir.path(), version).await;
@@ -569,6 +588,33 @@ async fn pinned_and_latest_requests_match_regular_replay_over_one_evolved_histor
         assert_eq!(schema_names(&snapshot.schema()), regular_names);
         assert_eq!(task_files, expected_files);
         assert_eq!(task_files, regular_files);
+
+        let scan = snapshot.scan_builder().build().unwrap();
+        let mut rows = Vec::new();
+        for data in scan.execute(Arc::new(SyncEngine::new())).unwrap() {
+            let batch: RecordBatch = ArrowEngineData::try_from_engine_data(data.unwrap())
+                .unwrap()
+                .into();
+            assert_eq!(batch.num_columns(), expected_names.len());
+            let ids = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            let added = batch
+                .column_by_name("added")
+                .map(|array| array.as_any().downcast_ref::<Int64Array>().unwrap());
+            for row in 0..batch.num_rows() {
+                rows.push((
+                    ids.value(row),
+                    added
+                        .filter(|values| values.is_valid(row))
+                        .map(|values| values.value(row)),
+                ));
+            }
+        }
+        rows.sort_unstable();
+        assert_eq!(rows, expected_rows);
     }
 }
 
@@ -584,7 +630,7 @@ async fn duplicate_version_zero_metadata_is_malformed_for_pinned_and_latest_requ
                 "{PROTOCOL_LINE}\n{}\n{}\n{}",
                 metadata_line(&schema(&[("id", true)])),
                 metadata_line(&schema(&[("id", true)])),
-                add_line("part-a.parquet")
+                add_line("part-a.parquet", 10)
             ),
             metadata_line(&schema(&[("id", true), ("added", true)])),
         ],
@@ -612,7 +658,7 @@ async fn valid_version_zero_request_is_unaffected_by_the_duplicate_guard() {
             format!(
                 "{PROTOCOL_LINE}\n{}\n{}",
                 metadata_line(&schema(&[("id", true)])),
-                add_line("part-a.parquet")
+                add_line("part-a.parquet", 10)
             ),
             metadata_line(&schema(&[("id", true), ("added", true)])),
         ],

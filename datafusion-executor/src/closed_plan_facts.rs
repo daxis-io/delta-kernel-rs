@@ -18,22 +18,21 @@ const PM_EVOLUTION_AGGREGATES: usize = 7;
 
 /// Whether `aggs` is exactly the JSON-only P&M evolution aggregate list, operand for operand.
 fn is_pm_evolution_aggregates(aggs: &[Agg]) -> bool {
-    let protocol = ColumnName::new(["protocol"]);
-    let metadata = ColumnName::new(["metaData"]);
-    let version = ColumnName::new(["version"]);
-    let metadata_id = ColumnName::new(["metaData", "id"]);
+    let protocol = ["protocol"];
+    let metadata = ["metaData"];
+    let version = ["version"];
     let [max_protocol, max_metadata, max_protocol_version, max_metadata_version, min_metadata, min_metadata_version, count] =
         aggs
     else {
         return false;
     };
-    matches!(max_protocol, Agg::MaxNonNullBy(o) if o.value == protocol && o.null_sentinel == protocol && o.key == version)
-        && matches!(max_metadata, Agg::MaxNonNullBy(o) if o.value == metadata && o.null_sentinel == metadata && o.key == version)
-        && matches!(max_protocol_version, Agg::MaxNonNullBy(o) if o.value == version && o.null_sentinel == protocol && o.key == version)
-        && matches!(max_metadata_version, Agg::MaxNonNullBy(o) if o.value == version && o.null_sentinel == metadata && o.key == version)
-        && matches!(min_metadata, Agg::MinNonNullBy(o) if o.value == metadata && o.null_sentinel == metadata && o.key == version)
-        && matches!(min_metadata_version, Agg::MinNonNullBy(o) if o.value == version && o.null_sentinel == metadata && o.key == version)
-        && matches!(count, Agg::Count(value) if *value == metadata_id)
+    matches!(max_protocol, Agg::MaxNonNullBy(o) if *o.value == protocol && *o.null_sentinel == protocol && *o.key == version)
+        && matches!(max_metadata, Agg::MaxNonNullBy(o) if *o.value == metadata && *o.null_sentinel == metadata && *o.key == version)
+        && matches!(max_protocol_version, Agg::MaxNonNullBy(o) if *o.value == version && *o.null_sentinel == protocol && *o.key == version)
+        && matches!(max_metadata_version, Agg::MaxNonNullBy(o) if *o.value == version && *o.null_sentinel == metadata && *o.key == version)
+        && matches!(min_metadata, Agg::MinNonNullBy(o) if *o.value == metadata && *o.null_sentinel == metadata && *o.key == version)
+        && matches!(min_metadata_version, Agg::MinNonNullBy(o) if *o.value == version && *o.null_sentinel == metadata && *o.key == version)
+        && matches!(count, Agg::Count(value) if **value == ["metaData", "id"])
 }
 
 #[derive(Default, Debug)]
@@ -55,6 +54,7 @@ pub(crate) struct ClosedPlanFacts {
     pub json_pulls: usize,
     pub file_url_bytes: usize,
     pub aggregates: usize,
+    pub metadata_count: bool,
     pub grouping_keys: usize,
     pub struct_patches: usize,
     pub cases: usize,
@@ -232,8 +232,14 @@ impl ClosedPlanFacts {
                     }
                     // Only the JSON-only P&M plan carries the evolution aggregates, and only in
                     // this exact seven-aggregate shape; any other aggregate list is rejected.
-                    let evolution = !checkpoint && aggregate.aggs.len() == PM_EVOLUTION_AGGREGATES;
-                    if evolution && !is_pm_evolution_aggregates(&aggregate.aggs) {
+                    let evolution = aggregate.aggs.len() == PM_EVOLUTION_AGGREGATES;
+                    if evolution
+                        && (checkpoint
+                            || plan.plan().nodes.len() != 2
+                            || node.inputs.as_slice() != [0]
+                            || !aggregate.group_by.is_empty()
+                            || !is_pm_evolution_aggregates(&aggregate.aggs))
+                    {
                         return Err(OperationFailure::malformed_response());
                     }
                     for aggregate in &aggregate.aggs {
@@ -243,6 +249,7 @@ impl ClosedPlanFacts {
                             Agg::MaxNonNullBy(operands) => operands,
                             Agg::MinNonNullBy(operands) if evolution => operands,
                             Agg::Count(value) if evolution => {
+                                facts.metadata_count = true;
                                 facts.path(value, limits)?;
                                 continue;
                             }
@@ -680,6 +687,8 @@ mod checkpoint_tests {
         let facts = ClosedPlanFacts::inspect(&plan, limits).unwrap();
         assert_eq!(facts.nodes, 4);
         assert_eq!(facts.files, 3);
+        assert_eq!(facts.aggregates, 4);
+        assert!(!facts.metadata_count);
         let memory = Arc::new(object_store::memory::InMemory::new());
         for (name, bytes) in objects {
             memory
@@ -700,6 +709,7 @@ mod checkpoint_tests {
                 &[],
                 &store,
                 Some(&reader),
+                None,
             )),
         )
         .unwrap();

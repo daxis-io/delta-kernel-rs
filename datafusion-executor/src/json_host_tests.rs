@@ -9,11 +9,12 @@ use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use datafusion::execution::session_state::SessionStateBuilder;
 use delta_kernel::tasks::*;
 
-use crate::qualification_fixture::{FixtureStore, LogVariant};
+use crate::projection_fixture::browser_open_limits;
+use crate::qualification_fixture::{FixtureStore, LogVariant, V0, V1};
 use crate::JsonTaskHost;
 
 fn caller(store: Arc<FixtureStore>) -> (SessionContext, Arc<GreedyMemoryPool>) {
-    let pool = Arc::new(GreedyMemoryPool::new(64 << 20));
+    let pool = Arc::new(GreedyMemoryPool::new(128 << 20));
     let runtime = RuntimeEnvBuilder::new()
         .with_memory_pool(pool.clone())
         .build_arc()
@@ -63,7 +64,7 @@ async fn concrete_host_latest_and_v0_use_actual_driver_pages_and_caller_pool() {
         let (session, pool) = caller(store.clone());
         let origin = ObjectStoreUrl::parse("memory:///").unwrap();
         let root = url::Url::parse("memory:///table/").unwrap();
-        let limits = TaskLimits::qualification().with_limit(Resource::ListingEntries, 1);
+        let limits = browser_open_limits().with_limit(Resource::ListingEntries, 1);
         let host = JsonTaskHost::new(&session, &origin, limits).unwrap();
         let (id, mut driver) = AsyncOperationDriver::allocate(host, limits).unwrap();
         let evaluation = driver.allocate_evaluation().unwrap();
@@ -205,13 +206,83 @@ async fn concrete_host_dropped_listing_future_cancels_without_producer_allocatio
 }
 
 #[tokio::test]
+async fn concrete_host_prepays_full_cover_and_cancels_during_projected_replay() {
+    let store = Arc::new(FixtureStore::new(LogVariant::Valid));
+    let (session, pool) = caller(store.clone());
+    let origin = ObjectStoreUrl::parse("memory:///").unwrap();
+    let root = url::Url::parse("memory:///table/").unwrap();
+    let limits = TaskLimits::qualification().with_limit(Resource::ListingEntries, 1);
+    let host = JsonTaskHost::new(&session, &origin, limits).unwrap();
+    let (id, mut driver) = AsyncOperationDriver::allocate(host, limits).unwrap();
+    let mut load = SnapshotLoadTask::try_new(
+        id,
+        driver.allocate_evaluation().unwrap(),
+        &root,
+        None,
+        limits,
+    )
+    .unwrap();
+    let cpu = CpuSlice::new(1024, 1 << 20, 256).unwrap();
+    let mut step = load.start(cpu).unwrap();
+    let request = loop {
+        step = match step {
+            TaskStep::Yield => load.progress(cpu).unwrap(),
+            TaskStep::Execute(request) => {
+                if matches!(request.operation, TaskRequestV1::EvaluationStart { .. }) {
+                    break request;
+                }
+                let key = driver.dispatch(request).unwrap();
+                driver
+                    .complete_effect(load.pending_work().unwrap())
+                    .await
+                    .unwrap();
+                load.resume(key, driver.take_response(key).unwrap(), cpu)
+                    .unwrap()
+            }
+            _ => panic!("evaluation request expected"),
+        };
+    };
+    let TaskRequestV1::EvaluationStart { plan, .. } = &request.operation else {
+        unreachable!()
+    };
+    let used = |load: &SnapshotLoadTask| load.accounting().usage(Resource::WorkUnits).consumed();
+    let facts = crate::closed_plan_facts::ClosedPlanFacts::inspect(plan, limits).unwrap();
+    let prepaid = used(&load)
+        + plan.json_host_inspection_work(&limits).unwrap()
+        + crate::evaluation_work::preparation(&facts, limits).unwrap()
+        + crate::qualification_fixture::V0.len().div_ceil(16)
+        + crate::qualification_fixture::V1.len().div_ceil(16);
+    let allocations = store.allocations.load(Ordering::SeqCst);
+    let key = driver.dispatch(request).unwrap();
+    {
+        let mut completion = Box::pin(driver.complete_effect(load.pending_work().unwrap()));
+        assert!(futures::poll!(completion.as_mut()).is_pending());
+        assert_eq!(used(&load), prepaid);
+        assert_eq!(store.reads[0].load(Ordering::SeqCst), 1);
+        assert_eq!(store.allocations.load(Ordering::SeqCst), allocations);
+        assert!(futures::poll!(completion.as_mut()).is_pending());
+        assert!(used(&load) > prepaid);
+        assert_eq!(store.reads[1].load(Ordering::SeqCst), 1);
+        assert_eq!(store.pending.load(Ordering::SeqCst), 1);
+    }
+    let charged = used(&load);
+    driver.cancel(Some(key)).unwrap();
+    load.cancel(CancelReason::Caller);
+    assert_eq!(used(&load), charged);
+    assert_eq!(store.pending.load(Ordering::SeqCst), 0);
+    assert_eq!(store.cancellations.load(Ordering::SeqCst), 1);
+    assert_eq!(store.allocations.load(Ordering::SeqCst), allocations + 1);
+    assert_eq!(store.ordinary_gets.load(Ordering::SeqCst), 0);
+    assert_eq!(driver.evaluation_usage().rows(), 0);
+    assert_eq!(pool.reserved(), 0);
+}
+
+#[tokio::test]
 async fn winning_v1_metadata_schema_change_is_unsupported_before_parquet_io() {
-    // A minimal changed v1 schema reaches Kernel rejection within the unchanged
-    // qualification work profile; the larger old fixture exhausted it first.
     let store = Arc::new(FixtureStore::new(LogVariant::MetadataSchemaChange));
     let (session, pool) = caller(store.clone());
     let origin = ObjectStoreUrl::parse("memory:///").unwrap();
-    let limits = TaskLimits::qualification().with_limit(Resource::ListingEntries, 1);
+    let limits = browser_open_limits().with_limit(Resource::ListingEntries, 1);
     let host = JsonTaskHost::new(&session, &origin, limits).unwrap();
     let (id, mut driver) = AsyncOperationDriver::allocate(host, limits).unwrap();
     let evaluation = driver.allocate_evaluation().unwrap();
@@ -251,27 +322,70 @@ async fn winning_v1_metadata_schema_change_is_unsupported_before_parquet_io() {
     assert_eq!(pool.reserved(), 0);
 }
 
+fn additive_logs(base_options: &str, winner_options: &str) -> [String; 2] {
+    let base = std::str::from_utf8(V0)
+        .unwrap()
+        .replace(r#""options":{}"#, &format!(r#""options":{base_options}"#));
+    let winner = include_str!("../tests/data/phase_d/additive-00000000000000000001.json")
+        .replace(r#""options":{}"#, &format!(r#""options":{winner_options}"#));
+    [base, winner]
+}
+
+#[rstest::rstest]
+#[case::pinned(Some(0), 0, vec!["part-a.parquet", "part-b.parquet"])]
+#[case::latest(None, 1, vec!["part-a.parquet", "part-c.parquet"])]
 #[tokio::test]
-async fn additive_metadata_evolution_completes_latest_through_closed_plan_without_parquet() {
-    // The v1 Metadata appends one nullable field to the unchanged v0 fields. The closed P&M plan
-    // carries the evolution aggregates, and the snapshot admits the additive change.
-    let store = Arc::new(FixtureStore::new(LogVariant::AdditiveMetadata));
+async fn projected_additive_replay_retains_equal_options_and_exact_active_files(
+    #[case] version: Option<u64>,
+    #[case] expected_version: u64,
+    #[case] expected_paths: Vec<&str>,
+) {
+    let [base, mut winner] = additive_logs(
+        r#"{"compression":"snappy","rowGroupSize":"128"}"#,
+        r#"{"rowGroupSize":"128","compress\u0069on":"snappy"}"#,
+    );
+    winner.push_str(std::str::from_utf8(V1).unwrap());
+    winner.push_str(
+        r#"{"add":{"path":"part-c.parquet","partitionValues":{},"size":3029,"modificationTime":1,"dataChange":true}}"#,
+    );
+    winner.push('\n');
+    let store = Arc::new(FixtureStore::new(LogVariant::AdditiveMetadata).with_logs([base, winner]));
     let (session, pool) = caller(store.clone());
     let origin = ObjectStoreUrl::parse("memory:///").unwrap();
     let root = url::Url::parse("memory:///table/").unwrap();
-    let limits = TaskLimits::qualification().with_limit(Resource::ListingEntries, 1);
+    let limits = browser_open_limits().with_limit(Resource::ListingEntries, 1);
     let host = JsonTaskHost::new(&session, &origin, limits).unwrap();
     let (id, mut driver) = AsyncOperationDriver::allocate(host, limits).unwrap();
     let evaluation = driver.allocate_evaluation().unwrap();
-    let mut load = SnapshotLoadTask::try_new(id, evaluation, &root, None, limits).unwrap();
+    let mut load = SnapshotLoadTask::try_new(id, evaluation, &root, version, limits).unwrap();
     let snapshot = drive(&mut load, &mut driver).await.unwrap();
-    assert_eq!(snapshot.version(), 1);
-    assert_eq!(snapshot.schema().num_fields(), 10);
-    assert!(snapshot.schema().field("promo_code").is_some());
+    assert_eq!(snapshot.version(), expected_version);
+    let mut expected_fields = vec![
+        "order_id",
+        "customer_id",
+        "order_date",
+        "customer_tier",
+        "status",
+        "amount_cents",
+        "discount_cents",
+        "is_priority",
+        "region",
+    ];
+    if expected_version == 1 {
+        expected_fields.push("promo_code");
+        assert!(snapshot.schema().field("promo_code").unwrap().is_nullable());
+    }
+    assert_eq!(
+        snapshot
+            .schema()
+            .fields()
+            .map(|field| field.name().as_str())
+            .collect::<Vec<_>>(),
+        expected_fields,
+    );
     drop(driver);
     assert_eq!(pool.reserved(), 0);
 
-    // The evolved snapshot keeps the version-0 active files.
     let host = JsonTaskHost::new(&session, &origin, limits).unwrap();
     let (id, mut driver) = AsyncOperationDriver::allocate(host, limits).unwrap();
     let evaluation = driver.allocate_evaluation().unwrap();
@@ -284,12 +398,74 @@ async fn additive_metadata_evolution_completes_latest_through_closed_plan_withou
             .unwrap();
     }
     paths.sort();
-    assert_eq!(paths, vec!["part-a.parquet", "part-b.parquet"]);
+    assert_eq!(paths, expected_paths);
     drop(metadata);
     drop(driver);
     assert_eq!(pool.reserved(), 0);
     assert_eq!(store.ordinary_gets.load(Ordering::SeqCst), 0);
     assert!(store.ordinary_reads.lock().unwrap().is_empty());
+}
+
+#[rstest::rstest]
+#[case::changed_value(
+    r#"{"compression":"snappy"}"#,
+    r#"{"compression":"zstd"}"#,
+    false,
+    FailureKind::Engine
+)]
+#[case::duplicate_option(
+    r#"{"compression":"snappy","compress\u0069on":"snappy"}"#,
+    r#"{"compression":"snappy","compress\u0069on":"snappy"}"#,
+    false,
+    FailureKind::Engine
+)]
+#[case::duplicate_version_zero(
+    r#"{"compression":"snappy"}"#,
+    r#"{"compression":"snappy"}"#,
+    true,
+    FailureKind::MalformedResponse
+)]
+#[tokio::test]
+async fn projected_additive_replay_refuses_invalid_evidence_before_data_reads(
+    #[case] base_options: &str,
+    #[case] winner_options: &str,
+    #[case] duplicate_metadata: bool,
+    #[case] expected_kind: FailureKind,
+) {
+    let [mut base, winner] = additive_logs(base_options, winner_options);
+    if duplicate_metadata {
+        let metadata = base.lines().nth(1).unwrap().to_owned();
+        base.push_str(&metadata);
+        base.push('\n');
+    }
+    let store = Arc::new(FixtureStore::new(LogVariant::AdditiveMetadata).with_logs([base, winner]));
+    let (session, pool) = caller(store.clone());
+    let origin = ObjectStoreUrl::parse("memory:///").unwrap();
+    let root = url::Url::parse("memory:///table/").unwrap();
+    let limits = browser_open_limits().with_limit(Resource::ListingEntries, 1);
+    let host = JsonTaskHost::new(&session, &origin, limits).unwrap();
+    let (id, mut driver) = AsyncOperationDriver::allocate(host, limits).unwrap();
+    let evaluation = driver.allocate_evaluation().unwrap();
+    let mut load = SnapshotLoadTask::try_new(
+        id,
+        evaluation,
+        &root,
+        duplicate_metadata.then_some(0),
+        limits,
+    )
+    .unwrap();
+    let error = drive(&mut load, &mut driver).await.unwrap_err();
+    assert_eq!(error.kind(), expected_kind, "{error:?}");
+    assert_eq!(store.reads[0].load(Ordering::SeqCst), 1);
+    assert_eq!(
+        store.reads[1].load(Ordering::SeqCst),
+        usize::from(!duplicate_metadata)
+    );
+    assert_eq!(store.ordinary_gets.load(Ordering::SeqCst), 0);
+    assert!(store.ordinary_reads.lock().unwrap().is_empty());
+    drop(driver);
+    drop(error);
+    assert_eq!(pool.reserved(), 0);
 }
 
 #[tokio::test]

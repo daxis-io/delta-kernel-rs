@@ -16,6 +16,7 @@ use datafusion::arrow::datatypes::{
     DataType as ArrowDataType, Field as ArrowField, Schema as ArrowSchema,
 };
 use datafusion::common::{DFSchema, DataFusionError, NullEquality};
+use datafusion::functions_aggregate::count::Count;
 use datafusion::functions_aggregate::expr_fn::{count, max, min, sum};
 use datafusion::functions_aggregate::first_last::first_value_udaf;
 use datafusion::logical_expr::{
@@ -384,11 +385,15 @@ fn lower_aggregate(
                         true,
                     )?,
                     // Non-null metadata ids count only the metadata actions.
-                    KernelAgg::Count(value) => count(crate::utils::column_to_df_expr_scoped(
-                        value,
-                        input_schema,
-                        true,
-                    )?),
+                    KernelAgg::Count(value) => {
+                        datafusion::logical_expr::AggregateUDF::new_from_impl(Count::new()).call(
+                            vec![crate::utils::column_to_df_expr_scoped(
+                                value,
+                                input_schema,
+                                true,
+                            )?],
+                        )
+                    }
                     _ => return Err(DataFusionError::Internal("closed aggregate kind".into())),
                 }
             } else {
