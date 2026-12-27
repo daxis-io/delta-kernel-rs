@@ -937,6 +937,7 @@ pub(crate) mod tests {
         let schema = nested_schema();
         let framing = JsonFraming {
             records: 1,
+            empty_objects: 0,
             tokens: 20,
             max_record_bytes: 100,
             max_depth: 5,

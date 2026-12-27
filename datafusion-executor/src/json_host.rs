@@ -547,7 +547,7 @@ impl<'a> JsonTaskHost<'a> {
             self.limits,
         )?;
         self.reserve(prepared.peak)?;
-        let host_retained_bytes = prepared.peak.max(initial);
+        let mut host_retained_bytes = prepared.peak.max(initial);
         // Kernel's individually source-preflighted materialization follows
         // page transfer while this stream remains alive. Reserve its finite
         // combined ceiling now; the scalar handoff makes Kernel check every
@@ -586,31 +586,41 @@ impl<'a> JsonTaskHost<'a> {
             .properties()
             .output_partitioning()
             .partition_count();
-        let physical: Arc<dyn datafusion::physical_plan::ExecutionPlan> =
-            if facts.nodes == 13 && partitions == 2 {
-                Arc::new(
-                    datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec::new(
-                        physical,
-                    ),
-                )
-            } else if partitions == 1 {
-                physical
-            } else {
-                return Err(OperationFailure::malformed_response());
-            };
+        // The page envelope relies on the two union arms staying separate.
+        if partitions != (if facts.nodes == 13 { 2 } else { 1 }) {
+            return Err(OperationFailure::malformed_response());
+        }
         drop(logical);
         // Source and aggregate work is paid once before the first stream is
         // created/polled. Later pages only expose already covered output rows.
-        let execution_work = crate::evaluation_work::execution(
-            &facts,
-            prepared.input_rows,
-            prepared.input_bytes,
-            self.limits,
-        )?;
-        work.charge(execution_work)?;
-        let stream = physical
-            .execute(0, state.task_ctx())
-            .map_err(engine_error)?;
+        work.charge(prepared.execution_work)?;
+        let stream: SendableRecordBatchStream = if partitions == 2 {
+            // Both the union and the anti-join lower the same commit
+            // aggregate. Open the second partition only after dropping
+            // the first stream so their two-stage states cannot overlap.
+            // Each emitted page still pays for its full backing.
+            use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+            use futures::TryStreamExt;
+            let schema = physical.schema();
+            let ctx = state.task_ctx();
+            let streams = futures::stream::iter(0..partitions)
+                .map(move |part| physical.execute(part, ctx.clone()))
+                .try_flatten();
+            let adapter = RecordBatchStreamAdapter::new(schema, streams);
+            // Count the heap frame before pinning. The captured Arcs
+            // reference owners already admitted with the plan and session.
+            host_retained_bytes = crate::evaluation_admission::add(
+                host_retained_bytes,
+                std::mem::size_of_val(&adapter),
+                self.limits,
+            )?;
+            self.reserve(host_retained_bytes)?;
+            Box::pin(adapter)
+        } else {
+            physical
+                .execute(0, state.task_ctx())
+                .map_err(engine_error)?
+        };
         self.active = Some(Active {
             evaluation,
             limits: evaluation_limits,

@@ -42,6 +42,19 @@ pub(crate) fn state_type_peak(
     bytes: usize,
     limits: TaskLimits,
 ) -> Result<usize, OperationFailure> {
+    state_input_peak(value_type, rows, bytes, bytes, limits)
+}
+
+/// Compacting one winner copies a single source row, while merging or
+/// emitting groups can copy values from every eligible source row. Both
+/// partial and final accumulators receive the same conservative bounds.
+pub(crate) fn state_input_peak(
+    value_type: &DataType,
+    rows: usize,
+    one_bytes: usize,
+    bytes: usize,
+    limits: TaskLimits,
+) -> Result<usize, OperationFailure> {
     let overflow = || ResourceExhausted {
         resource: Resource::MetadataAllocatedBytes,
         limit: limits.limit(Resource::MetadataAllocatedBytes),
@@ -50,7 +63,7 @@ pub(crate) fn state_type_peak(
     let rows = rows.max(1); // global empty-input aggregate still has a null state
     let scalar = size_of::<ScalarValue>();
     let word = size_of::<usize>();
-    let one = copy_type_owner_peak(value_type, 1, bytes, 1, limits)?;
+    let one = copy_type_owner_peak(value_type, 1, one_bytes, 1, limits)?;
     let emitted = copy_type_owner_peak(value_type, rows, bytes, rows, limits)?;
     // GenericValueState winner per group; the old winner remains while a new
     // extracted candidate is compacted. Global state()/evaluate() may clone a

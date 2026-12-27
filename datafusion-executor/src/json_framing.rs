@@ -7,6 +7,9 @@ use delta_kernel::tasks::{OperationFailure, Resource, ResourceExhausted, TaskLim
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct JsonFraming {
     pub records: usize,
+    /// Validated records reduced to an empty JSON object by projection.
+    /// In the combined LogInput this counts commit records only.
+    pub empty_objects: usize,
     pub tokens: usize,
     pub max_record_bytes: usize,
     pub max_depth: usize,
@@ -79,6 +82,11 @@ fn parse(
             Keep::Skip => parser.pos - start,
             _ => parser.written - output_start,
         };
+        if matches!(keep, Keep::Object(..)) && decoder_bytes == 2 {
+            // A projected object has both braces, so two bytes means
+            // exactly {}. This counter cannot exceed records just charged.
+            parser.framing.empty_objects += 1;
+        }
         parser.framing.max_record_bytes = parser.framing.max_record_bytes.max(decoder_bytes);
         let end = parser.pos;
         parser.space()?;
@@ -515,6 +523,7 @@ mod tests {
         assert_eq!(bytes, expected);
         assert_eq!(bytes.capacity(), input.len());
         assert_eq!(framing.records, 3);
+        assert_eq!(framing.empty_objects, 1);
         assert_eq!(framing.max_record_bytes, action.len());
     }
 

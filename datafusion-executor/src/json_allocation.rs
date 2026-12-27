@@ -80,6 +80,7 @@ mod tests {
     fn tape_refuses_exact_peak_minus_one_before_construction() {
         let framing = JsonFraming {
             records: 1,
+            empty_objects: 0,
             tokens: 20,
             max_record_bytes: 127,
             max_depth: 3,

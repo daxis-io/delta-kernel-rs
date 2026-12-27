@@ -35,6 +35,15 @@ pub trait AdmittedJsonLogStorage: Send + Sync {
         continuation_bytes: usize,
     ) -> LogStorageFuture<'a, AdmittedListingPage>;
 
+    /// Opts into concurrent complete reads of small commit JSON files. The host
+    /// limits each window to four and splits response and live ownership budgets
+    /// between its reads. Checkpoints and larger reads keep their serial limits.
+    /// An implementation must enforce each supplied share, including its own
+    /// future and response scratch, and cancel outstanding work on drop.
+    fn parallel_read_width(&self) -> usize {
+        1
+    }
+
     /// Reads the complete observed version with provider preconditions, never an unconditional
     /// GET after HEAD. Returns exact owner capacity, offset zero and EOF; replacement fails
     /// without retry. Includes provider headers/body/parser backing in the supplied limits.
