@@ -399,9 +399,7 @@ impl<'a> JsonTaskHost<'a> {
                 .iter()
                 .filter(|file| !file.path.ends_with(".json"))
             {
-                if !file.path.ends_with(".parquet")
-                    || (from_manifest && !file.path.contains(".checkpoint."))
-                {
+                if !valid_parquet_path(&file.path, from_manifest) {
                     return Err(OperationFailure::malformed_response());
                 }
                 work.charge(1)?;
@@ -764,4 +762,21 @@ fn exhausted(resource: Resource, limit: usize, observed: usize) -> OperationFail
         observed,
     }
     .into()
+}
+
+fn valid_parquet_path(path: &str, from_manifest: bool) -> bool {
+    path.ends_with(".parquet") && (!from_manifest || path.contains(".checkpoint."))
+}
+
+#[test]
+fn parquet_path_requires_marker_only_for_manifest_inputs() {
+    for from_manifest in [true, false] {
+        assert!(valid_parquet_path("5.checkpoint.parquet", from_manifest));
+        assert_eq!(
+            valid_parquet_path("part.parquet", from_manifest),
+            !from_manifest
+        );
+        assert!(!valid_parquet_path("5.checkpoint.orc", from_manifest));
+        assert!(!valid_parquet_path("part.orc", from_manifest));
+    }
 }
