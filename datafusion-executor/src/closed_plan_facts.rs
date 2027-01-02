@@ -288,11 +288,16 @@ impl ClosedPlanFacts {
                 _ => return Err(OperationFailure::malformed_response()),
             }
         }
+        let expected_files = manifest
+            .files()
+            .len()
+            .checked_add(plan.sidecar_files().len().saturating_sub(1))
+            .ok_or_else(OperationFailure::malformed_response)?;
         // A checkpoint at the requested version may retain that version's JSON
         // commit solely as the latest-commit identity; the plan reads the checkpoint.
         let retained_latest = checkpoint
             && matches!(facts.nodes, 2 | 5)
-            && manifest.files().len() == facts.files + 1
+            && expected_files == facts.files + 1
             && manifest.files().last().is_some_and(|file| {
                 file.path
                     .rsplit('/')
@@ -302,11 +307,6 @@ impl ClosedPlanFacts {
                     .and_then(|digits| digits.parse::<u64>().ok())
                     == Some(manifest.version())
             });
-        let expected_files = manifest
-            .files()
-            .len()
-            .checked_add(plan.sidecar_files().len().saturating_sub(1))
-            .ok_or_else(OperationFailure::malformed_response)?;
         if facts.files != expected_files && !retained_latest {
             return Err(OperationFailure::malformed_response());
         }
