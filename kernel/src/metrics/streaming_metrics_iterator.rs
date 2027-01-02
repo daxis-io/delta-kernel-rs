@@ -8,9 +8,9 @@
 //! [`MeteredStorageHandler`]: crate::metrics::MeteredStorageHandler
 
 use std::marker::PhantomData;
-use std::time::Instant;
 
 use bytes::Bytes;
+use web_time::Instant;
 
 use crate::metrics::events::STORAGE_SPAN;
 use crate::{DeltaResult, FileMeta};

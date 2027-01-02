@@ -5,10 +5,10 @@
 //! [`MeteredDeltaEngine`]: crate::metrics::MeteredDeltaEngine
 
 use std::sync::Arc;
-use std::time::Instant;
 
 use bytes::Bytes;
 use url::Url;
+use web_time::Instant;
 
 use crate::metrics::events::{StorageCopyCompleted, StorageListCompleted, StorageReadCompleted};
 use crate::metrics::{emit_storage_span, MetricsIterator};
@@ -102,7 +102,7 @@ impl StorageHandler for MeteredStorageHandler {
     }
 
     fn copy_atomic(&self, src: &Url, dest: &Url) -> DeltaResult<()> {
-        let start = Instant::now();
+        let start = std::time::Instant::now();
         let result = self.inner.copy_atomic(src, dest);
         emit_storage_span(StorageCopyCompleted::NAME, start.elapsed(), 0, 0);
         result
