@@ -3,12 +3,12 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock};
-use std::time::Instant;
 
 use delta_kernel_derive::internal_api;
 use itertools::Itertools;
 use tracing::{debug, info};
 use url::Url;
+use web_time::Instant;
 
 use self::data_skipping::as_checkpoint_skipping_predicate;
 use self::log_replay::{get_scan_metadata_transform_expr, scan_action_iter};

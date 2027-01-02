@@ -209,7 +209,7 @@ impl Snapshot {
         incremental_replay: IncrementalReplay,
         built_as_latest: bool,
     ) -> DeltaResult<Self> {
-        let pm_start = std::time::Instant::now();
+        let pm_start = web_time::Instant::now();
 
         // A CRC can supply protocol and metadata, but not the file actions needed to construct
         // a full snapshot. Without a checkpoint, the contiguous commit history must start at 0.

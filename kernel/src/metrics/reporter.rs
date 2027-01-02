@@ -1,13 +1,13 @@
 //! Metrics reporter trait and tracing-layer integration.
 
 use std::sync::Arc;
-use std::time::Instant;
 
 use tracing::field::{Field, Visit};
 use tracing::span::{Attributes, Id, Record};
 use tracing::{event, warn, Level, Span, Subscriber};
 use tracing_subscriber::layer::Context;
 use tracing_subscriber::Layer;
+use web_time::Instant;
 
 use super::events::{
     storage_metric_from_attrs, CrcReadSuccess, DomainMetadataLoadSuccess, JsonReadCompleted,
