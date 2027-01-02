@@ -386,7 +386,8 @@ impl<'a> JsonTaskHost<'a> {
             .log_identity_manifest()
             .ok_or_else(OperationFailure::malformed_response)?
             .clone();
-        let parquet_files = if plan.sidecar_files().is_empty() {
+        let from_manifest = plan.sidecar_files().is_empty();
+        let parquet_files = if from_manifest {
             manifest.files()
         } else {
             plan.sidecar_files()
@@ -398,7 +399,9 @@ impl<'a> JsonTaskHost<'a> {
                 .iter()
                 .filter(|file| !file.path.ends_with(".json"))
             {
-                if !file.path.contains(".checkpoint.") || !file.path.ends_with(".parquet") {
+                if !file.path.ends_with(".parquet")
+                    || (from_manifest && !file.path.contains(".checkpoint."))
+                {
                     return Err(OperationFailure::malformed_response());
                 }
                 work.charge(1)?;

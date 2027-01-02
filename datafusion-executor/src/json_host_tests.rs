@@ -34,6 +34,14 @@ async fn drive<T: OperationTask>(
     driver: &mut AsyncOperationDriver<JsonTaskHost<'_>>,
 ) -> Result<T::Output, OperationFailure> {
     let cpu = CpuSlice::new(1024, 1 << 20, 256).unwrap();
+    drive_with_cpu(task, driver, cpu).await
+}
+
+async fn drive_with_cpu<T: OperationTask>(
+    task: &mut T,
+    driver: &mut AsyncOperationDriver<JsonTaskHost<'_>>,
+    cpu: CpuSlice,
+) -> Result<T::Output, OperationFailure> {
     let mut step = task.start(cpu).unwrap();
     for _ in 0..1000 {
         step = match step {
@@ -518,8 +526,36 @@ async fn projected_additive_replay_refuses_invalid_evidence_before_data_reads(
     assert_eq!(pool.reserved(), 0);
 }
 
+const UUID_SIDECAR: &str = "80a8e0f1-402f-4d30-8918-3a0a48ea9ed7.parquet";
+const SPARK_SIDECAR: &str =
+    "00000000000000000005.checkpoint.0000000001.0000000001.80a8e0f1-402f-4d30-8918-3a0a48ea9ed7.parquet";
+
+#[derive(Clone, Copy, PartialEq)]
+enum CheckpointFault {
+    MissingMarker,
+    WrongExtension,
+    IdentityMismatch,
+}
+
 #[tokio::test]
 async fn checkpoint_tail_scan_cancels_pending_sidecar_probe_through_registered_host() {
+    checkpoint_tail_scan(&[], None).await;
+}
+
+#[rstest::rstest]
+#[case::uuid(&[UUID_SIDECAR], None)]
+#[case::arbitrary(&["part_a-7.parquet"], None)]
+#[case::spark(&[SPARK_SIDECAR], None)]
+#[case::mixed(&[UUID_SIDECAR, "part_a-7.parquet", SPARK_SIDECAR], None)]
+#[case::wrong_extension(&["part.orc"], Some(CheckpointFault::WrongExtension))]
+#[case::identity_mismatch(&[UUID_SIDECAR], Some(CheckpointFault::IdentityMismatch))]
+#[case::manifest_without_marker(&[], Some(CheckpointFault::MissingMarker))]
+#[tokio::test]
+async fn checkpoint_sidecar_names(#[case] names: &[&str], #[case] fault: Option<CheckpointFault>) {
+    checkpoint_tail_scan(names, fault).await;
+}
+
+async fn checkpoint_tail_scan(names: &[&str], fault: Option<CheckpointFault>) {
     use datafusion_datasource_parquet::{
         DefaultParquetFileReaderFactory, ParquetFileReaderFactory, ParquetFileReaderFactoryResolver,
     };
@@ -553,6 +589,8 @@ async fn checkpoint_tail_scan_cancels_pending_sidecar_probe_through_registered_h
     ];
 
     struct CheckpointCapability {
+        sidecars: Vec<String>,
+        fault: Option<CheckpointFault>,
         pending_probe: AtomicBool,
         probe_started: AtomicUsize,
         probe_dropped: AtomicUsize,
@@ -639,7 +677,10 @@ async fn checkpoint_tail_scan_cancels_pending_sidecar_probe_through_registered_h
                     }
                     .into());
                 }
-                let files = (start..start + count).map(descriptor).collect::<Vec<_>>();
+                let mut files = (start..start + count).map(descriptor).collect::<Vec<_>>();
+                if self.fault == Some(CheckpointFault::MissingMarker) && start == 0 {
+                    files[0].path = format!("{LOG_ROOT}00000000000000000005.parquet");
+                }
                 let continuation = (count == entries).then(|| files.last().unwrap().path.clone());
                 if continuation
                     .as_ref()
@@ -727,7 +768,7 @@ async fn checkpoint_tail_scan_cancels_pending_sidecar_probe_through_registered_h
                 let mut schema =
                     delta_kernel::schema::StructType::try_from_arrow(metadata.schema().as_ref())
                         .map_err(crate::json_host::engine_error)?;
-                if self.pending_probe.load(Ordering::SeqCst) {
+                if self.pending_probe.load(Ordering::SeqCst) || !self.sidecars.is_empty() {
                     use delta_kernel::schema::{DataType, StructField, StructType};
                     schema = StructType::try_new([
                         StructField::nullable("add", DataType::LONG),
@@ -755,6 +796,16 @@ async fn checkpoint_tail_scan_cancels_pending_sidecar_probe_through_registered_h
         ) -> LogStorageFuture<'a, Vec<FileDescriptor>> {
             Box::pin(async move {
                 self.probe_started.fetch_add(1, Ordering::SeqCst);
+                if !self.sidecars.is_empty() {
+                    return Ok(self
+                        .sidecars
+                        .iter()
+                        .map(|path| FileDescriptor {
+                            path: path.clone(),
+                            ..descriptor(0)
+                        })
+                        .collect());
+                }
                 let _drop = ProbeDrop(&self.probe_dropped);
                 std::future::pending().await
             })
@@ -766,7 +817,10 @@ async fn checkpoint_tail_scan_cancels_pending_sidecar_probe_through_registered_h
             limits: TaskLimits,
         ) -> LogStorageFuture<'a, AdmittedParquetInput> {
             let result = (|| {
-                if file.path != descriptor(0).path || file.identity != identity(OBJECTS[0].1) {
+                let sidecar = self.sidecars.contains(&file.path);
+                if (!sidecar && file.path != descriptor(0).path)
+                    || file.identity != identity(OBJECTS[0].1)
+                {
                     return Err(OperationFailure::malformed_response());
                 }
                 let metadata = checkpoint_metadata(limits.footer_limits())?;
@@ -782,7 +836,11 @@ async fn checkpoint_tail_scan_cancels_pending_sidecar_probe_through_registered_h
                     })
                     .ok_or_else(OperationFailure::malformed_response)?;
                 Ok(AdmittedParquetInput {
-                    identity: file.identity,
+                    identity: if sidecar && self.fault == Some(CheckpointFault::IdentityMismatch) {
+                        ObjectIdentity::new([0; 32])
+                    } else {
+                        file.identity
+                    },
                     rows,
                     decoded_bytes,
                 })
@@ -801,7 +859,23 @@ async fn checkpoint_tail_scan_cancels_pending_sidecar_probe_through_registered_h
             .await
             .unwrap();
     }
-    let pool = Arc::new(GreedyMemoryPool::new(256 << 20));
+    let mut sidecars = Vec::new();
+    for name in names {
+        let path = format!("_sidecars/{name}");
+        store
+            .put(
+                &Path::from(format!("table/_delta_log/{path}")),
+                bytes::Bytes::from_static(OBJECTS[0].1).into(),
+            )
+            .await
+            .unwrap();
+        sidecars.push(format!("{LOG_ROOT}{path}"));
+    }
+    // The mixed scan reserves decode capacity for three copies of the checkpoint.
+    let copies = names.len().max(1);
+    let budget = (128 << 20) * copies;
+    let turn_bytes = (1 << 20) * copies;
+    let pool = Arc::new(GreedyMemoryPool::new(2 * budget));
     let runtime = RuntimeEnvBuilder::new()
         .with_memory_pool(pool.clone())
         .build_arc()
@@ -812,6 +886,8 @@ async fn checkpoint_tail_scan_cancels_pending_sidecar_probe_through_registered_h
         Arc::new(DefaultParquetFileReaderFactory::new(store.clone()));
     let mut registry = JsonLogStorageRegistry::default();
     let capability = Arc::new(CheckpointCapability {
+        sidecars,
+        fault,
         pending_probe: AtomicBool::new(false),
         probe_started: AtomicUsize::new(0),
         probe_dropped: AtomicUsize::new(0),
@@ -827,14 +903,24 @@ async fn checkpoint_tail_scan_cancels_pending_sidecar_probe_through_registered_h
     let session = SessionContext::new_with_state(state);
     let root = url::Url::parse("memory:///table/").unwrap();
     let limits = TaskLimits::qualification()
-        .with_limit(Resource::TaskStateBytes, 128 << 20)
-        .with_limit(Resource::MetadataAllocatedBytes, 128 << 20)
+        .with_limit(Resource::TurnInputBytes, turn_bytes)
+        .with_limit(Resource::TaskStateBytes, budget)
+        .with_limit(Resource::MetadataAllocatedBytes, budget)
         .with_limit(Resource::WorkUnits, 4_000_000);
     let host = JsonTaskHost::new(&session, &origin, limits).unwrap();
     let (id, mut driver) = AsyncOperationDriver::allocate(host, limits).unwrap();
     let evaluation = driver.allocate_evaluation().unwrap();
     let mut load = SnapshotLoadTask::try_new(id, evaluation, &root, None, limits).unwrap();
-    let snapshot = drive(&mut load, &mut driver).await.unwrap();
+    let snapshot = drive(&mut load, &mut driver).await;
+    if fault == Some(CheckpointFault::MissingMarker) {
+        // Discovery excludes the unmarked file, leaving a tail without a base.
+        assert!(matches!(
+            snapshot.unwrap_err().into_error(),
+            delta_kernel::Error::MissingVersion
+        ));
+        return;
+    }
+    let snapshot = snapshot.unwrap();
     assert_eq!(snapshot.version(), 7);
     assert_eq!(snapshot.schema().num_fields(), 2);
     drop(driver);
@@ -843,7 +929,16 @@ async fn checkpoint_tail_scan_cancels_pending_sidecar_probe_through_registered_h
     let (id, mut driver) = AsyncOperationDriver::allocate(host, limits).unwrap();
     let evaluation = driver.allocate_evaluation().unwrap();
     let mut scan = ScanMetadataTask::try_new(id, evaluation, snapshot.clone(), limits).unwrap();
-    let metadata = drive(&mut scan, &mut driver).await.unwrap();
+    let cpu = CpuSlice::new(1024, turn_bytes, 256).unwrap();
+    let metadata = drive_with_cpu(&mut scan, &mut driver, cpu).await;
+    if fault.is_some() {
+        assert_eq!(
+            metadata.err().unwrap().kind(),
+            FailureKind::MalformedResponse
+        );
+        return;
+    }
+    let metadata = metadata.unwrap();
     let mut paths = Vec::new();
     for batch in &metadata {
         paths = batch
@@ -853,7 +948,8 @@ async fn checkpoint_tail_scan_cancels_pending_sidecar_probe_through_registered_h
             })
             .unwrap();
     }
-    assert_eq!(paths.len(), 4);
+    // Each copy contributes three surviving adds, plus one add from the tail.
+    assert_eq!(paths.len(), 3 * names.len().max(1) + 1);
     assert!(paths
         .iter()
         .all(|path| path.contains("test%25file%25prefix")));
@@ -861,12 +957,14 @@ async fn checkpoint_tail_scan_cancels_pending_sidecar_probe_through_registered_h
     drop(driver);
     assert_eq!(pool.reserved(), 0);
 
+    if !names.is_empty() {
+        return;
+    }
     capability.pending_probe.store(true, Ordering::SeqCst);
     let host = JsonTaskHost::new(&session, &origin, limits).unwrap();
     let (id, mut driver) = AsyncOperationDriver::allocate(host, limits).unwrap();
     let evaluation = driver.allocate_evaluation().unwrap();
     let mut scan = ScanMetadataTask::try_new(id, evaluation, snapshot, limits).unwrap();
-    let cpu = CpuSlice::new(1024, 1 << 20, 256).unwrap();
     let TaskStep::Execute(head) = scan.start(cpu).unwrap() else {
         panic!("checkpoint HEAD expected");
     };
